@@ -63,6 +63,9 @@ fn spawn_stub(status: u16, body: &'static str) -> Stub {
                 .and_then(|l| l.split_once(':'))
                 .map(|(_, v)| v.trim().to_string())
                 .unwrap_or_default();
+            reqs.lock()
+                .unwrap()
+                .push((path, sig, String::from_utf8_lossy(&body).to_string()));
             let head = format!(
                 "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -70,9 +73,6 @@ fn spawn_stub(status: u16, body: &'static str) -> Stub {
             let _ = s.write_all(head.as_bytes());
             let _ = s.write_all(&body);
             let _ = s.flush();
-            reqs.lock()
-                .unwrap()
-                .push((path, sig, String::from_utf8_lossy(&body).to_string()));
         }
     });
     Stub { addr, requests }
