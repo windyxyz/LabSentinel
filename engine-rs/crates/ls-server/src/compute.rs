@@ -524,6 +524,7 @@ pub(crate) fn save_preferred_cap(store: &ls_store::Store, percent: u32) -> rusql
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::*;
     use crate::tests::helpers::{body_json, req, seed_schema, test_state_cfg_dir};
     use axum::body::Body;

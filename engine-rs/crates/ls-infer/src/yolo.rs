@@ -1600,6 +1600,34 @@ mod tests {
             eprintln!("skip: 仓库模型不存在");
             return;
         }
+        #[cfg(feature = "ort")]
+        if matches!(Backend::from_env(), Some(Backend::Ort)) {
+            let env_dylib = std::env::var_os("ORT_DYLIB_PATH")
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from);
+            let lib_name = if cfg!(windows) {
+                "onnxruntime.dll"
+            } else if cfg!(target_os = "macos") {
+                "libonnxruntime.dylib"
+            } else {
+                "libonnxruntime.so"
+            };
+            let repo_dylib = repo.join("tools").join("onnxruntime").join(lib_name);
+            if let Some(p) = env_dylib {
+                if !p.is_file() {
+                    eprintln!(
+                        "skip: ORT 运行库未准备（ORT_DYLIB_PATH 不存在: {}）",
+                        p.display()
+                    );
+                    return;
+                }
+            } else if repo_dylib.is_file() {
+                std::env::set_var("ORT_DYLIB_PATH", &repo_dylib);
+            } else {
+                eprintln!("skip: ORT 运行库未准备");
+                return;
+            }
+        }
         let mut m =
             YoloModel::load(&model, 640, 0.4, 0.5, 1200.0, None, false).expect("模型可加载");
         let frame = vec![114u8; 640 * 640 * 3];
