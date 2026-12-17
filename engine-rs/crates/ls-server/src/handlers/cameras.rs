@@ -930,7 +930,7 @@ pub(crate) async fn camera_snapshot(
             if !source.is_file() {
                 return Err((StatusCode::NOT_FOUND, "找不到视频文件，请检查接入地址"));
             }
-            let jpeg = ls_ingest::decode_image(&source, 1280, 720)
+            let jpeg = ls_ingest::decode_video_first_frame(&source, 1280, 720)
                 .and_then(|(bgr, w, h)| ls_analyzer::evidence::encode_jpeg_bgr(&bgr, w, h));
             jpeg.map_err(|_| {
                 (

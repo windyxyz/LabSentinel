@@ -28,6 +28,25 @@ CREATE_NO_WINDOW = 0x0800_0000 if sys.platform == "win32" else 0
 DEVNULL = subprocess.DEVNULL
 
 
+def format_error(error: BaseException) -> str:
+    import urllib.error
+
+    if isinstance(error, urllib.error.HTTPError):
+        body = ""
+        try:
+            raw = error.read()
+            if isinstance(raw, bytes):
+                body = raw.decode("utf-8", "replace").strip()
+            elif raw:
+                body = str(raw).strip()
+        except OSError:
+            body = ""
+        url = getattr(error, "url", "") or getattr(error, "filename", "") or ""
+        snippet = body[:300]
+        return f"HTTP {error.code} {url}: {snippet}" if snippet else f"HTTP {error.code} {url} ({error.reason})"
+    return str(error)
+
+
 def http_get(url: str, timeout: float = 2.0) -> tuple[int, bytes]:
     import urllib.request
     req = urllib.request.Request(url)
@@ -681,7 +700,7 @@ def main() -> int:
                 detail = check_vulkan_runtime(base, sandbox, a.timeout, a.vulkan_validation)
                 print(f"[PASS] Vulkan 灰度 {a.vulkan_validation} —— {detail}")
             except (OSError, ValueError, KeyError) as error:
-                print(f"[FAIL] Vulkan 灰度 {a.vulkan_validation} —— {error}")
+                print(f"[FAIL] Vulkan 灰度 {a.vulkan_validation} —— {format_error(error)}")
                 ok_all = False
 
         # 遵照 LS-000：默认走真实 GPU 路径；仅在无物理 GPU 的无头 CI 上通过受限 CPU 知情同意接口
@@ -720,7 +739,7 @@ def main() -> int:
                 else:
                     detection_ok, detection_detail = False, "服务未就绪"
             except (OSError, ValueError, KeyError, subprocess.SubprocessError, sqlite3.Error) as error:
-                detection_ok, detection_detail = False, str(error)
+                detection_ok, detection_detail = False, format_error(error)
             print(f"[{'PASS' if detection_ok else 'FAIL'}] 6 随包照片与视频检测 —— {detection_detail}")
             ok_all &= detection_ok
 
@@ -732,7 +751,7 @@ def main() -> int:
                     detail = check_lab_rules_and_assistant(base, pkg, sandbox, a.timeout)
                     print(f"[PASS] 0.7.5 实验室规则与安全助手 —— {detail}")
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-                    print(f"[FAIL] 0.7.5 实验室规则与安全助手 —— {error}")
+                    print(f"[FAIL] 0.7.5 实验室规则与安全助手 —— {format_error(error)}")
                     ok_all = False
 
             if detection_ok and a.mask_fixture is not None:
@@ -740,7 +759,7 @@ def main() -> int:
                     check_close_mask(base, pkg, sandbox, a.mask_fixture.resolve(strict=True), a.timeout)
                     print("[PASS] 近景口罩对照 —— 启用后，照片与视频均生成带截图的未戴口罩告警")
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-                    print(f"[FAIL] 近景口罩对照 —— {error}")
+                    print(f"[FAIL] 近景口罩对照 —— {format_error(error)}")
                     ok_all = False
         finally:
             consent_stop.set()

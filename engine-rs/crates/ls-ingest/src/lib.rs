@@ -333,6 +333,85 @@ pub fn decode_image(
     Ok((bgr, width, height))
 }
 
+/// 通过 FFmpeg 提取视频文件首帧并缩放为 BGR24 画布（供视频源预览快照使用）。
+/// 复用与 `decode_image` 一致的尺寸与内存分配上限，并通过 `take` 限制读入字节数、确保子进程回收。
+pub fn decode_video_first_frame(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if width == 0 || height == 0 || width > MAX_DECODE_IMAGE_DIM || height > MAX_DECODE_IMAGE_DIM {
+        return Err(format!("目标解码尺寸超出限制: {width}x{height}"));
+    }
+    let expect_u64 = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| format!("目标解码尺寸溢出: {width}x{height}"))?;
+    if expect_u64 > MAX_DECODE_ALLOC_BYTES {
+        return Err(format!(
+            "目标解码内存超出限制（{expect_u64} 字节，上限 {MAX_DECODE_ALLOC_BYTES} 字节）"
+        ));
+    }
+    let expect = expect_u64 as usize;
+    let ffmpeg = ls_core::bin::find("ffmpeg");
+    let mut cmd = std::process::Command::new(&ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={width}:{height}"),
+            "-pix_fmt",
+            "bgr24",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 ffmpeg 解码视频首帧失败: {e}"))?;
+    let mut bgr = Vec::with_capacity(expect);
+    let read_res = if let Some(stdout) = child.stdout.take() {
+        stdout.take((expect + 1) as u64).read_to_end(&mut bgr)
+    } else {
+        Err(std::io::Error::other("ffmpeg stdout 未捕获"))
+    };
+    let mut stderr_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
+    }
+    if bgr.len() > expect {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待 ffmpeg 结束失败: {e}"))?;
+    if let Err(e) = read_res {
+        return Err(format!("读取视频首帧输出失败: {e}"));
+    }
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!("ffmpeg 解码视频首帧失败（退出码 {:?}）", status.code())
+        } else {
+            format!("ffmpeg 解码视频首帧失败: {detail}")
+        });
+    }
+    if bgr.len() != expect {
+        return Err(format!("帧字节数 {} != 期望 {expect}", bgr.len()));
+    }
+    Ok((bgr, width, height))
+}
+
 /// USB(dshow) 摄像头（2026-11-21，用户实测反馈"手动填索引太麻烦"）：
 /// `ffmpeg -list_devices true -f dshow -i dummy` 枚举本机摄像头（发行包自带
 /// ffmpeg，零新依赖）。返回 `(索引, 设备名, source)`——source 为 ffmpeg dshow
@@ -537,5 +616,47 @@ mod tests {
         file.set_len(MAX_DECODE_FILE_BYTES + 1).unwrap();
         let err = decode_image(&huge, 64, 64).unwrap_err();
         assert!(err.contains("图片文件过大"), "{err}");
+    }
+
+    #[test]
+    fn decode_video_first_frame_enforces_limits_and_decodes_mp4_when_ffmpeg_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("first_frame.mp4");
+
+        // 尺寸超限与内存超限均必须直接拒绝（不依赖 ffmpeg）
+        let err = decode_video_first_frame(&mp4, 0, 64).unwrap_err();
+        assert!(err.contains("目标解码尺寸超出限制"), "{err}");
+        let err = decode_video_first_frame(&mp4, MAX_DECODE_IMAGE_DIM + 1, 64).unwrap_err();
+        assert!(err.contains("目标解码尺寸超出限制"), "{err}");
+        let err = decode_video_first_frame(&mp4, 8000, 8000).unwrap_err();
+        assert!(err.contains("目标解码内存超出限制"), "{err}");
+
+        if !ls_core::bin::available("ffmpeg") {
+            eprintln!("skip: ffmpeg 不可用，跳过 mp4 首帧实测解码");
+            return;
+        }
+        let st = std::process::Command::new(ls_core::bin::find("ffmpeg"))
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x48:r=5",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&mp4)
+            .output()
+            .expect("spawn ffmpeg to generate test mp4");
+        assert!(
+            st.status.success(),
+            "生成测试 mp4 失败: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let (bgr, w, h) = decode_video_first_frame(&mp4, 64, 48).expect("首帧解码应成功");
+        assert_eq!((w, h), (64, 48));
+        assert_eq!(bgr.len(), 64 * 48 * 3);
     }
 }
