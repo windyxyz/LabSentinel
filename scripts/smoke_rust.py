@@ -112,8 +112,18 @@ def check_vulkan_runtime(base: str, sandbox: Path, timeout: int, mode: str) -> s
         first = wait_for_check(allowed, photos=1, allow_pause_consent=(mode == "fallback" and not has_gpu))
         return f"裸 CPU 拦截 422 通过；人员={first['person']}，PPE={first['ppe']}"
     finally:
-        http_post(f"{base}/api/cameras/{camera}/stop", {})
-        http_post(f"{base}/api/detect/runtime/retry-gpu", {})
+        try:
+            http_post(f"{base}/api/cameras/{camera}/stop", {})
+        except OSError:
+            pass
+        try:
+            http_post(config, {"runtime": {"backend": "auto_vulkan", "gpu_id": "auto"}}, method="PUT")
+        except OSError:
+            pass
+        try:
+            http_post(f"{base}/api/detect/runtime/retry-gpu", {})
+        except OSError:
+            pass
 
 
 def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> tuple[bool, str]:
@@ -135,9 +145,17 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
             if items[0]["persons"] < 1:
                 return False, "已解码的基准照片含有人，随包模型未检出人员"
             break
-        _, status = http_get(f"{base}/api/cameras/{folder_id}/status")
-        if json.loads(status)["status"] == "model_error":
-            return False, "随包人员模型加载失败"
+        _, status_raw = http_get(f"{base}/api/cameras/{folder_id}/status")
+        status_info = json.loads(status_raw)
+        if status_info.get("status") == "model_error":
+            err_detail = status_info.get("last_error") or status_info.get("error") or status_info
+            paused = []
+            try:
+                _, cfg_raw = http_get(f"{base}/api/detect/config", timeout=3)
+                paused = ((json.loads(cfg_raw).get("runtime") or {}).get("compute") or {}).get("paused_tasks") or []
+            except (OSError, ValueError):
+                pass
+            return False, f"随包人员模型加载失败：status={err_detail}；paused_tasks={paused}"
         time.sleep(0.5)
     else:
         return False, "有人的基准照片没有完成识别"

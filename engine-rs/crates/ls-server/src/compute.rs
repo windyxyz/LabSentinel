@@ -59,23 +59,31 @@ pub(crate) fn gpu_paused_error(task_id: &str, reason: &str) -> axum::response::R
 
 pub(crate) fn is_model_format_or_contract_error(err: &str) -> bool {
     [
-        "ORT 加载模型失败",
         "读取模型失败",
+        "模型文件不存在",
+        "文件不存在",
+        "找不到模型",
+        "找不到指定的文件",
+        "os error 2",
+        "No such file",
         "Protobuf parsing",
+        "INVALID_PROTOBUF",
+        "INVALID_GRAPH",
+        "Unsupported model IR",
         "Load model from",
-        "onnx",
-        "ONNX",
         "类名",
         "classes.txt",
-        "输入",
-        "输出",
+        "输出格式",
+        "不支持的输出",
+        "不支持的输入",
+        "模型输出",
+        "缺少必需标签",
         "维度",
         "形状",
         "tensor",
         "模型无效",
         "模型路径",
         "SHA256",
-        "文件不存在",
     ]
     .iter()
     .any(|kw| err.contains(kw))
@@ -1311,5 +1319,36 @@ mod tests {
             store.setting_get("ppe.output_format").unwrap().as_deref(),
             Some("auto")
         );
+    }
+
+    #[test]
+    fn directml_and_vulkan_ort_load_errors_are_not_misclassified_as_model_contract_errors() {
+        // DirectML / Vulkan GPU 初始化失败（含 ORT/onnxruntime 包装前缀）绝不能误判为模型格式/契约错误
+        assert!(!super::is_model_format_or_contract_error(
+            "ORT 加载模型失败: onnxruntime DmlExecutionProvider failed to initialize adapter 0"
+        ));
+        assert!(!super::is_model_format_or_contract_error(
+            "Vulkan 初始化失败: 找不到可用物理设备；ORT 加载模型失败: failed to register DmlExecutionProvider"
+        ));
+        assert!(!super::is_model_format_or_contract_error(
+            "ORT 加载模型失败: DirectML device lost on models/yolo11n.onnx"
+        ));
+
+        // 真实的文件缺失、损坏 protobuf 与契约错误必须命中 true
+        assert!(super::is_model_format_or_contract_error(
+            "读取模型失败: 系统找不到指定的文件。 (os error 2)"
+        ));
+        assert!(super::is_model_format_or_contract_error(
+            "ORT 加载模型失败: Protobuf parsing failed"
+        ));
+        assert!(super::is_model_format_or_contract_error(
+            "ORT 加载模型失败: INVALID_GRAPH: Unsupported model IR version"
+        ));
+        assert!(super::is_model_format_or_contract_error(
+            "模型输出形状不符合预期，请检查输出格式"
+        ));
+        assert!(super::is_model_format_or_contract_error(
+            "PPE 模型缺少必需标签（classes.txt）"
+        ));
     }
 }
