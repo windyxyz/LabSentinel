@@ -237,33 +237,47 @@ impl Go2rtcSupervisor {
                 let task = Arc::clone(&supervisor);
                 let path = db_path.clone();
                 let root = install_root.clone();
-                if tokio::task::spawn_blocking(move || task.sync_cameras(&path, &root))
-                    .await
-                    .is_err()
-                {
+                let Ok(needs_quick_retry) =
+                    tokio::task::spawn_blocking(move || task.sync_cameras(&path, &root)).await
+                else {
                     break;
-                }
+                };
                 if supervisor.inner.lock().map_or(true, |state| state.stopped) {
                     break;
                 }
+                let delay = if needs_quick_retry {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(30)
+                };
                 tokio::select! {
                     _ = supervisor.wake.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+                    _ = tokio::time::sleep(delay) => {},
                 }
             }
         });
     }
 
-    fn sync_cameras(&self, db_path: &str, install_root: &Path) {
+    fn is_active(&self) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|state| state.enabled && !state.stopped)
+    }
+
+    /// 同步 RTSP 流到 go2rtc；返回 `true` 表示端口尚未就绪或仍有流注册失败，主循环应采用短退避重试。
+    fn sync_cameras(&self, db_path: &str, install_root: &Path) -> bool {
         if self.external.is_some() {
-            return;
+            return false;
         }
         let base = format!("http://{}", self.address);
-        if !self.ensure_running(install_root, &base) || !api_reachable(self.address) {
-            return;
+        if !self.ensure_running(install_root, &base) {
+            return false;
+        }
+        if !wait_until_api_reachable(self.address, Duration::from_secs(3), || self.is_active()) {
+            return self.is_active();
         }
         let Ok(cameras) = ls_store::Store::open(db_path).and_then(|s| s.cameras()) else {
-            return;
+            return false;
         };
         let desired: HashMap<_, _> = cameras
             .into_iter()
@@ -275,7 +289,7 @@ impl Go2rtcSupervisor {
                 inner.child.as_ref().and_then(ChildGuard::pid),
                 inner.registered.clone(),
             ),
-            Err(_) => return,
+            Err(_) => return false,
         };
         let changes = desired
             .iter()
@@ -287,13 +301,14 @@ impl Go2rtcSupervisor {
                     .filter(|id| !desired.contains_key(id))
                     .map(|&id| (id, None)),
             );
+        let mut had_error = false;
         for (id, source) in changes {
             let result = Self::apply_stream(&base, &format!("cam_{id}"), source);
             let Ok(mut inner) = self.inner.lock() else {
-                return;
+                return false;
             };
             if pid.is_none() || inner.child.as_ref().and_then(ChildGuard::pid) != pid {
-                return;
+                return inner.enabled && !inner.stopped;
             }
             match result {
                 Ok(()) => match source {
@@ -304,9 +319,13 @@ impl Go2rtcSupervisor {
                         inner.registered.remove(&id);
                     }
                 },
-                Err(err) => inner.last_error = format!("相机 #{id}: {err}"),
+                Err(err) => {
+                    had_error = true;
+                    inner.last_error = format!("相机 #{id}: {err}");
+                }
             }
         }
+        had_error
     }
 
     pub fn address_for_camera(&self, id: i64) -> Option<String> {
@@ -341,6 +360,29 @@ impl Go2rtcSupervisor {
 
 fn api_reachable(address: SocketAddr) -> bool {
     std::net::TcpStream::connect_timeout(&address, Duration::from_millis(80)).is_ok()
+}
+
+fn wait_until_api_reachable(
+    address: SocketAddr,
+    timeout: Duration,
+    keep_waiting: impl Fn() -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if api_reachable(address) {
+            return true;
+        }
+        if !keep_waiting() {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
 }
 
 /// 最小百分号编码（流名进 query）。
@@ -384,6 +426,35 @@ mod tests {
     #[test]
     fn percent_encode_safe() {
         assert_eq!(percent_encode("cam 1/流"), "cam%201%2F%E6%B5%81");
+    }
+
+    #[test]
+    fn wait_until_api_reachable_detects_ready_listener_and_respects_timeout() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let bound_addr = listener.local_addr().unwrap();
+        assert!(wait_until_api_reachable(
+            bound_addr,
+            Duration::from_millis(500),
+            || true
+        ));
+        drop(listener);
+
+        let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        assert!(!wait_until_api_reachable(
+            closed_addr,
+            Duration::from_millis(150),
+            || true
+        ));
+        // 若 keep_waiting 返回 false 应立即退出，不空等整个超时窗口
+        let start = Instant::now();
+        assert!(!wait_until_api_reachable(
+            closed_addr,
+            Duration::from_secs(3),
+            || false
+        ));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
