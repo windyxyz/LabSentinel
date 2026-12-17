@@ -145,15 +145,23 @@ def check_vulkan_runtime(base: str, sandbox: Path, timeout: int, mode: str) -> s
             pass
 
 
-def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> tuple[bool, str]:
+def start_smoke_camera(base: str, cid: int, has_gpu: bool) -> None:
+    if has_gpu:
+        http_post(f"{base}/api/cameras/{cid}/start", {})
+    else:
+        http_post(f"{base}/api/detect/runtime/cpu-consent", {"task_ids": [f"camera:{cid}"], "cap_percent": 50})
+
+
+def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int, has_gpu: bool = True) -> tuple[bool, str]:
     sample = ROOT / "Resources" / "acceptance" / "imgs" / "person-frame.jpg"
     source = sandbox / "photo-input"
     source.mkdir()
     shutil.copyfile(sample, source / "person.jpg")
     _, body = http_post(f"{base}/api/cameras", {
-        "name": "发布验收照片", "type": "folder", "source": str(source), "autostart": True,
+        "name": "发布验收照片", "type": "folder", "source": str(source), "autostart": False,
     })
     folder_id = json.loads(body)["id"]
+    start_smoke_camera(base, folder_id, has_gpu)
     finish = time.monotonic() + timeout
     while time.monotonic() < finish:
         _, body = http_get(f"{base}/api/folder-images?camera_id={folder_id}&limit=1")
@@ -208,7 +216,7 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
                 "name": "缺失自定义PPE验收", "type": "folder", "source": str(broken_folder), "autostart": False,
             })
             broken_cid = json.loads(body)["id"]
-            http_post(f"{base}/api/cameras/{broken_cid}/start", {})
+            start_smoke_camera(base, broken_cid, has_gpu)
             broken_deadline = time.monotonic() + timeout
             broken_state = ""
             while time.monotonic() < broken_deadline:
@@ -227,7 +235,7 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
     restored = json.loads(body)
     if restored.get("source") != "bundled" or not restored.get("installed"):
         raise ValueError(f"清除失效自定义 PPE 配置后未能恢复随包 PPE：{restored}")
-    check_photo_rules(base, sandbox, sample, timeout)
+    check_photo_rules(base, sandbox, sample, timeout, has_gpu)
 
     ffmpeg = pkg / "tools" / "ffmpeg" / "ffmpeg.exe"
     clip = sandbox / "发布验收视频.mp4"
@@ -244,7 +252,7 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
     _, preview = http_get(f"{base}/api/cameras/{video_id}/snapshot?preview=1", timeout=10)
     if not preview.startswith(b"\xff\xd8") or not preview.endswith(b"\xff\xd9"):
         return False, "启动分析前无法读取视频首帧"
-    http_post(f"{base}/api/cameras/{video_id}/start", {})
+    start_smoke_camera(base, video_id, has_gpu)
     finish = time.monotonic() + timeout
     while time.monotonic() < finish:
         _, body = http_get(f"{base}/api/cameras/{video_id}/status")
@@ -274,7 +282,7 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
         "camera_id": video_id, "zone_id": json.loads(body)["id"], "behavior": "enter",
         "level": 2, "enabled": True,
     })
-    http_post(f"{base}/api/cameras/{video_id}/start", {})
+    start_smoke_camera(base, video_id, has_gpu)
     finish = time.monotonic() + timeout
     state = "未知"
     while time.monotonic() < finish:
@@ -305,7 +313,7 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
                 "name": "只用于验收的目标遮罩", "kind": "object_filter",
                 "polygon": [[0, 0], [1280, 0], [1280, 720], [0, 720]],
             })
-            http_post(f"{base}/api/cameras/{video_id}/start", {})
+            start_smoke_camera(base, video_id, has_gpu)
             mask_deadline = time.monotonic() + timeout
             while time.monotonic() < mask_deadline:
                 _, payload = http_get(f"{base}/api/events?camera_id={video_id}&category=check")
@@ -320,7 +328,7 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
                 row["reason"] == "filter_mask" and row["behavior"] == "enter" for row in json.loads(audit)
             ):
                 return False, "目标过滤未抑制区域告警，或抑制未留痕"
-            check_failed_detection(base, pkg, sandbox, clip, timeout)
+            check_failed_detection(base, pkg, sandbox, clip, timeout, has_gpu)
             return True, "检查留痕、视频预览、告警截图与叠框、遮罩审计、照片规则和推理失败对照通过"
         if state in ("error", "model_error"):
             return False, f"视频检查失败，状态 {state}"
@@ -328,7 +336,7 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
     return False, f"视频未到达检查完成状态，最后状态 {state}"
 
 
-def check_photo_rules(base: str, sandbox: Path, sample: Path, timeout: int) -> None:
+def check_photo_rules(base: str, sandbox: Path, sample: Path, timeout: int, has_gpu: bool = True) -> None:
     folder = sandbox / "photo-rule"
     folder.mkdir()
     shutil.copyfile(sample, folder / "person.jpg")
@@ -350,7 +358,7 @@ def check_photo_rules(base: str, sandbox: Path, sample: Path, timeout: int) -> N
         http_post(f"{base}/api/rules", {**common, **fields})
     _, body = http_post(f"{base}/api/rules", {**common, "level": 3})
     rule_id = json.loads(body)["id"]
-    http_post(f"{base}/api/cameras/{cid}/start", {})
+    start_smoke_camera(base, cid, has_gpu)
 
     def wait_photo(name, expect_alert):
         deadline = time.monotonic() + timeout
@@ -385,7 +393,7 @@ def check_photo_rules(base: str, sandbox: Path, sample: Path, timeout: int) -> N
         raise ValueError(f"照片规则区域、排班、启停、等级或热更新不符：{hits}")
 
 
-def check_failed_detection(base: str, pkg: Path, sandbox: Path, clip: Path, timeout: int) -> None:
+def check_failed_detection(base: str, pkg: Path, sandbox: Path, clip: Path, timeout: int, has_gpu: bool = True) -> None:
     fixture = pkg / "models" / "face_detection_yunet_2023mar.onnx"
     # 这是兼容 RGB 输入的随包人脸模型，输出不符合人员检测器契约。
     with closing(sqlite3.connect(sandbox / "data" / "labsentinel.db")) as db:
@@ -395,23 +403,23 @@ def check_failed_detection(base: str, pkg: Path, sandbox: Path, clip: Path, time
                 (str(fixture),),
             )
         try:
-            check_video_failure(base, clip, timeout, "error", r"已处理 0 帧.*[1-9]\d* 帧人员推理失败")
+            check_video_failure(base, clip, timeout, "error", r"已处理 0 帧.*[1-9]\d* 帧人员推理失败", has_gpu)
             with db:
                 db.execute("UPDATE app_settings SET value=? WHERE key='model.active'", (str(sandbox / "missing-person.onnx"),))
-            check_video_failure(base, clip, timeout, "model_error", "人员模型无法加载")
+            check_video_failure(base, clip, timeout, "model_error", "人员模型无法加载", has_gpu)
         finally:
             with db:
                 db.execute("DELETE FROM app_settings WHERE key='model.active'")
 
 
-def check_video_failure(base: str, clip: Path, timeout: int, expected: str, detail: str) -> None:
+def check_video_failure(base: str, clip: Path, timeout: int, expected: str, detail: str, has_gpu: bool = True) -> None:
     import re
 
     _, body = http_post(f"{base}/api/cameras", {
         "name": f"视频失败验收-{expected}", "type": "file", "source": str(clip), "autostart": False,
     })
     cid = json.loads(body)["id"]
-    http_post(f"{base}/api/cameras/{cid}/start", {})
+    start_smoke_camera(base, cid, has_gpu)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         _, body = http_get(f"{base}/api/cameras/{cid}/status")
@@ -428,7 +436,7 @@ def check_video_failure(base: str, clip: Path, timeout: int, expected: str, deta
     raise ValueError(f"视频未进入 {expected} 终态")
 
 
-def check_close_mask(base: str, pkg: Path, sandbox: Path, fixture: Path, timeout: int) -> None:
+def check_close_mask(base: str, pkg: Path, sandbox: Path, fixture: Path, timeout: int, has_gpu: bool = True) -> None:
     """Use a known unmasked person photo to exercise both source types through the API."""
     source = sandbox / "mask-photo"
     source.mkdir()
@@ -451,7 +459,7 @@ def check_close_mask(base: str, pkg: Path, sandbox: Path, fixture: Path, timeout
             http_post(f"{base}/api/rules", {
                 "camera_id": camera_id, "zone_id": 0, "behavior": "no_mask", "level": 2, "enabled": True,
             })
-            http_post(f"{base}/api/cameras/{camera_id}/start", {})
+            start_smoke_camera(base, camera_id, has_gpu)
             finish = time.monotonic() + timeout
             check_type = "photo_check" if source_type == "folder" else "video_check"
             events = []
@@ -476,7 +484,7 @@ def check_close_mask(base: str, pkg: Path, sandbox: Path, fixture: Path, timeout
                     raise ValueError(f"{source_type} 未戴口罩告警缺少截图")
 
 
-def check_lab_rules_and_assistant(base: str, pkg: Path, sandbox: Path, timeout: int) -> str:
+def check_lab_rules_and_assistant(base: str, pkg: Path, sandbox: Path, timeout: int, has_gpu: bool = True) -> str:
     fixtures = ROOT / "Resources" / "acceptance" / "imgs"
     source = sandbox / "lab-photos"
     source.mkdir()
@@ -486,7 +494,7 @@ def check_lab_rules_and_assistant(base: str, pkg: Path, sandbox: Path, timeout: 
     folder = json.loads(body)["id"]
     matrix = {"ppe_policies": [{"zone_id": None, "alternatives": [["coat", "mask"]]}]}
     http_post(f"{base}/api/cameras/{folder}/lab-rules", matrix, method="PUT")
-    http_post(f"{base}/api/cameras/{folder}/start", {})
+    start_smoke_camera(base, folder, has_gpu)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         _, body = http_get(f"{base}/api/folder-images?camera_id={folder}&limit=5")
@@ -513,7 +521,7 @@ def check_lab_rules_and_assistant(base: str, pkg: Path, sandbox: Path, timeout: 
     camera = json.loads(body)["id"]
     line = {"name": "测试参考线", "kind": "hood_lean", "zone_id": None, "points": [[0.40, 0.70], [0.18, 0.70]]}
     http_post(f"{base}/api/cameras/{camera}/lab-rules", {"reference_lines": [line]}, method="PUT")
-    http_post(f"{base}/api/cameras/{camera}/start", {})
+    start_smoke_camera(base, camera, has_gpu)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         _, body = http_get(f"{base}/api/cameras/{camera}/status")
@@ -735,7 +743,7 @@ def main() -> int:
         try:
             try:
                 if ok3:
-                    detection_ok, detection_detail = check_file_detection(base, pkg, sandbox, a.timeout)
+                    detection_ok, detection_detail = check_file_detection(base, pkg, sandbox, a.timeout, has_gpu=has_gpu)
                 else:
                     detection_ok, detection_detail = False, "服务未就绪"
             except (OSError, ValueError, KeyError, subprocess.SubprocessError, sqlite3.Error) as error:
@@ -748,7 +756,7 @@ def main() -> int:
             has_lab_rules = all(part.isascii() and part.isdecimal() for part in release_core) and tuple(map(int, release_core)) >= (0, 7, 5)
             if detection_ok and has_lab_rules:
                 try:
-                    detail = check_lab_rules_and_assistant(base, pkg, sandbox, a.timeout)
+                    detail = check_lab_rules_and_assistant(base, pkg, sandbox, a.timeout, has_gpu=has_gpu)
                     print(f"[PASS] 0.7.5 实验室规则与安全助手 —— {detail}")
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                     print(f"[FAIL] 0.7.5 实验室规则与安全助手 —— {format_error(error)}")
@@ -756,7 +764,7 @@ def main() -> int:
 
             if detection_ok and a.mask_fixture is not None:
                 try:
-                    check_close_mask(base, pkg, sandbox, a.mask_fixture.resolve(strict=True), a.timeout)
+                    check_close_mask(base, pkg, sandbox, a.mask_fixture.resolve(strict=True), a.timeout, has_gpu=has_gpu)
                     print("[PASS] 近景口罩对照 —— 启用后，照片与视频均生成带截图的未戴口罩告警")
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                     print(f"[FAIL] 近景口罩对照 —— {format_error(error)}")
