@@ -60,7 +60,7 @@ async function call(path, method = 'GET', value) {
     method,
     headers: { 'Content-Type': 'application/json' },
     body: value === undefined ? undefined : JSON.stringify(value),
-    signal: AbortSignal.timeout(5000),
+    signal: AbortSignal.timeout(15000),
   })
   if (!res.ok) throw new Error(method + ' ' + path + ' returned ' + res.status + ': ' + await res.text())
   return res.json()

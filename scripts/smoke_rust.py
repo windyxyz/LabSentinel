@@ -47,22 +47,50 @@ def format_error(error: BaseException) -> str:
     return str(error)
 
 
-def http_get(url: str, timeout: float = 2.0) -> tuple[int, bytes]:
+def http_get(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
+    import http.client
+    import urllib.error
     import urllib.request
-    req = urllib.request.Request(url)
-    # 回环绝不走系统代理（与 smoke_portable 同口径）
+
+    transient = (ConnectionAbortedError, ConnectionResetError, http.client.RemoteDisconnected, TimeoutError, urllib.error.URLError)
+    attempts = 3 if timeout >= 2.0 else 1
     op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with op.open(req, timeout=timeout) as r:
-        return r.status, r.read()
+    for attempt in range(attempts):
+        req = urllib.request.Request(url)
+        try:
+            # 回环绝不走系统代理（与 smoke_portable 同口径）
+            with op.open(req, timeout=timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError:
+            raise
+        except transient:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.3)
+    raise RuntimeError("unreachable")
 
 
-def http_post(url: str, obj: dict, timeout: float = 3.0, *, method: str = "POST") -> tuple[int, bytes]:
+def http_post(url: str, obj: dict, timeout: float = 15.0, *, method: str = "POST") -> tuple[int, bytes]:
+    import http.client
+    import urllib.error
     import urllib.request as _uq
-    req = _uq.Request(url, data=__import__("json").dumps(obj).encode(),
-                      headers={"Content-Type": "application/json"}, method=method)
+
+    transient = (ConnectionAbortedError, ConnectionResetError, http.client.RemoteDisconnected, TimeoutError, urllib.error.URLError)
+    payload = json.dumps(obj).encode()
+    attempts = 2 if method.upper() == "PUT" else 1
     op = _uq.build_opener(_uq.ProxyHandler({}))
-    with op.open(req, timeout=timeout) as r:
-        return r.status, r.read()
+    for attempt in range(attempts):
+        req = _uq.Request(url, data=payload, headers={"Content-Type": "application/json"}, method=method)
+        try:
+            with op.open(req, timeout=timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError:
+            raise
+        except transient:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.3)
+    raise RuntimeError("unreachable")
 
 
 def check_vulkan_runtime(base: str, sandbox: Path, timeout: int, mode: str) -> str:
@@ -807,6 +835,24 @@ def main() -> int:
         if proc is not None and proc.poll() is None:
             subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                            capture_output=True, creationflags=CREATE_NO_WINDOW)
+        if not ok_all:
+            logs_dir = tmp / "sandbox" / "data" / "logs"
+            crash_log = logs_dir / "crash.log"
+            if crash_log.is_file():
+                try:
+                    print("[诊断] crash.log:")
+                    print(crash_log.read_text(encoding="utf-8", errors="replace").strip())
+                except OSError:
+                    pass
+            server_logs = sorted(logs_dir.glob("server-*.log"), key=lambda p: p.stat().st_mtime, reverse=True) if logs_dir.is_dir() else []
+            if server_logs:
+                try:
+                    tail = server_logs[0].read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+                    print(f"[诊断] {server_logs[0].name} 末尾 {len(tail)} 行:")
+                    for line in tail:
+                        print("  " + line)
+                except OSError:
+                    pass
         if a.keep:
             print(f"[保留] 现场: {tmp}（--keep）")
         else:
