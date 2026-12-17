@@ -6,7 +6,9 @@ use ls_core::time;
 use ls_store::{Camera, Event, EventsFilter, Silence, Store};
 use serde_json::{json, Value};
 
-use crate::handlers::{cameras, events, folder_images, scene_packs, stats, zones_rules};
+use crate::handlers::{
+    cameras, events, folder_images, ops::SilenceTarget, scene_packs, stats, zones_rules,
+};
 use crate::semantic::{self, ExploreQuery, SearchError};
 use crate::state::Shared;
 use crate::util::sha256_hex;
@@ -505,11 +507,11 @@ fn public_digest(value: &str) -> Option<&str> {
 }
 
 fn review_verdict(event: &Event) -> Option<&'static str> {
-    [event.ai_review.as_deref(), event.vlm_verdict.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
-        .find_map(|review| match review["verdict"].as_str() {
+    event
+        .vlm_verdict
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|review| match review["verdict"].as_str() {
             Some("likely_true") => Some("likely_true"),
             Some("likely_false") => Some("likely_false"),
             Some("uncertain") => Some("uncertain"),
@@ -630,6 +632,7 @@ fn semantic_search(
         Err(SearchError::Disabled) => {
             Ok(json!({"available": false, "items": [], "status": "disabled"}))
         }
+        Err(SearchError::GpuPaused(reason)) => Err(ToolError::unavailable(&reason)),
         Err(SearchError::InvalidQuery | SearchError::Encoding) => Err(ToolError::invalid(
             "请填写 1 至 256 个字符或提供一个起始事件",
         )),
@@ -774,53 +777,17 @@ fn evidence(
     Ok(Outcome::event(result, event.id))
 }
 
-#[derive(Clone, Copy)]
-enum SilenceTarget {
-    Camera(i64),
-    Global,
-    Level(i64),
-    Type(&'static str),
-}
-
-impl SilenceTarget {
-    fn parse(scope: &str, target: Option<&str>) -> Option<Self> {
-        match (scope, target) {
-            ("global" | "all", _) => Some(Self::Global),
-            ("camera", Some(target)) => {
-                let id = target.parse::<i64>().ok()?;
-                (id > 0 && target == id.to_string()).then_some(Self::Camera(id))
-            }
-            ("level", Some("1")) => Some(Self::Level(1)),
-            ("level", Some("2")) => Some(Self::Level(2)),
-            ("level", Some("3")) => Some(Self::Level(3)),
-            ("type", Some(target)) => EVENT_TYPES
-                .iter()
-                .copied()
-                .find(|kind| *kind == target)
-                .map(Self::Type),
-            _ => None,
-        }
-    }
-
-    fn visible(self, scope: ToolScope<'_>) -> bool {
-        match self {
-            Self::Camera(id) => camera_visible(scope, id),
-            Self::Global | Self::Level(_) | Self::Type(_) => scope.cameras.is_none(),
-        }
-    }
-
-    fn fields(self) -> (&'static str, Option<String>) {
-        match self {
-            Self::Camera(id) => ("camera", Some(id.to_string())),
-            Self::Global => ("global", None),
-            Self::Level(level) => ("level", Some(level.to_string())),
-            Self::Type(kind) => ("type", Some(kind.to_owned())),
-        }
+fn silence_target_visible(target: SilenceTarget<'_>, scope: ToolScope<'_>) -> bool {
+    match target {
+        SilenceTarget::Camera(id) => camera_visible(scope, id),
+        SilenceTarget::Global | SilenceTarget::Level(_) => scope.cameras.is_none(),
+        SilenceTarget::Type(kind) => scope.cameras.is_none() && EVENT_TYPES.contains(&kind),
     }
 }
 
-fn visible_silence(row: &Silence, scope: ToolScope<'_>) -> Option<SilenceTarget> {
-    SilenceTarget::parse(&row.scope, row.target.as_deref()).filter(|target| target.visible(scope))
+fn visible_silence<'a>(row: &'a Silence, scope: ToolScope<'_>) -> Option<SilenceTarget<'a>> {
+    SilenceTarget::parse(&row.scope, row.target.as_deref())
+        .filter(|target| silence_target_visible(*target, scope))
 }
 
 fn silences(store: &Store, scope: ToolScope<'_>, active_only: bool) -> Result<Value, ToolError> {
@@ -844,15 +811,16 @@ fn create_silence(store: &Store, scope: ToolScope<'_>, args: &Value) -> Result<V
     let camera_id = args["camera_id"].as_i64();
     let raw_target = args["target"].as_str();
     let target = match (kind, camera_id, raw_target) {
-        ("camera", Some(id), None) => Some(SilenceTarget::Camera(id)),
+        ("camera", Some(id), None) if id > 0 => Some(SilenceTarget::Camera(id)),
         ("global" | "all", None, None) => Some(SilenceTarget::Global),
         ("camera" | "level" | "type", None, Some(target)) => {
             SilenceTarget::parse(kind, Some(target))
         }
         _ => None,
     }
+    .filter(|target| !matches!(target, SilenceTarget::Type(kind) if !EVENT_TYPES.contains(kind)))
     .ok_or_else(|| ToolError::invalid("请为所选静默范围提供有效的目标"))?;
-    if !target.visible(scope)
+    if !silence_target_visible(target, scope)
         || (!matches!(target, SilenceTarget::Camera(_)) && !scope.allow_global_silence)
     {
         return Err(ToolError::denied());
@@ -860,10 +828,10 @@ fn create_silence(store: &Store, scope: ToolScope<'_>, args: &Value) -> Result<V
     if let SilenceTarget::Camera(cid) = target {
         camera(store, scope, cid)?;
     }
-    let (kind, target) = target.fields();
     let seconds = args["duration_s"].as_i64().unwrap();
     let until = time::format_iso(time::local_offset_secs(seconds));
-    let id = store.add_silence(kind, target.as_deref(), Some(reason), &until)?;
+    let id = target.save(store, Some(reason), &until)?;
+    let (kind, target) = target.fields();
     Ok(json!({"id": id, "scope": kind, "target": target, "until_ts": until}))
 }
 
@@ -902,4 +870,65 @@ fn toggle_rule(
     Ok(
         json!({"ok": true, "rule_id": id, "camera_id": cid, "enabled": enabled, "policy_revision": revision}),
     )
+}
+
+#[cfg(test)]
+mod silence_tests {
+    use super::*;
+    use crate::tests::helpers::{req, test_state_cfg_dir};
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn silence_rest_and_mcp_share_target_validation_without_expanding_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("silence.db");
+        let db = db.to_str().unwrap();
+        let store = Store::open(db).unwrap();
+        store.ensure_schema().unwrap();
+        let camera = store
+            .conn_add_camera("fixture", "unused.mp4", "file")
+            .unwrap();
+        let app = crate::build_router(test_state_cfg_dir(
+            db,
+            "",
+            false,
+            dir.path().to_str().unwrap(),
+        ));
+        let input = |scope: &str, target| json!({"scope":scope,"target":target,"duration_s":60,"reason":"fixture"});
+        let invalid = input("level", "4");
+        assert_eq!(
+            req(&app, "POST", "/api/alert-silences", Some(invalid.clone()))
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let cameras = [camera];
+        let restricted = ToolScope {
+            cameras: Some(&cameras),
+            actor: "fixture",
+            allow_image_content: false,
+            allow_global_silence: false,
+        };
+        assert!(create_silence(&store, restricted, &invalid).is_err());
+        assert!(create_silence(
+            &store,
+            restricted,
+            &json!({"scope":"global","duration_s":60,"reason":"fixture"})
+        )
+        .is_err());
+        let args = input("camera", &camera.to_string());
+        assert_eq!(
+            req(&app, "POST", "/api/alert-silences", Some(args.clone()))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert!(create_silence(&store, restricted, &args).is_ok());
+        let rows = store.silences().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].scope.as_str(), rows[0].target.as_deref()),
+            (rows[1].scope.as_str(), rows[1].target.as_deref())
+        );
+    }
 }

@@ -21,7 +21,7 @@ pub(crate) async fn folder_images_list(
     let error_only = q.get("error_only").map(|v| v == "1").unwrap_or(false);
     let limit = parse_i64("limit").unwrap_or(60).clamp(1, 500);
     let offset = parse_i64("offset").unwrap_or(0).max(0);
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let f = ls_store::FolderImageFilter {
             camera_id,
             key,
@@ -56,7 +56,7 @@ pub(crate) async fn folder_images_summary(
         .unwrap_or(7)
         .clamp(1, 3650);
     let camera_id: Option<i64> = q.get("camera_id").and_then(|v| v.parse().ok());
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let cams = s.cameras()?;
         let rows = s.folder_image_summary(days, camera_id)?;
         let mut items: Vec<Value> = Vec::new();
@@ -202,79 +202,52 @@ pub(crate) fn folder_row_json(r: &ls_store::FolderImageRow, path_full: bool) -> 
     v
 }
 
-pub(crate) async fn folder_image_detail(
-    State(st): State<Shared>,
-    AxPath(iid): AxPath<i64>,
-) -> Response {
-    with_store(&st, |s| match s.folder_image(iid)? {
-        Some(r) => Ok(Json(folder_row_json(&r, true)).into_response()),
-        None => Ok(detail_err(StatusCode::NOT_FOUND, "image record not found").into_response()),
-    })
-}
-
-/// 与 Python folder_readable_path 同口径：记录的 path 是真实文件路径
-/// P1-3（安全审计）：containment 校验——path 必须 resolve 后位于该相机的
-/// source 目录内（或 data_dir 内的 snapshot 回退），否则 403（DB path 被污染
-/// 时防任意文件读取；对齐 Python commonpath 语义）。
+/// Only serve a recorded original physically inside its camera source or data directory.
 pub(crate) async fn folder_image_file(
     State(st): State<Shared>,
     AxPath(iid): AxPath<i64>,
 ) -> Response {
-    with_store(&st, |s| match s.folder_image(iid)? {
-        Some(r) => {
-            // containment：记录路径与相机 source 目录（或 data_dir）前缀比对
-            let allowed = match s.camera(r.camera_id).ok().flatten() {
-                Some(cam) => vec![cam.source.clone(), st.data_dir.clone()],
-                None => vec![st.data_dir.clone()],
+    use std::path::Path;
+
+    let resolved = tokio::task::spawn_blocking(move || {
+        let record = st.pool.with_read(|store| {
+            let Some(record) = store.folder_image(iid)? else {
+                return Ok(None);
             };
-            let norm = |p: &str| {
-                std::path::Path::new(p).canonicalize().ok().map(|c| {
-                    // Windows 大小写不敏感路径按分量比对：先统一 ASCII 小写再转 PathBuf，
-                    // 避免字符串 starts_with 把 `D:\data_evil` 误判在 `D:\data` 内。
-                    if cfg!(windows) {
-                        std::path::PathBuf::from(c.to_string_lossy().to_ascii_lowercase())
-                    } else {
-                        c
-                    }
-                })
-            };
-            let contained = norm(&r.path).is_some_and(|rp| {
-                allowed
-                    .iter()
-                    .filter_map(|base| norm(base))
-                    .any(|b| rp.starts_with(&b))
-            });
-            if !contained {
-                return Ok(detail_err(
-                    StatusCode::FORBIDDEN,
-                    "记录路径不在该摄像头源目录内（已拒绝）",
-                )
-                .into_response());
-            }
-            match std::fs::read(&r.path) {
-                Ok(data) => {
-                    let mt = if r.path.to_ascii_lowercase().ends_with(".png") {
-                        "image/png"
-                    } else {
-                        "image/jpeg"
-                    };
-                    Ok((
-                        [
-                            (header::CONTENT_TYPE, mt),
-                            (header::CACHE_CONTROL, "private, max-age=3600"),
-                        ],
-                        data,
-                    )
-                        .into_response())
-                }
-                Err(_) => Ok(detail_err(
-                    StatusCode::NOT_FOUND,
-                    "原图片文件不存在（可能已被系统清理）",
-                )
-                .into_response()),
-            }
-        }
-        None => Ok(detail_err(StatusCode::NOT_FOUND, "image record not found").into_response()),
+            let camera = store.camera(record.camera_id).ok().flatten();
+            Ok(Some((record.path, camera.map(|camera| camera.source))))
+        })?;
+        let Some((record, source)) = record else {
+            return Ok(Err(detail_err(
+                StatusCode::NOT_FOUND,
+                "image record not found",
+            )));
+        };
+        let path = Path::new(&record).canonicalize().ok().filter(|path| {
+            [source.as_deref(), Some(st.data_dir.as_str())]
+                .into_iter()
+                .flatten()
+                .any(|root| rooted_file(Path::new(root), path).is_some())
+        });
+        Ok::<_, rusqlite::Error>(path.ok_or_else(|| {
+            detail_err(
+                StatusCode::FORBIDDEN,
+                "记录路径不在该摄像头源目录内（已拒绝）",
+            )
+        }))
+    })
+    .await;
+    let path = match resolved {
+        Ok(Ok(Ok(path))) => path,
+        Ok(Ok(Err(response))) => return response,
+        Ok(Err(error)) => return read_store_err(error),
+        Err(_) => return server_err(),
+    };
+    stream_image(&path, true).await.unwrap_or_else(|_| {
+        detail_err(
+            StatusCode::NOT_FOUND,
+            "原图片文件不存在（可能已被系统清理）",
+        )
     })
 }
 
@@ -282,20 +255,19 @@ pub(crate) async fn folder_image_thumb(
     State(st): State<Shared>,
     AxPath(iid): AxPath<i64>,
 ) -> Response {
-    let thumb = std::path::Path::new(&st.data_dir)
-        .join("thumbs")
-        .join(format!("img_{iid}.jpg"));
-    if let Ok(data) = std::fs::read(&thumb) {
-        return (
-            [
-                (header::CONTENT_TYPE, "image/jpeg"),
-                (header::CACHE_CONTROL, "private, max-age=3600"),
-            ],
-            data,
+    let data_dir = st.data_dir.clone();
+    let thumb = tokio::task::spawn_blocking(move || {
+        rooted_file(
+            std::path::Path::new(&data_dir),
+            std::path::Path::new(&format!("thumbs/img_{iid}.jpg")),
         )
-            .into_response();
+    })
+    .await;
+    if let Ok(Some(path)) = thumb {
+        if let Ok(response) = stream_image(&path, true).await {
+            return response;
+        }
     }
-    // LS-042：无缩略图缓存时优雅回退原图 /file（此前返 415 导致缩略图全破）
     folder_image_file(State(st), AxPath(iid)).await
 }
 
@@ -310,7 +282,7 @@ pub(crate) async fn folder_images_csv(
     let start_ts = q.get("start_ts").map(|s| s.as_str());
     let end_ts = q.get("end_ts").map(|s| s.as_str());
     let error_only = q.get("error_only").map(|v| v == "1").unwrap_or(false);
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let f = ls_store::FolderImageFilter {
             camera_id,
             key,
@@ -343,4 +315,173 @@ pub(crate) async fn folder_images_csv(
         }
         Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], out).into_response())
     })
+}
+
+#[cfg(test)]
+mod image_stream_tests {
+    use crate::router::build_router;
+    use crate::tests::helpers::{req, seed_schema, test_state_cfg_dir};
+    use axum::http::{header, StatusCode};
+    use http_body_util::BodyExt;
+    use image::ImageEncoder;
+
+    #[tokio::test]
+    async fn original_images_reach_clients_in_bounded_chunks() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let data = base.join("data");
+        let source = base.join("camera");
+        let outside = base.join("camera-other");
+        for dir in [&data, &source, &outside] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let db = data.join("fixture.db");
+        seed_schema(&db);
+        let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
+        let camera = store
+            .conn_add_camera("folder", source.to_str().unwrap(), "folder")
+            .unwrap();
+        let mut random = 7_u32;
+        let raw: Vec<u8> = (0..400 * 400 * 3)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(&raw, 400, 400, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert!(bytes.len() > 3 * 64 * 1024);
+        std::fs::write(data.join("event.jpg"), &bytes).unwrap();
+        let original = source.join("original.png");
+        let rejected = outside.join("rejected.png");
+        std::fs::write(&original, &bytes).unwrap();
+        std::fs::write(&rejected, &bytes).unwrap();
+        let ts = "2026-12-06T09:00:00";
+        let eid = store
+            .add_event(&ls_store::NewEvent {
+                ts,
+                camera_id: camera,
+                type_: "no_mask",
+                level: 2,
+                track_id: 1,
+                detail: "original bytes",
+                snapshot: Some("event.jpg"),
+            })
+            .unwrap();
+        let add = |p: &std::path::Path| {
+            store
+                .add_folder_image(
+                    camera,
+                    p.to_str().unwrap(),
+                    None,
+                    1,
+                    bytes.len() as i64,
+                    ts,
+                    ts,
+                    Some(400),
+                    Some(400),
+                    0,
+                    0,
+                    0,
+                    0,
+                    "[]",
+                    "[]",
+                    false,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let iid = add(&original);
+        let denied = add(&rejected);
+        let app = build_router(test_state_cfg_dir(
+            db.to_str().unwrap(),
+            "",
+            false,
+            data.to_str().unwrap(),
+        ));
+        let thumb_url = format!("/api/folder-images/{iid}/thumb");
+        for (uri, cache_header) in [
+            (format!("/api/events/{eid}/snapshot"), None),
+            (
+                format!("/api/folder-images/{iid}/file"),
+                Some("private, max-age=3600"),
+            ),
+            (thumb_url.clone(), Some("private, max-age=3600")),
+        ] {
+            let resp = req(&app, "GET", &uri, None).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png", "{uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                cache_header
+            );
+            let mut body = resp.into_body();
+            let mut rebuilt = Vec::new();
+            let mut largest = 0;
+            while let Some(frame) = body.frame().await {
+                if let Ok(chunk) = frame.unwrap().into_data() {
+                    largest = largest.max(chunk.len());
+                    rebuilt.extend_from_slice(&chunk);
+                }
+            }
+            println!(
+                "{uri}: {} original bytes, largest chunk {largest}",
+                rebuilt.len()
+            );
+            assert_eq!(rebuilt, bytes, "{uri}");
+            assert!((1..=64 * 1024).contains(&largest), "{uri}: chunk={largest}");
+        }
+        let thumbs = data.join("thumbs");
+        std::fs::create_dir(&thumbs).unwrap();
+        let jpeg = b"\xff\xd8\xffcache";
+        std::fs::write(thumbs.join(format!("img_{iid}.jpg")), jpeg).unwrap();
+        let response = req(&app, "GET", &thumb_url, None).await;
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            jpeg
+        );
+        assert_eq!(
+            req(
+                &app,
+                "GET",
+                &format!("/api/folder-images/{denied}/file"),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(
+            req(
+                &app,
+                "GET",
+                &format!("/api/folder-images/{denied}/thumb"),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(
+            req(&app, "GET", "/api/events/99999/snapshot", None)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND,
+        );
+    }
 }

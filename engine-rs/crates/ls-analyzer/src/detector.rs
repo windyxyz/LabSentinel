@@ -27,8 +27,7 @@ pub struct DetectorConfig {
     pub conf: f32,
     pub iou: f32,
     pub min_area: f32,
-    /// UX（2026-11-21）：GPU 推理（DirectML——DX12 统一层，N/A/Intel 卡与核显
-    /// 全通吃）。默认 true；DML 初始化失败时 ls-infer 自动回落 CPU。
+    /// 默认请求 GPU；无法加载 GPU 会话时返回错误，不自动启用 CPU。
     pub use_gpu: bool,
     pub coco_context: bool,
 }
@@ -36,7 +35,6 @@ pub struct DetectorConfig {
 impl Default for DetectorConfig {
     fn default() -> Self {
         // 默认值与 sidecar env 口径一致（LS_IMGSZ/LS_CONF_THRES/LS_IOU_THRES/LS_MIN_BOX_AREA）
-        // GPU 默认开启（用户决策 2026-11-21：新设备默认 GPU，失败自动回落 CPU）
         DetectorConfig {
             model_path: None,
             imgsz: 640,
@@ -139,6 +137,7 @@ impl Detector for YoloDetector {
                 box_: d.box_,
                 score: d.score,
                 ppe: PpeStatus::Unknown,
+                native_track_id: None,
             })
             .collect())
     }

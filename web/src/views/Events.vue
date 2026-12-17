@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, nextTick, ref, watch } from 'vue'
-import { api, CHANNEL_NAMES, TYPE_TEXT, STATUS_TEXT, mediaUrl, connectEvents, downloadBinary } from '../api'
+import { api, CHANNEL_NAMES, TYPE_TEXT, STATUS_TEXT, mediaUrl, downloadBinary } from '../api'
+import { useAppState } from '../composables/useAppState'
 import AnnotatorModal from '../components/AnnotatorModal.vue'
 import AsyncState from '../components/AsyncState.vue'
 import SnapshotOverlay from '../components/SnapshotOverlay.vue'
@@ -40,10 +41,10 @@ const tlOpen = ref(false)
 const tlLoading = ref(false)
 
 function tlColor(h) {
-  if (!h.total) return 'var(--divider, #2a3648)'
-  if (h.total >= 10) return '#dc2626'
-  if (h.total >= 3) return '#b45309'
-  return '#2563eb'
+  if (!h.total) return 'var(--divider)'
+  if (h.total >= 10) return 'var(--sys-critical)'
+  if (h.total >= 3) return 'var(--sys-caution)'
+  return 'var(--accent-strong)'
 }
 async function loadTimeline() {
   tlLoading.value = true
@@ -75,10 +76,12 @@ function aiBadge(ev) {
   return v && AI_BADGE[v] ? AI_BADGE[v] : null
 }
 function aiTitle(ev) {
-  const r = ev.ai_review
-  if (!r) return 'VLM 复核结果（仅供参考，不改变处置状态）'
-  return `模型 ${r.reason ? '· ' + r.reason : ''} 置信 ${r.confidence ?? '-'}`
-    .replace('模型 ', '模型') + (ev.ai_review_model ? ` · ${ev.ai_review_model}` : '')
+  const review = ev.vlm_verdict
+  const parts = []
+  if (typeof ev.vlm_model === 'string' && ev.vlm_model.trim()) parts.push(`模型：${ev.vlm_model}`)
+  if (typeof review?.reason === 'string' && review.reason.trim()) parts.push(review.reason)
+  if (Number.isFinite(review?.confidence)) parts.push(`置信度：${review.confidence}`)
+  return `${parts.length ? parts.join(' · ') : 'VLM 复核结果'}（仅供参考，不改变处置状态）`
 }
 const drawer = ref(null)        // 详情抽屉：当前事件对象
 const previewUnavailable = ref(false)
@@ -102,7 +105,7 @@ const deliveryReload = ref(0)
 const retrying = ref(null)
 const actionNotice = ref('')
 const DELIVERY_LABELS = { ok: '渠道已接收', pending: '等待发送', sending: '正在发送', retry: '等待重试', failed: '失败', dead_letter: '重试结束', unconfirmed: '待核实' }
-const actorLabel = actor => actor === 'admin' ? '管理员' : actor === 'anonymous(auth-off)' ? '本机操作' : (actor || '—').replace(/^device:/, '')
+const actorLabel = actor => actor === 'admin' ? '管理员' : actor === 'anonymous(auth-off)' ? '本机操作' : (actor || '—')
 
 watch(() => drawer.value?.id, async (id, _, onCleanup) => {
   notes.value = []
@@ -241,9 +244,8 @@ async function load() {
   if (q.value) params.q = q.value
   if (aiVerdict.value) params.ai_verdict = aiVerdict.value
   try {
-    const [newRows, count] = await Promise.all([api.events(params), api.eventsCount(params)])
-    const newTotal = count?.count
-    if (seq !== loadSeq) return  // 已有更新的请求在途，丢弃旧结果
+    const { rows: newRows, total: newTotal } = await api.eventsPage(params)
+    if (seq !== loadSeq) return
     rows.value = Array.isArray(newRows) ? newRows : []
     total.value = Number(newTotal) || 0
     // 有旧数据时刷新失败只出提示（AsyncState 的 error 分支会隐藏内容）
@@ -360,8 +362,8 @@ onMounted(() => {
   window.addEventListener('keydown', onKey)
   load(); loadTimeline()
   openLinkedEvent()
-  stopEventUpdates = connectEvents(() => {}, null, (event) => {
-    if (event.op !== 'recording_update' || event.has_video !== true) return
+  stopEventUpdates = useAppState().subscribeEvents(({ kind, event }) => {
+    if (kind !== 'update' || event.op !== 'recording_update' || event.has_video !== true) return
     const index = rows.value.findIndex(row => row.id === event.id)
     if (index >= 0) rows.value[index] = { ...rows.value[index], has_video: true }
     if (drawer.value?.id === event.id) drawer.value = { ...drawer.value, has_video: true }
@@ -566,26 +568,26 @@ async function rememberSpot(event) {
     <details class="tl-box" @toggle="onToggleTimeline">
       <summary style="cursor:pointer">事件时间线（近 7 天，点击小时格筛选）</summary>
       <p v-if="tlLoading" class="muted" style="margin:6px 0">加载中…</p>
-      <div v-else-if="tl" style="overflow-x:auto">
+      <div v-else-if="tl && Array.isArray(tl.days_list)" style="overflow-x:auto">
         <div style="min-width:520px">
-          <div v-for="d in tl.days_list" :key="d.date" style="display:flex; align-items:center; gap:4px; margin-top:3px">
-            <span class="muted" style="width:76px; flex:none; font-size:12px">{{ d.date.slice(5) }}</span>
+          <div v-for="d in tl.days_list" :key="d?.date" style="display:flex; align-items:center; gap:4px; margin-top:3px">
+            <span class="muted" style="width:76px; flex:none; font-size:12px">{{ String(d?.date || '').slice(5) }}</span>
             <div style="display:grid; grid-template-columns:repeat(24, 1fr); gap:2px; flex:1">
-              <div v-for="h in d.hours" :key="h.hour"
-                   :title="`${d.date} ${String(h.hour).padStart(2, '0')}:00 — ${h.total} 条事件${h.l3 ? `（L3 ${h.l3}）` : ''}`"
+              <div v-for="h in (Array.isArray(d?.hours) ? d.hours : [])" :key="h.hour"
+                   :title="`${d?.date || ''} ${String(h.hour).padStart(2, '0')}:00 — ${h.total} 条事件${h.l3 ? `（L3 ${h.l3}）` : ''}`"
                    :style="{ background: tlColor(h), height: '16px', borderRadius: '3px',
                              cursor: h.total ? 'pointer' : 'default', position: 'relative' }"
                    @click="jumpHour(d, h)">
                 <span v-if="h.l3" style="position:absolute; top:-5px; right:-2px; font-size:9px;
-                      background:#dc2626; color:#fff; border-radius:8px; padding:0 4px; line-height:1.4">{{ h.l3 }}</span>
+                      background:var(--sys-critical); color:var(--on-accent); border-radius:8px; padding:0 4px; line-height:1.4">{{ h.l3 }}</span>
               </div>
             </div>
-            <span class="muted" style="width:40px; flex:none; text-align:right; font-size:12px">{{ d.total }}</span>
+            <span class="muted" style="width:40px; flex:none; text-align:right; font-size:12px">{{ d?.total ?? 0 }}</span>
           </div>
           <p class="muted" style="font-size:11px; margin:6px 0 0">
-            图例：<span style="color:#2563eb">1-2</span> /
-            <span style="color:#b45309">3-9</span> /
-            <span style="color:#dc2626">≥10</span>（灰=无事件；红角标=L3 数）</p>
+            图例：<span style="color:var(--accent-strong)">1-2</span> /
+            <span style="color:var(--sys-caution)">3-9</span> /
+            <span style="color:var(--sys-critical)">≥10</span>（灰=无事件；红角标=L3 数）</p>
         </div>
       </div>
     </details>
@@ -780,11 +782,11 @@ button { min-height: 40px; }
 /* ---- 任务37：375px 下表格 9 列曾被压成一字一行；给最小宽度，让滚动发生在容器内 ---- */
 .events-table { min-width: 760px; }
 .events-table th, .events-table td { white-space: nowrap; }
-/* 首列时间 sticky：横向滚动时保持可见（背景用卡片色防透字） */
+/* 首列复选框 sticky：横向滚动时保持可见（背景用不透明对话框底色防透字） */
 .events-table th.col-time,
 .events-table td:first-child {
   position: sticky; left: 0;
-  background: var(--card-bg, #fff);
+  background: var(--dialog-bg);
   z-index: 1;
 }
 /* ---- 事件详情抽屉（17A）：WinUI ContentDialog 风格，全部用主线令牌 ---- */
@@ -828,8 +830,8 @@ button { min-height: 40px; }
 @media (max-width: 480px) {
   .drawer { width: 100vw; border-radius: 0; }
 }
-/* 任务132：AI 复核徽标（仅供参考） */
-.ai-warn { color: #b45309; font-weight: 600; }
-.ai-ok { color: #16a34a; }
-.ai-mute { color: #6b7280; }
+/* 任务132：AI 复核徽标（仅供参考，统一设计令牌） */
+.ai-warn { color: var(--sys-caution); font-weight: 600; }
+.ai-ok { color: var(--sys-success); }
+.ai-mute { color: var(--text-secondary); }
 </style>

@@ -56,7 +56,6 @@ function mockFetch(responses) {
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.removeItem('ls-wall-view-console')
-  localStorage.removeItem('ls-wall-view-9')
 })
 
 describe('Wall.vue（LS-051 全屏值守）', () => {
@@ -91,70 +90,15 @@ describe('Wall.vue（LS-051 全屏值守）', () => {
   })
 })
 
-it('分享链接校验后锁定值守视图并保留本机管理令牌', async () => {
-  history.replaceState(null, '', '/#/wall?readonly_token=share-test')
-  localStorage.setItem('admin_token', 'local-admin')
-  const fetch = mockFetch({ 'GET /api/share-links/verify': { valid: true } })
-  const App = (await import('../src/App.vue')).default
-  const wallStub = { props: ['readonly'], template: '<div>{{ readonly ? "只读视图" : "值守视图" }}</div>' }
-  const view = mount(App, { global: { stubs: { Wall: wallStub } } })
-  try {
-    await flushPromises()
-    expect(view.text()).toBe('只读视图')
-    expect(view.find('nav').exists()).toBe(false)
-    expect(fetch.mock.calls[0][1].headers['X-Admin-Token']).toBe('share-test')
-    expect(localStorage.getItem('admin_token')).toBe('local-admin')
-    expect(location.hash).toBe('#/wall')
-  } finally {
-    view.unmount()
-    history.replaceState(null, '', '/')
-    sessionStorage.removeItem('ls_readonly_token')
-    localStorage.removeItem('admin_token')
-  }
-})
-
-it('启用本机密码后在登录前隐藏产品视图，登录后用会话访问', async () => {
-  const App = (await import('../src/App.vue')).default
-  localStorage.setItem('admin_token', 'previous-browser-token')
-  let signedIn = false
-  const fetch = vi.fn(async (url, opts) => {
-    if (url === '/api/access/login') {
-      expect(JSON.parse(opts.body).password).toBe('local-fixture-password')
-      expect(opts.headers['X-Admin-Token']).toBeUndefined()
-      signedIn = true
-      return { ok: true, json: async () => ({ ok: true }) }
-    }
-    expect(url).toBe('/api/access/status')
-    return { ok: true, json: async () => ({ required: true, signed_in: signedIn, local: true, password_supported: true }) }
-  })
-  vi.stubGlobal('fetch', fetch)
-  const view = mount(App, { global: { stubs: { Insights: true, Welcome: true } } })
-  try {
-    expect(view.find('nav').exists()).toBe(false)
-    await flushPromises()
-    expect(view.get('h1').text()).toBe('登录')
-    expect(view.find('nav').exists()).toBe(false)
-    await view.get('input[type="password"]').setValue('local-fixture-password')
-    await view.get('form').trigger('submit')
-    await flushPromises()
-    expect(view.find('nav').exists()).toBe(true)
-    expect(view.get('.sign-out').text()).toBe('退出登录')
-  } finally {
-    view.unmount()
-    localStorage.removeItem('admin_token')
-  }
-})
-
-it('授权设备按分组值守，能在大屏处置事件并记住布局', async () => {
+it('分组值守能在大屏处置事件并记住布局', async () => {
   const Wall = (await import('../src/views/Wall.vue')).default
   const fetch = mockFetch({
     'GET /api/cameras': [{ id: 2, name: 'A room', type: 'rtsp', group_name: 'A' }, { id: 3, name: 'B room', type: 'rtsp', group_name: 'B' }],
     'GET /api/events': [{ id: 4, camera_id: 2, detail: 'A event' }, { id: 5, camera_id: 3, detail: 'B event' }],
-    'GET /api/stats/daily': { days: [{ l2: 2, l3: 0 }] },
+    'GET /api/stats/summary': { today_total: 2, today_compliant: 2 },
     'POST /api/events/4/status': { ok: true },
   })
   const w = mount(Wall, {
-    props: { readonly: true, device: { id: 9, name: 'QA tablet', can_triage: true } },
     global: { stubs: { CameraPreview: true, VideoOverlayCanvas: true } },
   })
   try {
@@ -163,11 +107,10 @@ it('授权设备按分组值守，能在大屏处置事件并记住布局', asyn
     await w.get('select[aria-label="宫格切换"]').setValue('4')
     expect(w.text()).toContain('A event')
     expect(w.text()).not.toContain('B event')
-    expect(w.text()).not.toContain('抓拍入池')
     await w.get('.event-actions button').trigger('click')
     await flushPromises()
     expect(fetch.mock.calls.some(([url, opts]) => url === '/api/events/4/status' && JSON.parse(opts.body).status === 'acked')).toBe(true)
     expect(w.get('.event-state').text()).toBe('已处置')
-    expect(JSON.parse(localStorage.getItem('ls-wall-view-9'))).toEqual({ grid: 4, group: 'A' })
+    expect(JSON.parse(localStorage.getItem('ls-wall-view-console'))).toEqual({ grid: 4, group: 'A' })
   } finally { w.unmount() }
 })

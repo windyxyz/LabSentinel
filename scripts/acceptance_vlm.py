@@ -36,9 +36,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import mock_vlm_server as mock  # noqa: E402
 
-EXE = Path(os.environ.get(
-    "LS_SERVER_EXE",
-    r"C:\Users\User\devtools\ls-target\debug\labsentinel-server.exe"))
+_DEFAULT_TARGET = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "engine-rs" / "target")))
+_EXE_NAME = "labsentinel-server.exe" if sys.platform == "win32" else "labsentinel-server"
+EXE = Path(os.environ.get("LS_SERVER_EXE", str(_DEFAULT_TARGET / "debug" / _EXE_NAME)))
 CREATE_NO_WINDOW = 0x0800_0000 if sys.platform == "win32" else 0
 
 ok_all = True

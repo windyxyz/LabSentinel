@@ -2,7 +2,6 @@
 // WebrtcPlayer 在 jsdom 无 RTCPeerConnection/WebSocket——测试先挂最小 stub。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import { api, adminToken } from '../src/api'
 
 function mockFetch(responses) {
   const fn = vi.fn().mockImplementation((url, opts = {}) => {
@@ -38,10 +37,9 @@ function stubWebApis() {
   vi.stubGlobal('btoa', (s) => Buffer.from(s, 'binary').toString('base64'))
 }
 
-beforeEach(() => { stubWebApis(); adminToken.set('adm') })
+beforeEach(() => { stubWebApis() })
 afterEach(() => {
   vi.unstubAllGlobals()
-  adminToken.set('')
 })
 
 describe('Wall.vue（T-709）', () => {

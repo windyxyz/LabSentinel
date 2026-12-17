@@ -132,10 +132,10 @@ function finish() {
           </select>
         </div>
         <div class="row" style="margin:8px 0">
-          <input v-model="form.source" placeholder="接入地址（RTSP 地址 / 图片文件夹路径）" style="flex:1" />
-          <button v-if="form.type === 'folder'" class="ghost" @click="pickSource">浏览…</button>
+          <input v-model="form.source" placeholder="接入地址（RTSP 地址 / 图片文件夹或视频路径）" style="flex:1" />
+          <button v-if="form.type === 'folder' || form.type === 'file'" class="ghost" @click="pickSource">浏览…</button>
         </div>
-        <FsPicker ref="fsPick" title="选择图片文件夹" @pick="onPicked" />
+        <FsPicker ref="fsPick" :title="form.type === 'file' ? '选择视频文件' : '选择图片文件夹'" :video="form.type === 'file'" @pick="onPicked" />
         <p v-if="msg" class="muted">{{ msg }}</p>
         <div class="wfoot">
           <button class="ghost" @click="step = 1">上一步</button>
@@ -145,7 +145,7 @@ function finish() {
 
       <div v-else-if="step === 3">
         <h2>② 选择检测模型</h2>
-        <p class="muted">本地模型来自 models/ 目录；也可跳过（后续在「模型管理」页随时选择），或改用外部联网模型（见「模型管理」页说明）。</p>
+        <p class="muted">本地模型来自 models/ 目录；也可跳过（后续在「设置 → 模型与检测」随时选择或配置联网 VLM 模型）。</p>
         <div v-for="m in models" :key="m.path" class="wstep" @click="pickModel(m.path)">
           <b>{{ m.name }}</b>
           <p class="muted">{{ Math.round(m.size_bytes / 1048576) }} MB · {{ m.path }}</p>
@@ -159,21 +159,13 @@ function finish() {
 
       <div v-else-if="step === 4">
         <h2>③ 设置通知方式</h2>
-        <p class="muted">先启动监控源并打开画面确认首帧，再保存告警渠道并发送一条测试消息。</p>
+        <p class="muted">先在「监控源」启动来源并确认首帧，再在「告警」配置通知渠道并发送测试消息。</p>
         <div class="row">
-          <a :href="cameraId ? `#/sources/cams?camera=${cameraId}` : '#/sources/cams'" @click="finish">确认首帧</a>
+          <a :href="cameraId ? `#/sources/cams?camera=${cameraId}` : '#/sources/cams'" @click="finish">前往监控源确认首帧</a>
           <a href="#/alerts" @click="finish">配置并测试告警</a>
         </div>
         <div class="wfoot">
-          <button class="primary" @click="finish">完成</button>
-        </div>
-      </div>
-
-      <div v-else-if="step === 5">
-        <h2>配置完成 🎉</h2>
-        <p class="muted">已进入仪表盘。摄像头可在「摄像头」页启停，事件在「事件查询」页检索，随时可回这里调整配置。</p>
-        <div class="wfoot">
-          <button class="primary" @click="finish">开始使用</button>
+          <button class="primary" @click="finish">完成并开始使用</button>
         </div>
       </div>
     </div>

@@ -1,13 +1,12 @@
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use ls_store::{NewMcpToken, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::access::BrowserAccess;
-use crate::middleware::{is_api_admin, provided_token};
+use crate::remote_access::ClientAccess;
 use crate::state::Shared;
 use crate::util::{detail_err, server_err, sha256_hex, with_store};
 
@@ -48,22 +47,12 @@ impl Policy {
     }
 }
 
-fn admin_allowed(st: &Shared, browser: &BrowserAccess, headers: &HeaderMap) -> bool {
-    !browser.share
-        && browser.device.is_none()
-        && (browser.client.local
-            || (browser.client.secure
-                && (browser.session.is_some()
-                    || is_api_admin(st, provided_token(headers).as_deref())))
-            || (st.testing && browser.client.ip.is_none()))
+fn admin_allowed(client: &ClientAccess) -> bool {
+    !client.is_remote
 }
 
 fn denied() -> Response {
-    detail_err(
-        StatusCode::FORBIDDEN,
-        "MCP 设置需要本机管理权限或受信 HTTPS 管理会话",
-    )
-    .into_response()
+    detail_err(StatusCode::FORBIDDEN, "MCP 设置仅允许在本机控制台操作").into_response()
 }
 
 fn private(mut response: Response) -> Response {
@@ -75,10 +64,9 @@ fn private(mut response: Response) -> Response {
 
 pub(crate) async fn config(
     State(st): State<Shared>,
-    Extension(browser): Extension<BrowserAccess>,
-    headers: HeaderMap,
+    Extension(client): Extension<ClientAccess>,
 ) -> Response {
-    if !admin_allowed(&st, &browser, &headers) {
+    if !admin_allowed(&client) {
         return denied();
     }
     private(with_store(&st, |store| {
@@ -99,11 +87,10 @@ pub(crate) struct UpdatePolicy {
 
 pub(crate) async fn update_config(
     State(st): State<Shared>,
-    Extension(browser): Extension<BrowserAccess>,
-    headers: HeaderMap,
+    Extension(client): Extension<ClientAccess>,
     Json(update): Json<UpdatePolicy>,
 ) -> Response {
-    if !admin_allowed(&st, &browser, &headers) {
+    if !admin_allowed(&client) {
         return denied();
     }
     static POLICY_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -153,10 +140,9 @@ pub(crate) async fn update_config(
 
 pub(crate) async fn tokens(
     State(st): State<Shared>,
-    Extension(browser): Extension<BrowserAccess>,
-    headers: HeaderMap,
+    Extension(client): Extension<ClientAccess>,
 ) -> Response {
-    if !admin_allowed(&st, &browser, &headers) {
+    if !admin_allowed(&client) {
         return denied();
     }
     private(with_store(&st, |store| Ok(Json(store.mcp_tokens()?))))
@@ -172,11 +158,10 @@ pub(crate) struct CreateToken {
 
 pub(crate) async fn issue_token(
     State(st): State<Shared>,
-    Extension(browser): Extension<BrowserAccess>,
-    headers: HeaderMap,
+    Extension(client): Extension<ClientAccess>,
     Json(mut input): Json<CreateToken>,
 ) -> Response {
-    if !admin_allowed(&st, &browser, &headers) {
+    if !admin_allowed(&client) {
         return denied();
     }
     let name = input.name.trim();
@@ -237,11 +222,10 @@ pub(crate) async fn issue_token(
 
 pub(crate) async fn revoke_token(
     State(st): State<Shared>,
-    Extension(browser): Extension<BrowserAccess>,
-    headers: HeaderMap,
+    Extension(client): Extension<ClientAccess>,
     Path(id): Path<i64>,
 ) -> Response {
-    if !admin_allowed(&st, &browser, &headers) {
+    if !admin_allowed(&client) {
         return denied();
     }
     private(with_store(&st, |store| {
@@ -254,11 +238,10 @@ pub(crate) async fn revoke_token(
 
 pub(crate) async fn verify_receipt(
     State(st): State<Shared>,
-    Extension(browser): Extension<BrowserAccess>,
-    headers: HeaderMap,
+    Extension(client): Extension<ClientAccess>,
     Json(receipt): Json<Value>,
 ) -> Response {
-    if !admin_allowed(&st, &browser, &headers) {
+    if !admin_allowed(&client) {
         return denied();
     }
     private(with_store(&st, |store| {

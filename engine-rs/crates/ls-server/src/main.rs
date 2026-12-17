@@ -16,10 +16,9 @@
 
 use std::sync::Arc;
 
-mod access;
 mod discovery;
 mod fernet;
-mod pdf;
+mod remote_access;
 
 use axum::routing::{delete, get, get_service, post, put};
 use axum::Router;
@@ -31,9 +30,9 @@ use tower_http::services::{ServeDir, ServeFile};
 
 // ---- 2026-11-12 批次 A：按功能域拆分（结构化重构，机械搬移零逻辑改动）----
 // 原 middleware::{self,..} 导入已改 `middleware::Next`（根 `mod middleware` 让名）。
+mod compute;
 mod envfile;
 mod face;
-mod genai;
 mod go2rtc;
 mod gpu_enum;
 mod handlers;
@@ -41,8 +40,8 @@ mod local_face;
 mod local_vlm;
 mod mcp;
 mod middleware;
+mod minisig;
 mod performance;
-mod plugins;
 mod router;
 mod semantic;
 #[cfg(windows)]
@@ -60,7 +59,7 @@ mod detect;
 
 pub(crate) use detect::{
     detect_config_get, detect_config_put, detect_models, detect_profile_activate,
-    detect_profile_delete, detect_profile_upsert, detect_profiles_get, detect_test, detect_usage,
+    detect_profile_delete, detect_profile_upsert, detect_profiles_get, detect_test,
 };
 
 // RA4.2（ADR-0011）：版本归档/回滚（install_portable 语义的 Rust 实现）
@@ -95,7 +94,7 @@ mod url {
 pub(crate) use handlers::*;
 pub(crate) use middleware::{guard_middleware, static_cache_policy};
 pub use router::{build_router, dump_routes, ROUTE_INVENTORY};
-pub(crate) use state::{AppState, PairState, Shared};
+pub(crate) use state::{AppState, Shared};
 
 /// LS-045：启动前读取 `.env`（安装根优先，其次当前目录），仅填充未设置的环境变量
 /// （绝不覆盖已有的系统/命令行环境变量）。
@@ -296,16 +295,6 @@ async fn run_server() -> i32 {
             );
             std::process::exit(0);
         }
-        if a == "--access-recovery-code" {
-            match access::recovery_code(&db_path) {
-                Ok(code) => println!("本机访问恢复码（十分钟内有效）\n{code}"),
-                Err(err) => {
-                    eprintln!("[access] {err}");
-                    std::process::exit(2);
-                }
-            }
-            return 0;
-        }
         // RA4（ADR-0011）：health_check.py 消解件——真起服务于 127.0.0.1:0，
         // 轮询 /api/health/ready ≤60s（Inno finalize/升级后自检调用；exit 0=通过）。
         if a == "--selftest-http" {
@@ -351,11 +340,6 @@ async fn run_server() -> i32 {
     // - 前端目录：LS_WEB_DIST 优先；发行形态用 <安装根>/web（包内布局），
     //   源码开发用 web/dist——此前安装版根路径 404 即因默认 web/dist 不存在。
     let token = std::env::var("LS_ADMIN_TOKEN").unwrap_or_default();
-    let read_token = std::env::var("LS_READ_TOKEN").unwrap_or_default();
-    let read_protected = service_mode
-        || std::env::var("LS_AUTH_READ_PROTECTED")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
     // RA4.2：版本号优先 LS_VERSION，其次包内 VERSION/app/VERSION（发行包自带），最后兜底
     let version = env_path("LS_VERSION").unwrap_or_else(|| deploy::read_version(&install_root));
     let web_dist = env_path("LS_WEB_DIST").unwrap_or_else(|| {
@@ -380,17 +364,20 @@ async fn run_server() -> i32 {
         crate::logger::error("[service] 缺少管理令牌，请重新执行服务安装命令重新生成");
         return 2;
     }
-    if !is_loopback_host(&host) && token.trim().is_empty() {
-        let msg = format!(
-            "拒绝启动：LS_HOST={host} 为非回环地址，但未配置 LS_ADMIN_TOKEN。\n\
-             局域网/远程暴露必须设置足够长的管理令牌（LS_ADMIN_TOKEN），可在 .env 或环境变量中配置。"
-        );
-        eprintln!("[ls-server] {msg}");
-        crate::wincon::fatal_error_box("LabSentinel 安全拦截", &msg);
-        return 2;
+    let mut trusted_hosts: Vec<String> = vec!["127.0.0.1".into(), "localhost".into(), "::1".into()];
+    for lan_ip in discovery::lan_addresses() {
+        if !trusted_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&lan_ip))
+        {
+            trusted_hosts.push(lan_ip);
+        }
     }
-    let mut trusted_hosts = vec!["127.0.0.1".into(), "localhost".into(), "::1".into()];
-    if !is_loopback_host(&host) && host != "0.0.0.0" && host != "::" {
+    if !is_loopback_host(&host)
+        && host != "0.0.0.0"
+        && host != "::"
+        && !trusted_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
+    {
         trusted_hosts.push(host.clone());
     }
     if let Ok(extra) = std::env::var("LS_TRUSTED_HOSTS") {
@@ -400,35 +387,65 @@ async fn run_server() -> i32 {
             }
         }
     }
+    let _ = std::fs::create_dir_all(&data_dir);
+    let pool = match ls_store::StorePool::open(&db_path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[ls-server] 无法打开数据库 {db_path}: {e}");
+            return 1;
+        }
+    };
+    if let Err(error) = pool.with_write(|store| {
+        if store.ensure_schema()? {
+            println!(
+                "[ls-server] 全新库——已自举 v{} schema",
+                ls_store::SCHEMA_VERSION_LATEST
+            );
+        } else {
+            store.migrate()?;
+        }
+        Ok(())
+    }) {
+        eprintln!("[ls-server] 数据库初始化或迁移失败，未启动服务: {error}");
+        return 1;
+    }
+    let remote = pool
+        .with_read(|s| {
+            Ok(remote_access::RemoteAccess::load(
+                s,
+                std::path::Path::new(&data_dir),
+            ))
+        })
+        .unwrap_or_else(|_| {
+            let mem = ls_store::Store::open(":memory:").expect("mem");
+            let _ = mem.ensure_schema();
+            remote_access::RemoteAccess::load(&mem, std::path::Path::new(&data_dir))
+        });
+    let mut job_config = ls_jobs::JobsConfig::from_env(std::path::Path::new(&db_path));
+    job_config.data_dir = std::path::PathBuf::from(&data_dir);
+    job_config.backup.data_dir = job_config.data_dir.clone();
     let jobs = Arc::new(ls_jobs::Jobs::new(
         std::path::PathBuf::from(&db_path),
-        ls_jobs::JobsConfig::from_env(std::path::Path::new(&db_path)),
+        job_config,
     ));
+    let compute = crate::compute::ComputeRuntime::load_preference(&pool);
     let st = Arc::new(AppState {
         db_path,
+        pool,
         admin_token: token,
-        read_token,
-        read_protected,
-        access: access::AccessControl::new(
-            std::env::var("LS_TRUST_PROXY").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
-        ),
+        remote,
         trusted_hosts,
         allowed_origins: vec![],
-        // 2026-11-21：web_dist 已按发行/源码布局解析（LS_WEB_DIST 仍可覆盖）
         web_dist,
         data_dir,
         version,
         events_tx: broadcast::channel(256).0,
         jobs,
-        pair_state: std::sync::Mutex::new(PairState::default()),
         testing: std::env::var("LS_TESTING")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false),
         workers: worker::Workers::default(),
-        // RA2-S2：MQTT 事件桥（默认关零行为变化；连接失败不阻塞事件链——库保证）
         mqtt: ls_jobs::mqtt_from_env().map(Arc::new),
-        plugins: plugins::PluginManager::default(),
-        genai: genai::GenAI::from_env(),
         go2rtc: Arc::new(go2rtc::Go2rtcSupervisor::new(true)),
         detections: Default::default(),
         faces: Default::default(),
@@ -436,15 +453,11 @@ async fn run_server() -> i32 {
         local_vlm: Default::default(),
         semantic: Default::default(),
         storage: Default::default(),
+        compute,
     });
-    // R2-305：网页端配置的渠道（app_settings alert.*，Fernet 解密）注入 ls-jobs
-    // escalation 发送——"网页端保存企微 webhook → rust 路径生效"的真实验收点。
-    // 解密失败的渠道（Windows DPAPI 密文）跳过（如实降级）；无 DB 覆盖回退 env。
-    if let Ok(s) = ls_store::Store::open(&st.db_path) {
-        // UX（2026-11-21）：快照构造抽为 channels_from_settings——启动注入与
-        // 「网页保存后即时重建」共用（保存/重置/测试/派发四处同源）
+    let _ = st.pool.with_write(|s| {
         let channels =
-            crate::handlers::alerts::channels_from_settings(&s, std::path::Path::new(&st.data_dir));
+            crate::handlers::alerts::channels_from_settings(s, std::path::Path::new(&st.data_dir));
         if !channels.is_empty() {
             println!(
                 "[ls-server] alert channels injected from app_settings: {} 渠道",
@@ -452,8 +465,32 @@ async fn run_server() -> i32 {
             );
             st.jobs.set_alert_channels(channels);
         }
-    }
-    // UX3：日志文件化 + panic hook（无黑框 ≠ 黑盒；data/logs 按天滚动 14 天）
+        if let Ok(Some(t)) = s.setting_get("alert.template.text") {
+            if !t.trim().is_empty() {
+                st.jobs.set_alert_template(t);
+            }
+        }
+        crate::detect::migrate_runtime_gpu_identity(s);
+        ls_infer::ort_session::select_directml_adapter(crate::detect::runtime_adapter(s));
+        let ort_removed = crate::storage::prepare_ort_cache_for_version(
+            s,
+            std::path::Path::new(&st.data_dir),
+            &st.version,
+        );
+        if ort_removed > 0 {
+            crate::logger::info(&format!(
+                "[start] 版本升级已清理旧版 ORT 优化图缓存 {ort_removed} 个"
+            ));
+        }
+        ls_infer::ort_session::set_ort_cache_app_version(&st.version);
+        ls_infer::ort_session::set_ort_cache_dir(Some(
+            std::path::Path::new(&st.data_dir).join(crate::storage::ORT_CACHE_DIR),
+        ));
+        if let Err(error) = s.interrupt_open_episodes(&ls_core::time::local_now_iso()) {
+            crate::logger::error(&format!("[start] 未能关闭上次运行中断的事件段: {error}"));
+        }
+        Ok(())
+    });
     let log_file = crate::logger::init(std::path::Path::new(&st.data_dir));
     crate::logger::install_panic_hook();
     crate::logger::info(&format!(
@@ -461,53 +498,14 @@ async fn run_server() -> i32 {
         st.version,
         log_file.unwrap_or_else(|| "<不可写，仅控制台>".into())
     ));
-    // RA5：独立部署自举——全新库（零 Python 部署）由 Rust 建全量 schema（幂等；
-    // 已有库走 migrate 增量列迁移——Python 退役后迁移链归 Rust）
-    if let Ok(s) = ls_store::Store::open(&st.db_path) {
-        // UX（2026-11-21）：网页端保存的告警文案（alert.template.text）注入
-        // 运行时 override——升级提醒/预览渲染即时生效、跨重启持久
-        if let Ok(Some(t)) = s.setting_get("alert.template.text") {
-            if !t.trim().is_empty() {
-                st.jobs.set_alert_template(t);
-                println!("[ls-server] 告警文案已从设置载入（网页端自定义）");
-            }
-        }
-        match s.ensure_schema() {
-            Ok(true) => println!(
-                "[ls-server] 全新库——已自举 v{} schema（Rust 形态独立部署）",
-                ls_store::SCHEMA_VERSION_LATEST
-            ),
-            Ok(false) => {
-                // UX2：存量库 v13→v14（events cascade 判定列；幂等可重复执行）
-                match s.migrate() {
-                    Ok(v) if v >= 14 => {}
-                    Ok(_) => {}
-                    Err(e) => eprintln!("[ls-server] schema 迁移失败: {e}"),
-                }
-            }
-            Err(e) => eprintln!("[ls-server] schema 自举失败: {e}"),
-        }
-    }
-    if let Ok(store) = ls_store::Store::open(&st.db_path) {
-        crate::detect::migrate_runtime_gpu_identity(&store);
-        ls_infer::ort_session::select_directml_adapter(crate::detect::runtime_adapter(&store));
-        if let Err(error) = store.interrupt_open_episodes(&ls_core::time::local_now_iso()) {
-            crate::logger::error(&format!("[start] 未能关闭上次运行中断的事件段: {error}"));
-        }
-    }
     if service_mode
-        && ls_store::Store::open(&st.db_path)
-            .and_then(|s| s.schema_version())
-            .ok()
-            != Some(ls_store::SCHEMA_VERSION_LATEST)
+        && st.pool.with_read(|s| s.schema_version()).ok() != Some(ls_store::SCHEMA_VERSION_LATEST)
     {
         crate::logger::error("[service] 数据库未就绪，请检查数据目录日志");
         return 1;
     }
-    st.access.load(&st.db_path);
     let app = build_router(st.clone());
     st.jobs.start();
-    crate::local_face::start_retention(Arc::clone(&st));
     crate::semantic::start(Arc::clone(&st));
     crate::storage::start(Arc::clone(&st));
     // LS-051：按 app_settings 决定是否托管 go2rtc（缺失二进制优雅降级，不阻塞启动）
@@ -635,28 +633,36 @@ async fn selftest_http() -> bool {
     let dir = std::env::temp_dir().join(format!("ls-selftest-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let db = dir.join("selftest.db");
+    let data = dir.join("data");
+    let _ = std::fs::create_dir_all(&data);
+    let Ok(pool) = ls_store::StorePool::open(&db.to_string_lossy()) else {
+        return false;
+    };
+    let _ = pool.with_write(|s| {
+        let _ = s.ensure_schema();
+        Ok(())
+    });
+    let remote = pool
+        .with_read(|s| Ok(remote_access::RemoteAccess::load(s, &data)))
+        .expect("remote");
     let st = Arc::new(AppState {
         db_path: db.to_string_lossy().into_owned(),
+        pool,
         admin_token: String::new(),
-        read_token: String::new(),
-        access: access::AccessControl::default(),
-        read_protected: false,
+        remote,
         trusted_hosts: vec!["127.0.0.1".into(), "localhost".into()],
         allowed_origins: vec![],
-        web_dist: String::new(), // 不挂载静态（自检只验 API/DB 链路）
-        data_dir: dir.join("data").to_string_lossy().into_owned(),
+        web_dist: String::new(),
+        data_dir: data.to_string_lossy().into_owned(),
         version: std::env::var("LS_VERSION").unwrap_or_else(|_| "0.0.0".into()),
         events_tx: broadcast::channel(16).0,
         jobs: Arc::new(ls_jobs::Jobs::new(
             db.clone(),
             ls_jobs::JobsConfig::default_for_db(&db),
         )),
-        pair_state: std::sync::Mutex::new(PairState::default()),
         testing: false,
         workers: worker::Workers::default(),
         mqtt: None,
-        plugins: plugins::PluginManager::default(),
-        genai: genai::GenAI::from_env(),
         go2rtc: Arc::new(go2rtc::Go2rtcSupervisor::new(true)),
         detections: Default::default(),
         faces: Default::default(),
@@ -664,6 +670,7 @@ async fn selftest_http() -> bool {
         local_vlm: Default::default(),
         semantic: Default::default(),
         storage: Default::default(),
+        compute: Default::default(),
     });
     // 不 start() 后台作业：自检只验 API/DB 链路（顺带消除空 DB 的 backup 噪音）
     let app = build_router(st.clone());
@@ -674,7 +681,14 @@ async fn selftest_http() -> bool {
         Ok(a) => a,
         Err(_) => return false,
     };
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
     let base = format!("http://{addr}");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(2)))

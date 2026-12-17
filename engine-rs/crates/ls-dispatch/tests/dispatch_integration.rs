@@ -309,3 +309,70 @@ fn channels_from_env_full_wire() {
     assert_eq!(em.email.port, 587);
     assert_eq!(em.email.security, "starttls");
 }
+
+#[test]
+fn webhook_body_template_end_to_end_signs_rendered_payload() {
+    let stub = spawn_stub(200, "ok");
+    let cfg = ChannelConfig {
+        url: format!("http://{}/custom", stub.addr),
+        secret: "tpl-secret".into(),
+        allow_http: true,
+        body_template: r#"{"t":"{title}","msg":"{content}","ev":"{event_type}","sev":"{severity}","cam":"{camera}","ts":"{ts}","img":"{image_base64}"}"#.into(),
+        ..Default::default()
+    };
+    let ctx = ls_dispatch::DispatchContext {
+        title: Some("实验室告警"),
+        event_type: Some("enter_no_ppe"),
+        severity: Some("严重"),
+        camera: Some("2号通风橱"),
+        ts: Some("2026-12-17T10:30:00"),
+    };
+    let d = ls_dispatch::deliver_with_context(
+        Channel::Webhook,
+        &cfg,
+        3,
+        "检测到 \"未穿实验服\"\n请核查",
+        Some(b"jpg!"),
+        &[],
+        &ctx,
+    );
+    assert!(d.ok, "自定义模板投递应成功: {:?}", d.error);
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let (_, sig, body) = &reqs[0];
+    let parsed: serde_json::Value = serde_json::from_str(body).expect("响应体应为合法 JSON");
+    assert_eq!(parsed["t"], "实验室告警");
+    assert_eq!(parsed["msg"], "检测到 \"未穿实验服\"\n请核查");
+    assert_eq!(parsed["ev"], "enter_no_ppe");
+    assert_eq!(parsed["sev"], "严重");
+    assert_eq!(parsed["cam"], "2号通风橱");
+    assert_eq!(parsed["ts"], "2026-12-17T10:30:00");
+    assert_eq!(parsed["img"], "anBnIQ==");
+
+    use hmac::Mac;
+    type H = hmac::Hmac<sha2::Sha256>;
+    let mut mac = H::new_from_slice(b"tpl-secret").unwrap();
+    mac.update(body.as_bytes());
+    let hex: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(sig.as_str(), format!("sha256={hex}"));
+}
+
+#[test]
+fn proxy_url_credentials_never_leak_on_delivery_failure() {
+    let cfg = ChannelConfig {
+        url: "http://127.0.0.1:9/hook".into(),
+        allow_http: true,
+        proxy_url: "http://proxyuser:SuperSecretPwd99@127.0.0.1:1".into(),
+        ..Default::default()
+    };
+    let d = deliver_with_backoff(Channel::Webhook, &cfg, 2, "test", None, &[]);
+    assert!(!d.ok);
+    let err = d.error.unwrap_or_default();
+    assert!(!err.contains("SuperSecretPwd99"), "代理密码泄露: {err}");
+    assert!(!err.contains("proxyuser"), "代理用户名泄露: {err}");
+}

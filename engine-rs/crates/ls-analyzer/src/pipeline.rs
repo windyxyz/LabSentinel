@@ -101,6 +101,8 @@ pub struct PersonDetection {
     pub box_: [f32; 4],
     pub score: f32,
     pub ppe: PpeStatus,
+    /// 可选原生跟踪 ID（如 DETR/MOT 端到端跟踪器提供时直接复用并跳过 ByteTrack）。
+    pub native_track_id: Option<i64>,
 }
 
 #[derive(serde::Serialize)]
@@ -141,6 +143,10 @@ pub trait Detector: Send {
     fn inference_device(&self) -> Option<ls_infer::yolo::InferenceDevice> {
         None
     }
+
+    fn provides_native_tracks(&self) -> bool {
+        false
+    }
 }
 
 /// 无推理后端：保留管线/事件通道，不产事件（T-325 前）。
@@ -169,7 +175,12 @@ pub struct CameraPipeline {
     zones: Vec<ZoneSpec>,
     rules: Vec<RuleSpec>,
     calendar: HashMap<String, String>,
+    tracker_config: ByteTrackConfig,
     tracker: ByteTrack,
+    active_tracker: &'static str,
+    native_session_offset: i64,
+    last_used_native: Option<bool>,
+    native_last_seen: HashMap<i64, u64>,
     hysteresis: ls_core::state::Hysteresis,
     zone_states: HashMap<i64, ZoneState>,
     /// (rule_id, track_id) -> 最近触发帧序号
@@ -184,6 +195,8 @@ pub struct CameraPipeline {
     last_tracks: Vec<LiveTrack>,
     occluded_tracks: Vec<([f32; 4], i64)>,
     last_ppe_sample: PpeSample,
+    last_ppe_error: Option<String>,
+    last_ppe_executed: bool,
     ppe_elapsed: Option<Duration>,
     ppe_timings: PpeTimings,
     continuous_ppe: bool,
@@ -216,6 +229,10 @@ pub trait PpeRunner: Send {
 
     fn last_timings(&self) -> PpeTimings {
         PpeTimings::default()
+    }
+
+    fn last_error(&self) -> Option<&str> {
+        None
     }
 
     /// 对整帧跑一次 PPE 证据检测，按人框归属返回每人状态（与 Python
@@ -251,11 +268,12 @@ impl CameraPipeline {
         exit_frames: u32,
     ) -> Self {
         let fps = camera.analysis_fps.max(1.0);
-        let tracker = ByteTrack::new(ByteTrackConfig {
+        let tracker_config = ByteTrackConfig {
             frame_rate: fps.round() as u32,
             lost_track_buffer: (fps * 3.0) as u32,
             ..ByteTrackConfig::default()
-        });
+        };
+        let tracker = ByteTrack::new(tracker_config);
         let hysteresis = ls_core::state::Hysteresis {
             enter_frames,
             exit_frames,
@@ -269,7 +287,12 @@ impl CameraPipeline {
             zones,
             rules,
             calendar,
+            tracker_config,
             tracker,
+            active_tracker: "bytetrack",
+            native_session_offset: 0,
+            last_used_native: None,
+            native_last_seen: HashMap::new(),
             hysteresis,
             zone_states,
             last_fire: HashMap::new(),
@@ -278,6 +301,8 @@ impl CameraPipeline {
             last_tracks: Vec::new(),
             occluded_tracks: Vec::new(),
             last_ppe_sample: PpeSample::default(),
+            last_ppe_error: None,
+            last_ppe_executed: false,
             ppe_elapsed: None,
             ppe_timings: PpeTimings::default(),
             continuous_ppe: false,
@@ -294,6 +319,30 @@ impl CameraPipeline {
     /// T-325/Q-14：注入 PPE 检测器（`None` 时保持「仅人员检测」）。
     pub fn set_ppe(&mut self, ppe: Option<Box<dyn PpeRunner>>) {
         self.ppe = ppe;
+    }
+
+    /// 当前实际生效的跟踪源（`"native"` 与 `"bytetrack"` 互斥）。
+    pub fn active_tracker(&self) -> &'static str {
+        self.active_tracker
+    }
+
+    /// 断开重连或切换跟踪源时隔离新旧跟踪会话，防止跨会话 ID 串号或旧区状态残留。
+    pub fn reset_tracking_session(&mut self) {
+        self.tracker = ByteTrack::new(self.tracker_config);
+        self.zone_states.clear();
+        for z in &self.zones {
+            self.zone_states
+                .insert(z.id, ZoneState::new(z.spatial.hysteresis(self.hysteresis)));
+        }
+        self.last_fire.clear();
+        self.solo_since.clear();
+        self.last_active_count = 0;
+        self.last_tracks.clear();
+        self.occluded_tracks.clear();
+        self.observed_exits.clear();
+        self.native_session_offset = self.native_session_offset.saturating_add(100_000);
+        self.last_used_native = None;
+        self.native_last_seen.clear();
     }
 
     pub fn replace_policy(
@@ -344,12 +393,31 @@ impl CameraPipeline {
         &self.last_tracks
     }
 
+    fn native_resume_window(&self) -> u64 {
+        u64::from(self.tracker_config.lost_track_buffer.max(1))
+    }
+
     pub fn can_resume_track(&self, id: i64) -> bool {
-        self.tracker.can_resume(id)
+        if self.active_tracker == "native" {
+            let window = self.native_resume_window();
+            self.native_last_seen
+                .get(&id)
+                .is_some_and(|&seen| self.frame_index.saturating_sub(seen) <= window)
+        } else {
+            self.tracker.can_resume(id)
+        }
     }
 
     pub fn last_ppe_sample(&self) -> &PpeSample {
         &self.last_ppe_sample
+    }
+
+    pub fn last_ppe_error(&self) -> Option<&str> {
+        self.last_ppe_error.as_deref()
+    }
+
+    pub fn last_ppe_executed(&self) -> bool {
+        self.last_ppe_executed
     }
 
     pub fn ppe_elapsed(&self) -> Option<Duration> {
@@ -445,7 +513,11 @@ impl CameraPipeline {
             })
             .collect();
         if !retired.is_empty() {
-            self.tracker.forget(&retired);
+            if self.last_used_native != Some(true) {
+                self.tracker.forget(&retired);
+            } else {
+                self.native_last_seen.retain(|id, _| !retired.contains(id));
+            }
             for state in self.zone_states.values_mut() {
                 state.forget(&retired);
             }
@@ -458,6 +530,10 @@ impl CameraPipeline {
         if dets.is_empty() {
             self.last_active_count = 0;
             self.last_tracks.clear();
+            let window = self.native_resume_window();
+            let current_frame = self.frame_index;
+            self.native_last_seen
+                .retain(|_, &mut seen| current_frame.saturating_sub(seen) <= window);
             let mut exits: Vec<(i64, i64)> = Vec::new();
             for (zid, st) in self.zone_states.iter_mut() {
                 for tid in st.inside_ids() {
@@ -480,14 +556,50 @@ impl CameraPipeline {
             return out;
         }
 
-        let track_dets: Vec<TrackDetection> = dets
-            .iter()
-            .map(|d| TrackDetection {
-                box_: d.box_,
-                score: d.score,
-            })
-            .collect();
-        let active = self.tracker.update(&track_dets);
+        let use_native = dets.iter().any(|d| d.native_track_id.is_some());
+        if self.last_used_native.is_some_and(|prev| prev != use_native) {
+            self.reset_tracking_session();
+        }
+        self.last_used_native = Some(use_native);
+        let active: Vec<([f32; 4], i64)> = if use_native {
+            self.active_tracker = "native";
+            const NATIVE_NONPOSITIVE_BIAS: i64 = 50_000;
+            let mut seen_native_ids = HashSet::new();
+            let mapped_tracks: Vec<([f32; 4], i64)> = dets
+                .iter()
+                .filter_map(|d| {
+                    d.native_track_id.and_then(|raw| {
+                        let mapped = if raw > 0 {
+                            self.native_session_offset.saturating_add(raw)
+                        } else {
+                            let mag = i64::try_from(raw.unsigned_abs()).unwrap_or(i64::MAX / 4);
+                            self.native_session_offset
+                                .saturating_add(NATIVE_NONPOSITIVE_BIAS)
+                                .saturating_add(mag)
+                        };
+                        seen_native_ids.insert(mapped).then_some((d.box_, mapped))
+                    })
+                })
+                .collect();
+            let window = self.native_resume_window();
+            let current_frame = self.frame_index;
+            self.native_last_seen
+                .retain(|_, &mut seen| current_frame.saturating_sub(seen) <= window);
+            for &(_, id) in &mapped_tracks {
+                self.native_last_seen.insert(id, current_frame);
+            }
+            mapped_tracks
+        } else {
+            self.active_tracker = "bytetrack";
+            let track_dets: Vec<TrackDetection> = dets
+                .iter()
+                .map(|d| TrackDetection {
+                    box_: d.box_,
+                    score: d.score,
+                })
+                .collect();
+            self.tracker.update(&track_dets)
+        };
         self.occluded_tracks.extend(
             active
                 .iter()
@@ -511,6 +623,9 @@ impl CameraPipeline {
                 .rules
                 .iter()
                 .any(|r| r.enabled && r.behavior == "no_mask");
+        let started_ppe_error: &mut Option<String> = &mut self.last_ppe_error;
+        *started_ppe_error = None;
+        self.last_ppe_executed = false;
         if let (Some(runner), Some((bgr, w, h))) = (self.ppe.as_mut(), frame) {
             if !active.is_empty()
                 && !dets.is_empty()
@@ -524,21 +639,26 @@ impl CameraPipeline {
                 let observations = runner.observations(bgr, w, h, &person_boxes);
                 self.ppe_elapsed = Some(started.elapsed());
                 self.ppe_timings = runner.last_timings();
-                for ((bbox, id), mut observation) in active.iter().zip(observations) {
-                    if occluded.contains(bbox) {
-                        observation = PpeObservation::default();
-                    }
-                    if self.continuous_ppe {
-                        self.ppe_readings.push(PpeReading {
-                            track_id: *id,
-                            bbox: *bbox,
-                            observation,
-                        });
-                    }
-                    if let Some(i) = dets.iter().position(|d| d.box_ == *bbox) {
-                        det_ppe[i] = observation.coat;
-                        if observation.mask == PpeStatus::NoPpe {
-                            without_mask.insert(*id);
+                if let Some(err) = runner.last_error() {
+                    self.last_ppe_error = Some(err.to_string());
+                } else {
+                    self.last_ppe_executed = true;
+                    for ((bbox, id), mut observation) in active.iter().zip(observations) {
+                        if occluded.contains(bbox) {
+                            observation = PpeObservation::default();
+                        }
+                        if self.continuous_ppe {
+                            self.ppe_readings.push(PpeReading {
+                                track_id: *id,
+                                bbox: *bbox,
+                                observation,
+                            });
+                        }
+                        if let Some(i) = dets.iter().position(|d| d.box_ == *bbox) {
+                            det_ppe[i] = observation.coat;
+                            if observation.mask == PpeStatus::NoPpe {
+                                without_mask.insert(*id);
+                            }
                         }
                     }
                 }
@@ -550,7 +670,7 @@ impl CameraPipeline {
                 det_ppe[index] = PpeStatus::Unknown;
             }
         }
-        if sample_ppe {
+        if sample_ppe && self.ppe.is_some() && self.last_ppe_error.is_none() {
             for (bbox, _) in &active {
                 let Some(index) = dets.iter().position(|d| d.box_ == *bbox) else {
                     continue;
@@ -1099,6 +1219,7 @@ mod tests {
             box_,
             score: 0.9,
             ppe: PpeStatus::Unknown,
+            native_track_id: None,
         }
     }
 
@@ -1307,6 +1428,7 @@ mod tests {
             box_: [10.0, 10.0, 100.0, 200.0],
             score: 0.9,
             ppe: PpeStatus::NoPpe,
+            native_track_id: None,
         }];
         let ev = p.process(&d, "2026-01-01T10:00:00");
         assert_eq!(ev.len(), 1);
@@ -1395,6 +1517,7 @@ mod tests {
             box_: [10., 10., 60., 90.],
             score: 0.9,
             ppe: PpeStatus::Unknown,
+            native_track_id: None,
         };
         assert!(pipe.process(&[person], "2026-11-23T12:00:00").is_empty());
         pipe.set_ppe(Some(Box::new(Unmasked)));
@@ -1484,5 +1607,143 @@ mod tests {
             1,
             "已在区内不应重复推理（惰性）"
         );
+    }
+
+    #[test]
+    fn native_tracks_bypass_bytetrack_and_trigger_same_zone_rules() {
+        let mut pipe = CameraPipeline::new(
+            camera(),
+            vec![zone()],
+            vec![rule(1, "enter", 2, 0), rule(2, "enter_no_ppe", 3, 0)],
+            HashMap::new(),
+            1,
+            1,
+        );
+        let det = PersonDetection {
+            box_: [10.0, 10.0, 100.0, 200.0],
+            score: 0.95,
+            ppe: PpeStatus::NoPpe,
+            native_track_id: Some(77),
+        };
+        let events = pipe.process(&[det], "2026-12-07T10:00:00");
+        assert_eq!(pipe.active_tracker(), "native");
+        assert!(pipe.can_resume_track(77));
+        assert_eq!(pipe.last_tracks().len(), 1);
+        assert_eq!(pipe.last_tracks()[0].id, 77);
+        let tracker_snap = pipe.tracker.state_snapshot();
+        assert_eq!(tracker_snap.0.len(), 0);
+        assert_eq!(tracker_snap.1.len(), 0);
+        assert_eq!(tracker_snap.2.len(), 0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].track_id, 77);
+        assert_eq!(events[0].behavior, "enter_no_ppe");
+    }
+
+    #[test]
+    fn box_only_detections_use_bytetrack_and_mode_switch_isolates_sessions() {
+        let mut pipe = CameraPipeline::new(
+            camera(),
+            vec![zone()],
+            vec![rule(1, "enter", 2, 0)],
+            HashMap::new(),
+            1,
+            1,
+        );
+        let box_only = [det([10.0, 10.0, 100.0, 200.0])];
+        let first_events = pipe.process(&box_only, "2026-12-07T10:00:00");
+        assert_eq!(pipe.active_tracker(), "bytetrack");
+        assert_eq!(first_events.len(), 1);
+        assert_eq!(first_events[0].track_id, 1);
+
+        let native = [PersonDetection {
+            box_: [10.0, 10.0, 100.0, 200.0],
+            score: 0.92,
+            ppe: PpeStatus::Wearing,
+            native_track_id: Some(5),
+        }];
+        let second_events = pipe.process(&native, "2026-12-07T10:00:01");
+        assert_eq!(pipe.active_tracker(), "native");
+        assert!(pipe.can_resume_track(100_005));
+        assert_eq!(second_events.len(), 1);
+        assert_eq!(second_events[0].track_id, 100_005);
+        assert_eq!(pipe.tracker.state_snapshot().0.len(), 0);
+    }
+
+    #[test]
+    fn ppe_failure_reports_error_without_polluting_compliance_unknown() {
+        struct FailingPpe;
+        impl PpeRunner for FailingPpe {
+            fn last_error(&self) -> Option<&str> {
+                Some("injected GPU PPE inference error")
+            }
+            fn statuses(&mut self, _: &[u8], _: u32, _: u32, boxes: &[[f32; 4]]) -> Vec<PpeStatus> {
+                vec![PpeStatus::Unknown; boxes.len()]
+            }
+        }
+
+        let mut pipe = CameraPipeline::new(
+            camera(),
+            vec![zone()],
+            vec![rule(1, "enter", 2, 0)],
+            HashMap::new(),
+            1,
+            1,
+        );
+        pipe.set_ppe(Some(Box::new(FailingPpe)));
+        let _ = pipe.process_with_recheck(
+            &[det([10.0, 10.0, 100.0, 200.0])],
+            "2026-12-07T10:00:00",
+            Some(([0u8; 12].as_slice(), 2, 2)),
+            true,
+            true,
+        );
+        assert_eq!(
+            pipe.last_ppe_error(),
+            Some("injected GPU PPE inference error")
+        );
+        assert!(!pipe.last_ppe_executed());
+        assert_eq!(pipe.last_ppe_sample().unknown, 0);
+        assert_eq!(pipe.last_ppe_sample().compliant, 0);
+        assert_eq!(pipe.last_ppe_sample().violations, 0);
+    }
+
+    #[test]
+    fn native_zero_and_one_ids_do_not_collide_and_survive_single_empty_frame() {
+        let mut pipe = CameraPipeline::new(camera(), vec![zone()], vec![], HashMap::new(), 1, 1);
+        let dets = [
+            PersonDetection {
+                box_: [10.0, 10.0, 90.0, 190.0],
+                score: 0.9,
+                ppe: PpeStatus::Unknown,
+                native_track_id: Some(0),
+            },
+            PersonDetection {
+                box_: [200.0, 10.0, 280.0, 190.0],
+                score: 0.9,
+                ppe: PpeStatus::Unknown,
+                native_track_id: Some(1),
+            },
+            PersonDetection {
+                box_: [400.0, 10.0, 480.0, 190.0],
+                score: 0.9,
+                ppe: PpeStatus::Unknown,
+                native_track_id: Some(-1),
+            },
+        ];
+        pipe.process(&dets, "2026-12-07T10:00:00");
+        assert_eq!(pipe.last_tracks().len(), 3);
+        let ids: HashSet<i64> = pipe.last_tracks().iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 3, "0, 1, -1 must map to distinct track IDs");
+        assert!(ids.iter().all(|&id| id > 0 && pipe.can_resume_track(id)));
+
+        // 单帧空检测不立刻清除原生轨迹恢复能力
+        pipe.process(&[], "2026-12-07T10:00:01");
+        assert!(ids.iter().all(|&id| pipe.can_resume_track(id)));
+
+        // 超过 lost_track_buffer 后过期
+        for _ in 0..=pipe.native_resume_window() {
+            pipe.process(&[], "2026-12-07T10:00:02");
+        }
+        assert!(ids.iter().all(|&id| !pipe.can_resume_track(id)));
     }
 }

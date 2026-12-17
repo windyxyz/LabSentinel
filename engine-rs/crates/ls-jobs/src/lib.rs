@@ -1,36 +1,15 @@
-//! ls-jobs（L2/T-330）：后台作业的 Rust 实现与调度器。
-//!
-//! 三个作业与 Python 服务同口径（同一 SQLite、同一数据目录、同一环境变量）：
-//! - retention：每 6h 清理（[`retention`]）
-//! - backup：按 LS_BACKUP_INTERVAL_H 自动热备份，保留 LS_BACKUP_KEEP 份（[`backup`]）
-//! - escalation：每 60s 检查超时未处置事件并提醒一次（[`escalation`]）
-//!
-//! 调度线程与 Python 一致：启动即跑首轮，之后按周期；`stop()` 后 ≤200ms 退出。
-//! 发送侧复用 [`ls_dispatch`]：静默 / 渠道过滤(LS_ALERT_FILTERS) / 限流 / 投递记录 / 重试。
-//!
-//! ### T-330 genai / folder / plugins 迁移评估结论（2026-11-07）
-//! - **genai**（VLM 复核队列）：暂不迁移。它依赖外部 VLM HTTP 客户端
-//!   （`genai.py`，OpenAI 兼容协议 + 超时/重试/配额策略），且与事件派发强耦合
-//!   （复核结果回写 `events.ai_verdict` 并触发二次派发）。收益低于成本，留到 L3
-//!   控制面接管后与「事件流水线编排」一起迁（那时复用 ls-dispatch 的 HTTP 栈）。
-//! - **folder**（图片文件夹作业）：数据面（扫描/稳定期/去重/关键帧推理）属
-//!   T-326 范畴，见 `ls-ingest/src/folder.rs` 的纯函数扫描器；作业编排（每日上限、
-//!   缩略图、证据副本）在 Python `folders.py`，Rust 侧随 L4 一起收口。
-//! - **plugins**（插件子进程管理）：暂不迁移。清单校验/环境白名单/生命周期与
-//!   Windows 句柄语义强绑定（T-112/T-602），且属低频管理操作、无热路径收益；
-//!   L3 控制面迁移时用 `std::process` + 显式白名单环境重做（语义表已在
-//!   `server/app/plugins.py` 与 `docs/dev/plugin-guide.md`，可直接翻译）。
+//! 定时备份、未处置事件提醒和可靠告警投递。
+//! 存储清理由 ls-server 的 storage 模块负责；渠道投递使用 ls-dispatch。
 
-pub mod actuator;
 pub mod backup;
+pub mod disk_budget;
 pub mod escalation;
 pub mod paths;
-pub mod retention;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -40,30 +19,56 @@ use serde_json::{json, Value};
 
 pub use backup::{BackupConfig, BackupOutcome};
 pub use escalation::{EscalationConfig, EscalationOutcome, EscalationRow};
-pub use retention::{CleanupStats, RetentionConfig};
 
 pub type JobResult<T> = Result<T, String>;
 
-const RETENTION_INTERVAL_S: u64 = 6 * 3600;
 const ESCALATION_INTERVAL_S: u64 = 60;
 const BACKUP_CHECK_MAX_S: u64 = 3600;
-/// LS-053：告警失败重试消费者轮询间隔
 const RETRY_INTERVAL_S: u64 = 1;
-/// LS-053：日报/周报调度检查间隔
 const REPORT_CHECK_S: u64 = 60;
-/// LS-053：最大重试次数（超过即 dead_letter 死信）
 pub const MAX_RETRY_ATTEMPTS: i64 = 5;
 pub mod media;
 
-fn event_alert_text(level: i64, event_type: &str, camera: &str, detail: &str) -> String {
-    let severity = match level {
+fn event_alert_text(template: &str, ev: &ls_dispatch::DispatchEvent, camera: &str) -> String {
+    let severity = match ev.level {
         3 => "严重",
         2 => "警告",
         _ => "提示",
     };
-    format!(
-        "【LabSentinel·{severity}】{}\n摄像头：{camera}\n{detail}",
-        ls_dispatch::type_text(event_type),
+    let icon = match ev.level {
+        3 => "🔴",
+        2 => "🟡",
+        _ => "ℹ️",
+    };
+    let track_part = if ev.type_ == "occupancy_over" {
+        String::new()
+    } else {
+        format!(" · track {}", ev.track_id)
+    };
+    let type_text = ls_dispatch::type_text(&ev.type_);
+    let level_s = ev.level.to_string();
+    let cam_id_s = ev.camera_id.to_string();
+    let track_s = ev.track_id.to_string();
+    let tpl = if template.trim().is_empty() {
+        ls_dispatch::DEFAULT_ALERT_TEMPLATE
+    } else {
+        template
+    };
+    ls_dispatch::render_alert_template(
+        tpl,
+        &[
+            ("severity", severity),
+            ("icon", icon),
+            ("level", &level_s),
+            ("type", &ev.type_),
+            ("type_text", &type_text),
+            ("ts", &ev.ts),
+            ("camera", camera),
+            ("camera_id", &cam_id_s),
+            ("track_id", &track_s),
+            ("track_part", &track_part),
+            ("detail", &ev.detail),
+        ],
     )
 }
 
@@ -171,7 +176,7 @@ pub fn report_text(
 
 #[derive(Clone, Debug)]
 pub struct JobsConfig {
-    pub retention: RetentionConfig,
+    pub data_dir: PathBuf,
     pub backup: BackupConfig,
     pub escalation: EscalationConfig,
 }
@@ -181,8 +186,8 @@ impl JobsConfig {
     pub fn default_for_db(db_path: &Path) -> Self {
         let data_dir = db_path.parent().unwrap_or(Path::new(".")).to_path_buf();
         Self {
-            retention: RetentionConfig::for_data_dir(&data_dir),
             backup: BackupConfig::for_data_dir(&data_dir),
+            data_dir,
             escalation: EscalationConfig::default(),
         }
     }
@@ -190,18 +195,6 @@ impl JobsConfig {
     /// 生产配置：环境变量与 Python settings 同名（LS_ 前缀），数据目录取数据库所在目录。
     pub fn from_env(db_path: &Path) -> Self {
         let mut cfg = Self::default_for_db(db_path);
-        cfg.retention.retention_events_days = env_i64(
-            "LS_RETENTION_EVENTS_DAYS",
-            cfg.retention.retention_events_days,
-        );
-        cfg.retention.retention_pool_days =
-            env_i64("LS_RETENTION_POOL_DAYS", cfg.retention.retention_pool_days);
-        cfg.retention.retention_images_days = env_i64(
-            "LS_RETENTION_IMAGES_DAYS",
-            cfg.retention.retention_images_days,
-        );
-        cfg.retention.disk_min_free_gb =
-            env_f64("LS_DISK_MIN_FREE_GB", cfg.retention.disk_min_free_gb);
         cfg.backup.interval_h = env_i64("LS_BACKUP_INTERVAL_H", cfg.backup.interval_h);
         cfg.backup.keep = env_i64("LS_BACKUP_KEEP", cfg.backup.keep as i64).max(1) as usize;
         cfg.backup.include_media = env_bool("LS_BACKUP_INCLUDE_MEDIA", cfg.backup.include_media);
@@ -219,11 +212,6 @@ fn env_raw(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 fn env_i64(key: &str, default: i64) -> i64 {
-    env_raw(key)
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
-}
-fn env_f64(key: &str, default: f64) -> f64 {
     env_raw(key)
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default)
@@ -246,22 +234,19 @@ pub struct Jobs {
     cfg: JobsConfig,
     db_path: PathBuf,
     stop: AtomicBool,
-    retention_last: Mutex<Option<CleanupStats>>,
+    wake: (Mutex<bool>, Condvar),
     backup_last: Mutex<Option<BackupOutcome>>,
+    backup_error: Mutex<Option<String>>,
     backup_running: AtomicBool,
+    write_budget: disk_budget::DiskBudget,
     escalation_last: Mutex<Option<EscalationOutcome>>,
     rate: Mutex<ls_dispatch::RateLimiter>,
     handles: Mutex<Vec<JoinHandle<()>>>,
-    /// R2-305：ApplyConfig/控制面注入的渠道快照（网页配置优先于 env；None=回退 env）
     alert_channels: Mutex<Option<Vec<(ls_dispatch::Channel, ls_dispatch::ChannelConfig)>>>,
-    /// UX（2026-11-21）：告警文案网页编辑的运行时覆盖（PUT /api/alert-template
-    /// 写 app_settings 并同步此处；None=用 cfg.escalation.template_text）
     alert_template_override: Mutex<Option<String>>,
-    /// LS-053：日报/周报最近发送日期（防同日重复推送）
     report_last_daily: Mutex<Option<String>>,
     report_last_weekly: Mutex<Option<String>>,
     retry_consumer: Mutex<()>,
-    actuator_status: Mutex<actuator::Status>,
 }
 
 impl Jobs {
@@ -270,9 +255,11 @@ impl Jobs {
             cfg,
             db_path,
             stop: AtomicBool::new(false),
-            retention_last: Mutex::new(None),
+            wake: (Mutex::new(false), Condvar::new()),
             backup_last: Mutex::new(None),
+            backup_error: Mutex::new(None),
             backup_running: AtomicBool::new(false),
+            write_budget: disk_budget::DiskBudget::default(),
             escalation_last: Mutex::new(None),
             rate: Mutex::new(ls_dispatch::RateLimiter::new()),
             handles: Mutex::new(Vec::new()),
@@ -281,12 +268,13 @@ impl Jobs {
             report_last_daily: Mutex::new(None),
             report_last_weekly: Mutex::new(None),
             retry_consumer: Mutex::new(()),
-            actuator_status: Mutex::new(actuator::Status::default()),
         }
     }
 
-    pub fn actuator_status(&self) -> actuator::Status {
-        lock(&self.actuator_status).clone()
+    pub fn notify_outbox(&self) {
+        let (m, cv) = &self.wake;
+        let _g = lock(m);
+        cv.notify_all();
     }
 
     /// R2-305：注入渠道快照（网页端配置的生效值；None=回退 channels_from_env）。
@@ -350,36 +338,16 @@ impl Jobs {
         Store::open(&self.db_path.to_string_lossy()).map_err(|e| e.to_string())
     }
 
-    // ---- retention ----
-    pub fn run_cleanup(&self) -> JobResult<CleanupStats> {
-        let store = self.store()?;
-        let stats = retention::run_cleanup(&store, &self.cfg.retention)?;
-        println!(
-            "[retention] 清理完成: {}",
-            serde_json::to_string(&stats).unwrap_or_default()
-        );
-        *lock(&self.retention_last) = Some(stats.clone());
-        Ok(stats)
-    }
-
-    pub fn retention_last(&self) -> Option<CleanupStats> {
-        lock(&self.retention_last).clone()
-    }
-
-    pub fn preview_cleanup(&self) -> JobResult<Value> {
-        let store = self.store()?;
-        retention::preview_cleanup(&store, &self.cfg.retention)
-    }
-
-    pub fn maintenance_status(&self) -> JobResult<Value> {
-        let store = self.store()?;
-        let last = self.retention_last();
-        retention::maintenance_status(&store, &self.cfg.retention, last.as_ref())
-    }
-
     // ---- backup ----
     pub fn backup_status(&self) -> Value {
-        backup::status_json(&self.cfg.backup, self.backup_running.load(Ordering::SeqCst))
+        let mut status =
+            backup::status_json(&self.cfg.backup, self.backup_running.load(Ordering::SeqCst));
+        status["last_error"] = json!(&*lock(&self.backup_error));
+        status
+    }
+
+    pub fn write_budget(&self) -> &disk_budget::DiskBudget {
+        &self.write_budget
     }
 
     pub fn backup_last(&self) -> Option<BackupOutcome> {
@@ -399,13 +367,21 @@ impl Jobs {
         let spawned = thread::Builder::new()
             .name("backup-trigger".into())
             .spawn(move || {
-                let outcome = backup::run_auto_backup(&me.cfg.backup);
+                let outcome = backup::run_auto_backup_with_budget(
+                    &me.cfg.backup,
+                    &me.db_path,
+                    &me.write_budget,
+                );
                 match outcome {
                     Ok(o) => {
                         println!("[auto-backup] ✓ {}", o.message());
                         *lock(&me.backup_last) = Some(o);
+                        *lock(&me.backup_error) = None;
                     }
-                    Err(e) => println!("[auto-backup] ✗ 备份异常: {e}"),
+                    Err(e) => {
+                        println!("[auto-backup] ✗ 备份异常: {e}");
+                        *lock(&me.backup_error) = Some(e);
+                    }
                 }
                 me.backup_running.store(false, Ordering::SeqCst);
             });
@@ -440,10 +416,7 @@ impl Jobs {
         if pending.is_empty() {
             return Ok(());
         }
-        let channels = match lock(&self.alert_channels).clone() {
-            Some(channels) if !channels.is_empty() => channels,
-            _ => ls_dispatch::channels_from_env(),
-        };
+        let channels = self.alert_channels_snapshot();
         let filters = parse_alert_filters();
         let silences = active_silences(store);
         let now_iso = ls_time::local_now_iso();
@@ -517,7 +490,8 @@ impl Jobs {
         } else {
             ev.camera_name.clone()
         };
-        let message = event_alert_text(ev.level, &ev.type_, &camera, &ev.detail);
+        let tpl = self.alert_template();
+        let message = event_alert_text(&tpl, ev, &camera);
         let mut candidates = Vec::new();
         for (ch, _) in channels {
             if let Some(reason) = ls_dispatch::channel_filtered(*ch, ev, filters) {
@@ -550,7 +524,7 @@ impl Jobs {
         {
             return None;
         }
-        let root = &self.cfg.retention.data_dir;
+        let root = &self.cfg.data_dir;
         let snapshot = Path::new(snapshot?);
         let path = root
             .join(snapshot)
@@ -565,11 +539,7 @@ impl Jobs {
 
     pub fn escalate_once(&self) -> JobResult<EscalationOutcome> {
         let store = self.store()?;
-        let channels: Vec<(ls_dispatch::Channel, ls_dispatch::ChannelConfig)> =
-            match self.alert_channels.lock().ok().and_then(|g| g.clone()) {
-                Some(injected) if !injected.is_empty() => injected,
-                _ => ls_dispatch::channels_from_env(),
-            };
+        let channels = self.alert_channels_snapshot();
         let filters = parse_alert_filters();
         let silences = active_silences(&store);
         let now_iso = ls_time::local_now_iso();
@@ -610,8 +580,28 @@ impl Jobs {
                 if pending > 0 {
                     send_text.push_str(&format!("\n（上一窗口合并 {pending} 条）"));
                 }
+                let cam = store
+                    .camera(row.camera_id)
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| format!("#{}", row.camera_id), |c| c.name);
+                let ctx = ls_dispatch::DispatchContext {
+                    title: None,
+                    event_type: Some(&ev.type_),
+                    severity: Some(ls_dispatch::level_severity(ev.level)),
+                    camera: Some(&cam),
+                    ts: Some(&ev.ts),
+                };
                 let did = store.add_delivery(row.id, ch.name()).ok();
-                let d = ls_dispatch::deliver(*ch, ch_cfg, ev.level, &send_text);
+                let d = ls_dispatch::deliver_with_context(
+                    *ch,
+                    ch_cfg,
+                    ev.level,
+                    &send_text,
+                    None,
+                    &[1, 4, 15],
+                    &ctx,
+                );
                 if let Some(id) = did {
                     let _ = store.update_delivery(
                         id,
@@ -700,19 +690,48 @@ impl Jobs {
                 .ok()
                 .flatten()
                 .map_or_else(|| format!("#{}", ev.camera_id), |row| row.name);
-            let text = event_alert_text(ev.level, &ev.type_, &camera, &ev.detail);
+            let disp_ev = ls_dispatch::DispatchEvent {
+                id: ev.id,
+                camera_id: ev.camera_id,
+                type_: ev.type_.clone(),
+                level: ev.level,
+                detail: ev.detail.clone(),
+                ts: ev.ts.clone(),
+                camera_name: camera.clone(),
+                track_id: ev.track_id,
+                snapshot_path: ev.snapshot.clone(),
+            };
+            let tpl = self.alert_template();
+            let text = event_alert_text(&tpl, &disp_ev, &camera);
             let image = self.alert_image(store, ev.snapshot.as_deref());
+            let ctx = ls_dispatch::DispatchContext {
+                title: None,
+                event_type: Some(&ev.type_),
+                severity: Some(ls_dispatch::level_severity(ev.level)),
+                camera: Some(&camera),
+                ts: Some(&ev.ts),
+            };
             if outbox {
-                self.deliver_outbox(store, did, attempts, ch, &cfg, ev.level, image.as_deref());
+                self.deliver_outbox(
+                    store,
+                    did,
+                    attempts,
+                    ch,
+                    &cfg,
+                    ev.level,
+                    image.as_deref(),
+                    &ctx,
+                );
                 continue;
             }
-            let d = ls_dispatch::deliver_with_backoff(
+            let d = ls_dispatch::deliver_with_context(
                 ch,
                 &cfg,
                 ev.level,
                 &text,
                 image.as_deref(),
                 &[], // 消费者负责退避，每轮只投递一次
+                &ctx,
             );
             let next_attempts = attempts + 1;
             if d.ok {
@@ -736,6 +755,7 @@ impl Jobs {
         cfg: &ls_dispatch::ChannelConfig,
         level: i64,
         image: Option<&[u8]>,
+        ctx: &ls_dispatch::DispatchContext<'_>,
     ) {
         let (key, text) = match store.begin_outbox_delivery(id) {
             Ok(Some(claimed)) => claimed,
@@ -746,7 +766,8 @@ impl Jobs {
             }
         };
         let start = Instant::now();
-        let delivery = ls_dispatch::deliver_outbox(channel, cfg, level, &text, image, &key);
+        let delivery =
+            ls_dispatch::deliver_outbox_with_context(channel, cfg, level, &text, image, &key, ctx);
         let (status, retry_at) = if delivery.ok {
             ("ok", None)
         } else if delivery.acceptance_uncertain {
@@ -910,27 +931,6 @@ impl Jobs {
             eprintln!("[jobs] 无法记录中断的事件录像: {error}");
         }
         self.stop.store(false, Ordering::SeqCst);
-        let jobs = Arc::clone(self);
-        match thread::Builder::new()
-            .name("ls-actuator".into())
-            .spawn(move || {
-                actuator::run(
-                    &jobs.db_path.to_string_lossy(),
-                    &jobs.stop,
-                    &jobs.actuator_status,
-                );
-            }) {
-            Ok(handle) => handles.push(handle),
-            Err(error) => eprintln!("[jobs] 无法启动声光联动线程: {error}"),
-        }
-        handles.push(spawn_loop(
-            "retention",
-            Arc::clone(self),
-            RETENTION_INTERVAL_S,
-            |j| {
-                let _ = j.run_cleanup();
-            },
-        ));
         let backup_check = if self.cfg.backup.interval_h > 0 {
             BACKUP_CHECK_MAX_S
                 .min(60.max(self.cfg.backup.interval_h.saturating_mul(3600) / 4) as u64)
@@ -951,7 +951,6 @@ impl Jobs {
                 let _ = j.escalate_once();
             },
         ));
-        // LS-053：告警失败重试消费者 + 日报/周报调度
         handles.push(spawn_loop(
             "alert-retry",
             Arc::clone(self),
@@ -965,19 +964,22 @@ impl Jobs {
             |j| j.report_tick(),
         ));
         println!(
-            "[jobs] 后台作业已启动（retention 每 {}h / backup 每 {}h 保留 {} 份 / escalation 每 {}s）",
-            RETENTION_INTERVAL_S / 3600,
-            self.cfg.backup.interval_h,
-            self.cfg.backup.keep,
-            ESCALATION_INTERVAL_S
+            "[jobs] 后台作业已启动（backup 每 {}h 保留 {} 份 / escalation 每 {}s）",
+            self.cfg.backup.interval_h, self.cfg.backup.keep, ESCALATION_INTERVAL_S
         );
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        {
+            let (m, cv) = &self.wake;
+            let mut stopped = lock(m);
+            *stopped = true;
+            cv.notify_all();
+        }
         let handles = std::mem::take(&mut *lock(&self.handles));
         for h in handles {
-            let _ = h.join(); // 线程每 200ms 检查停止标志，正常 ≤200ms 返回
+            let _ = h.join();
         }
     }
 }
@@ -996,13 +998,12 @@ fn spawn_loop(
                 return;
             }
             task(&jobs);
-            let deadline = Instant::now() + Duration::from_secs(interval_s);
-            while Instant::now() < deadline {
-                if jobs.stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(200));
+            let (m, cv) = &jobs.wake;
+            let guard = lock(m);
+            if jobs.stop.load(Ordering::SeqCst) {
+                return;
             }
+            let _ = cv.wait_timeout(guard, Duration::from_secs(interval_s));
         })
         .expect("无法创建后台作业线程")
 }

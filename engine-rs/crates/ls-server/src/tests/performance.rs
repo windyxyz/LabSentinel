@@ -249,8 +249,10 @@ fn windows_rtsp_benchmark() {
             let mut summary = window.summary();
             summary["camera_id"] = json!(id);
             let input = window.input_kind;
+            let capture_backend = window.capture_backend;
             *window = Default::default();
             window.input_kind = input;
+            window.capture_backend = capture_backend;
             summary
         })
         .collect();
@@ -359,6 +361,348 @@ fn windows_rtsp_benchmark() {
             .any(|camera| camera["inferred"].as_u64().unwrap_or_default() > 0),
         "no person inference observed"
     );
+}
+
+#[tokio::test]
+#[ignore = "uses local FFmpeg/ffprobe/go2rtc, RTSP and staged Windows package assets"]
+async fn windows_triggered_clips_preserve_h264_and_hevc_through_http() {
+    exercise_motion_clips(
+        &[("libx264", "h264", "avc1"), ("libx265", "hevc", "hvc1")],
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "uses a local RTSP subprocess and staged Windows package assets"]
+async fn windows_interrupted_motion_clip_remains_playable() {
+    exercise_motion_clips(&[("libx264", "h264", "avc1")], true).await;
+}
+
+async fn exercise_motion_clips(codecs: &[(&str, &str, &str)], interrupt: bool) {
+    use super::helpers::req_hdr;
+    use axum::http::StatusCode;
+    use ls_store::{Event, EventsFilter, Store};
+
+    let assets = package_assets();
+    let ffmpeg = assets.join("tools/ffmpeg/ffmpeg.exe");
+    let ffprobe = assets.join("tools/ffmpeg/ffprobe.exe");
+    assert!(ffprobe.is_file(), "use the staged ffprobe beside FFmpeg");
+    let report_dir = std::env::var_os("LS_BENCH_RECORDING_REPORT_DIR").map(PathBuf::from);
+    let mut results = Vec::new();
+    for &(encoder, codec, tag) in codecs {
+        let work = tempfile::tempdir().unwrap();
+        let src = work.path().join("benchmark.mp4");
+        let mut make = Command::new(&ffmpeg);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            make.creation_flags(0x0800_0000);
+        }
+        make.args([
+            "-nostdin",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=192x108:r=12:d=9",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=192x108:r=12:d=6",
+            "-filter_complex_threads",
+            "1",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-an",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            encoder,
+            "-threads",
+            "1",
+            "-g",
+            "12",
+        ]);
+        if codec == "hevc" {
+            make.args(["-x265-params", "keyint=12:min-keyint=12:scenecut=0:open-gop=0:frame-threads=1:pools=1:log-level=error"]);
+        } else {
+            make.args([
+                "-preset",
+                "ultrafast",
+                "-keyint_min",
+                "12",
+                "-sc_threshold",
+                "0",
+            ]);
+        }
+        let generated = make.arg(&src).output().unwrap();
+        assert!(
+            generated.status.success(),
+            "{encoder}: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+
+        let data = work.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let db = data.join("events.db");
+        let db_path = db.to_str().unwrap();
+        let store = Store::open(db_path).unwrap();
+        store.ensure_schema().unwrap();
+        store.migrate().unwrap();
+        for (key, value) in [
+            ("runtime.backend", "cpu"),
+            ("detect.mode", "local"),
+            ("ppe.enabled", "0"),
+            ("perf.motion_gate_enabled", "0"),
+            ("perf.motion_event_recording", "1"),
+            (
+                "model.active",
+                assets.join("models/yolo11n.onnx").to_str().unwrap(),
+            ),
+        ] {
+            store.setting_set(key, value).unwrap();
+        }
+        let (api, rtsp) = reserve_local_ports();
+        let mut source = Some(start_source(&assets, work.path(), api, rtsp));
+        let camera = store
+            .conn_add_camera(codec, &format!("rtsp://127.0.0.1:{rtsp}/benchmark"), "rtsp")
+            .unwrap();
+        let st = test_state_cfg_dir(db_path, "", false, data.to_str().unwrap());
+        let workers = RunningWorkers(st.clone());
+        let mut updates = st.events_tx.subscribe();
+        let mut cfg = WorkerConfig::from_db(&store, camera).unwrap().unwrap();
+        cfg.spec.analysis_fps = 5.0;
+        start_worker(&st, cfg).unwrap();
+        let handle = st.workers.get(camera).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(12), || handle
+                .performance
+                .lock()
+                .unwrap()
+                .frames()
+                >= 3),
+            "{codec}: no decoded input"
+        );
+        // Wait out the full pre-roll after decoded frames are available, not
+        // after starting an RTSP subscriber (probing may consume the first GOPs).
+        let idle_until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < idle_until {
+            assert_eq!(
+                store.count_events().unwrap(),
+                0,
+                "{codec}: motion arrived before the quiet pre-roll elapsed"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            store.count_events().unwrap(),
+            0,
+            "{codec}: idle scene triggered"
+        );
+        assert!(
+            !data.join("videos").exists(),
+            "{codec}: idle scene wrote video"
+        );
+
+        let fetch_event = || -> Option<Event> {
+            store
+                .events_query(&EventsFilter {
+                    camera_id: Some(camera),
+                    type_: Some("motion_recording"),
+                    limit: 1,
+                    ..Default::default()
+                })
+                .unwrap()
+                .pop()
+        };
+        let mut cut_event = None;
+        if interrupt {
+            assert!(
+                wait_until(Duration::from_secs(18), || {
+                    let Some(event) = fetch_event() else {
+                        return false;
+                    };
+                    let Some(rec) = store.event_recording(event.id).unwrap() else {
+                        return false;
+                    };
+                    assert_eq!(
+                        rec.state, "capturing",
+                        "source must be cut before finalization"
+                    );
+                    cut_event = Some(event.id);
+                    true
+                }),
+                "no capturing event before the disconnect"
+            );
+            let mut live_source = source.take().unwrap();
+            assert!(live_source.is_running());
+            drop(live_source);
+            assert!(
+                TcpStream::connect(("127.0.0.1", rtsp)).is_err(),
+                "RTSP was not cut"
+            );
+        }
+        let complete = wait_until(Duration::from_secs(18), || {
+            fetch_event()
+                .and_then(|event| store.event_recording(event.id).unwrap())
+                .is_some_and(|recording| recording.state != "capturing")
+        });
+        assert!(complete, "{codec}: trigger did not finalize");
+        let event = fetch_event().unwrap();
+        let metadata = store.event_recording(event.id).unwrap().unwrap();
+        println!(
+            "{codec} event={} ts={} recording={metadata:?}",
+            event.id, event.ts
+        );
+        assert_eq!(metadata.state, "original", "{codec}: {metadata:?}");
+        assert_eq!(metadata.codec.as_deref(), Some(codec));
+        if interrupt {
+            assert_eq!(cut_event, Some(event.id));
+            assert_eq!(
+                metadata.reason.as_deref(),
+                Some("source_ended"),
+                "{metadata:?}"
+            );
+        } else {
+            assert_eq!(metadata.reason, None, "{codec}: clipped recording coverage");
+            assert!(metadata.end_ts.as_ref().unwrap() > &event.ts);
+        }
+        assert!(metadata.start_ts.as_ref().unwrap() < &event.ts);
+        let update = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let message: serde_json::Value =
+                    serde_json::from_str(&updates.recv().await.unwrap()).unwrap();
+                if message["op"] == "recording_update" && message["id"] == event.id {
+                    break message;
+                }
+            }
+        })
+        .await
+        .expect("no live update after the clip was saved");
+        assert_eq!(update["has_video"], true);
+        let clip = data.join(event.video.as_ref().unwrap());
+        let bytes = std::fs::read(&clip).unwrap();
+        let offsets: Vec<i64> = store
+            .conn()
+            .prepare("SELECT byte_offset FROM recording_gops WHERE event_id=? ORDER BY byte_offset")
+            .unwrap()
+            .query_map([event.id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(offsets.len() >= 2);
+        for offset in &offsets {
+            let start = usize::try_from(*offset).unwrap();
+            assert_eq!(bytes.get(start + 4..start + 8), Some(&b"moof"[..]));
+        }
+        drop(workers);
+
+        let app = crate::build_router(st);
+        let reply = req_hdr(
+            &app,
+            "GET",
+            &format!("/api/events/{}/video", event.id),
+            None,
+            &[("range", "bytes=0-15")],
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            reply.headers()["content-range"],
+            format!("bytes 0-15/{}", bytes.len())
+        );
+        let fetched = axum::body::to_bytes(reply.into_body(), 16).await.unwrap();
+        assert_eq!(&fetched[..], &bytes[..16]);
+
+        let probe = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,codec_tag_string:format=duration",
+                "-of",
+                "json",
+            ])
+            .arg(&clip)
+            .output()
+            .unwrap();
+        assert!(
+            probe.status.success(),
+            "{codec}: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let probe: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(probe["streams"][0]["codec_name"], codec);
+        assert_eq!(probe["streams"][0]["codec_tag_string"], tag);
+        let duration: f64 = probe["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        if interrupt {
+            assert!(
+                (1.5..3.8).contains(&duration),
+                "{codec}: expected partial clip, duration {duration}"
+            );
+        } else {
+            assert!(
+                (3.8..=6.0).contains(&duration),
+                "{codec}: duration {duration}"
+            );
+        }
+        let decoded = Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+            .arg(&clip)
+            .args(["-vf", "scale=8:8,format=gray", "-f", "rawvideo", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{codec}: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        assert_eq!(decoded.stdout.len() % 64, 0);
+        assert!(decoded.stdout.len() >= 64 * 24, "too few playback frames");
+        let levels = |frame: &[u8]| frame.iter().map(|&y| f32::from(y)).sum::<f32>() / 64.0;
+        let first = levels(&decoded.stdout[..64]);
+        let last = levels(&decoded.stdout[decoded.stdout.len() - 64..]);
+        assert!(first < 10.0, "{codec}: no idle pre-roll: {first}");
+        if !interrupt {
+            assert!(
+                last > 25.0,
+                "{codec}: no moving picture after trigger: {last}"
+            );
+        }
+        let prefix = if interrupt {
+            "interrupted-event"
+        } else {
+            "motion-event"
+        };
+        if let Some(dir) = &report_dir {
+            std::fs::copy(&clip, dir.join(format!("{prefix}-{codec}.mp4"))).unwrap();
+        }
+        results.push(json!({"codec": codec, "tag": tag, "idle_events":0, "recording": metadata, "event_ts":event.ts,
+            "observed_capturing_before_disconnect": cut_event.is_some(), "live_update": update["op"],
+            "duration_s":duration, "keyframe_offsets":offsets, "http_status":206, "decoded_frames":decoded.stdout.len()/64,
+            "first_luma":first,"last_luma":last,"bytes":bytes.len()}));
+    }
+    let report = serde_json::to_vec_pretty(&results).unwrap();
+    if let Some(dir) = &report_dir {
+        let name = if interrupt {
+            "interrupted-codec-report.json"
+        } else {
+            "triggered-codec-report.json"
+        };
+        std::fs::write(dir.join(name), &report).unwrap();
+    }
+    println!("{}", String::from_utf8_lossy(&report));
 }
 
 #[test]

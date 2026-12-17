@@ -9,6 +9,7 @@
 //!
 //! 告警首发由数据库投递队列交给 `ls-jobs`，MQTT 继续使用即时事件总线。
 
+use axum::body::Bytes;
 use ls_store::AlertDispatchKind;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -132,38 +133,25 @@ impl EventSink {
         format!("{}|{}|{}", cand.evidence_key, cand.behavior, cand.track_id)
     }
 
+    /// D1 = A：全链路统一直存单次编码 JPEG（彻底消灭 JPEG -> 解码 -> 无损 WebP 5~10x 膨胀与二次转码）。
     fn save_snapshot(&self, camera: i64, ts: &str, jpeg: &[u8]) -> Result<SavedSnapshot, String> {
-        use image::ImageEncoder;
         use sha2::{Digest, Sha256};
-        let image = ls_jobs::media::decode_image(jpeg)
-            .ok_or("无法解码事件截图")?
-            .into_rgb8();
-        let mut webp = Vec::new();
-        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
-            .write_image(
-                image.as_raw(),
-                image.width(),
-                image.height(),
-                image::ExtendedColorType::Rgb8,
-            )
-            .map_err(|error| format!("事件截图 WebP 编码失败: {error}"))?;
-        std::fs::create_dir_all(&self.paths.snapshots)
-            .map_err(|e| format!("创建截图目录失败: {e}"))?;
+        if jpeg.is_empty() {
+            return Err("事件截图为空".into());
+        }
         let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = format!(
-            "ev_{camera}_{}_{}{:04}.webp",
+            "ev_{camera}_{}_{}{:04}.jpg",
             ts.replace([':', '-', '.'], ""),
             std::process::id(),
             seq
         );
         let path = self.paths.snapshots.join(name);
-        if let Err(error) = std::fs::write(&path, &webp) {
-            let _ = std::fs::remove_file(&path);
-            return Err(format!("截图写入失败: {error}"));
-        }
+        crate::storage::write_evidence_jpeg(&self.st, &path, jpeg)
+            .map_err(|reason| format!("截图未保存: {reason}"))?;
         Ok(SavedSnapshot {
             path: path.to_string_lossy().into_owned(),
-            sha256: format!("{:x}", Sha256::digest(webp)),
+            sha256: format!("{:x}", Sha256::digest(jpeg)),
         })
     }
 
@@ -263,11 +251,7 @@ impl EventSink {
                 }
                 error.to_string()
             })?;
-        // RA2-S5：AI 复核入队（默认 provider=none 零开销；只写 ai_review 标记）
-        if self.legacy_review && cand.behavior != "alert_resolved" {
-            let _ = st.genai.maybe_enqueue(eid, path, cand.level, &st.db_path);
-        }
-        // WS 广播：行口径与 /api/events 完全一致（绝对路径不外泄——event_json
+        // WS 广播：行口径与 /api/events 完全一致（绝对路径不外泄）
         // 只出 has_snapshot/has_video 布尔，与 Python 桥 pop(snapshot/video) 等价）
         if let Ok(Some(row)) = store.event_by_id(eid) {
             let _ = st.events_tx.send(event_json(&row).to_string());
@@ -364,8 +348,49 @@ pub struct WorkerHandle {
     ppe_loaded: OnceLock<bool>,
     person_device: OnceLock<ls_infer::yolo::InferenceDevice>,
     ppe_device: OnceLock<ls_infer::yolo::InferenceDevice>,
+    tracker_active: OnceLock<&'static str>,
     pub(crate) applied_policy_revision: AtomicU64,
     image_health: std::sync::atomic::AtomicU8,
+    exit_state: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl WorkerHandle {
+    fn mark_exited(&self) {
+        if let Ok(mut done) = self.exit_state.0.lock() {
+            *done = true;
+            self.exit_state.1.notify_all();
+        }
+    }
+
+    pub(crate) fn wait_exited(&self, timeout: Duration) -> bool {
+        let Ok(mut done) = self.exit_state.0.lock() else {
+            return true;
+        };
+        let deadline = Instant::now() + timeout;
+        while !*done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, wait_res) = self
+                .exit_state
+                .1
+                .wait_timeout(done, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if wait_res.timed_out() && !*done {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct WorkerExitGuard(Arc<WorkerHandle>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.0.mark_exited();
+    }
 }
 
 #[derive(Clone)]
@@ -379,15 +404,27 @@ pub struct Snapshot {
 #[derive(Default)]
 pub struct Workers {
     map: Mutex<HashMap<i64, Arc<WorkerHandle>>>,
+    worker_slots: OnceLock<Arc<tokio::sync::Semaphore>>,
     pub(crate) policy_revision: AtomicU64,
     review_windows: cascade::ReviewWindows,
+    recording_memory: ls_ingest::recording::BufferBudget,
+    recording_slots: OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 static NEXT_REVIEW_SOURCE: AtomicU64 = AtomicU64::new(1);
+const MAX_ANALYSIS_WORKERS: usize = 32;
+pub(crate) const ANALYSIS_CAPACITY_REACHED: &str =
+    "检测并发已满（32 路，正在停止的任务也占用名额），稍后再启动";
 
 impl Workers {
     pub(crate) fn is_idle(&self) -> bool {
-        self.map.lock().is_ok_and(|map| map.is_empty())
+        self.map.lock().is_ok_and(|map| {
+            map.is_empty()
+                && self
+                    .worker_slots
+                    .get()
+                    .is_none_or(|slots| slots.available_permits() == MAX_ANALYSIS_WORKERS)
+        })
     }
 
     pub(crate) fn image_health(&self, camera: i64) -> Option<&'static str> {
@@ -418,16 +455,53 @@ impl Workers {
     }
 
     pub(crate) fn inference_devices(&self) -> Vec<serde_json::Value> {
+        let adapters = crate::gpu_enum::adapters();
+        let dml_device_name = crate::gpu_enum::directml_adapter_name(
+            &adapters,
+            ls_infer::ort_session::directml_adapter(),
+        );
         let Ok(map) = self.map.lock() else {
             return Vec::new();
         };
         let mut workers: Vec<_> = map.iter().collect();
         workers.sort_unstable_by_key(|(id, _)| **id);
-        workers.into_iter().map(|(id, worker)| serde_json::json!({
-            "camera_id": id,
-            "person": worker.person_device.get().map(ls_infer::yolo::InferenceDevice::label),
-            "ppe": worker.ppe_device.get().map(ls_infer::yolo::InferenceDevice::label),
-        })).collect()
+        let role_detail = |dev: Option<&ls_infer::yolo::InferenceDevice>| {
+            dev.map(|d| {
+                let lbl = d.label();
+                let (interface, format, device) = if lbl.contains("Vulkan") {
+                    ("Vulkan", "ncnn", lbl.to_string())
+                } else if lbl.contains("DirectML") {
+                    (
+                        "DirectML",
+                        "ONNX",
+                        dml_device_name.clone().unwrap_or_else(|| lbl.to_string()),
+                    )
+                } else {
+                    ("CPU", "ONNX", lbl.to_string())
+                };
+                serde_json::json!({
+                    "label": lbl,
+                    "interface": interface,
+                    "format": format,
+                    "device": device,
+                })
+            })
+        };
+        workers
+            .into_iter()
+            .map(|(id, worker)| {
+                let p_dev = worker.person_device.get();
+                let ppe_dev = worker.ppe_device.get();
+                serde_json::json!({
+                    "camera_id": id,
+                    "person": p_dev.map(ls_infer::yolo::InferenceDevice::label),
+                    "ppe": ppe_dev.map(ls_infer::yolo::InferenceDevice::label),
+                    "person_detail": role_detail(p_dev),
+                    "ppe_detail": role_detail(ppe_dev),
+                    "tracker": worker.tracker_active.get().copied(),
+                })
+            })
+            .collect()
     }
 
     pub fn get(&self, cid: i64) -> Option<Arc<WorkerHandle>> {
@@ -471,15 +545,62 @@ impl Workers {
             .collect()
     }
 
-    fn insert(&self, cid: i64, handle: Arc<WorkerHandle>) -> bool {
-        let Ok(mut map) = self.map.lock() else {
-            return false;
+    /// LS-012：汇总运行中相机的持续慢推理显式健康告警（仅观测告警，绝不静默切换 CPU）。
+    pub(crate) fn slow_inference_status(&self) -> serde_json::Value {
+        let threshold_ms = crate::performance::slow_inference_threshold_ms();
+        let entries: Vec<_> = match self.map.lock() {
+            Ok(map) => map
+                .iter()
+                .map(|(&id, handle)| (id, Arc::clone(handle)))
+                .collect(),
+            Err(_) => Vec::new(),
         };
+        let mut affected = Vec::new();
+        for (id, handle) in entries {
+            if let Ok(perf) = handle.performance.lock() {
+                if let Some(mut health) = perf.slow_health(threshold_ms) {
+                    health["camera_id"] = serde_json::json!(id);
+                    affected.push(health);
+                }
+            }
+        }
+        affected.sort_unstable_by_key(|item| item["camera_id"].as_i64().unwrap_or(0));
+        let active = !affected.is_empty();
+        let message = if active {
+            format!(
+                "{} 路来源持续单帧推理超过 {:.0}ms（仅显式健康告警，不会自动切换 CPU；请检查显卡负载或导出诊断包）",
+                affected.len(),
+                threshold_ms
+            )
+        } else {
+            String::new()
+        };
+        serde_json::json!({
+            "active": active,
+            "threshold_ms": threshold_ms,
+            "consecutive_frames": crate::performance::SLOW_INFERENCE_CONSECUTIVE_THRESHOLD,
+            "affected_cameras": affected,
+            "message": message,
+        })
+    }
+
+    fn insert(
+        &self,
+        cid: i64,
+        handle: Arc<WorkerHandle>,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
+        let mut map = self.map.lock().map_err(|_| "检测任务注册表不可用")?;
         let std::collections::hash_map::Entry::Vacant(entry) = map.entry(cid) else {
-            return false;
+            return Err("已在运行");
         };
+        let permit = Arc::clone(
+            self.worker_slots
+                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_ANALYSIS_WORKERS))),
+        )
+        .try_acquire_owned()
+        .map_err(|_| ANALYSIS_CAPACITY_REACHED)?;
         entry.insert(handle);
-        true
+        Ok(permit)
     }
 
     fn with_current<T>(
@@ -526,13 +647,13 @@ pub struct WorkerConfig {
     pub detector: ls_analyzer::detector::DetectorConfig,
     cv_backend: String,
     vulkan_adapter: ls_infer::yolo::VulkanAdapter,
-    /// RA2-S1：PPE 级联配置（None = 未配置模型/下载未完成 → 仅人员检测）
+    /// RA2-S1：PPE 级联配置（None = 未配置模型/关闭 → 仅人员检测）
     pub ppe: Option<ls_analyzer::ppe::PpeConfig>,
+    pub ppe_config_error: Option<String>,
     pub evidence_fps: f64,
     pub max_restarts: u32,
     pub analysis_source: String,
     pub analysis_shared: bool,
-    pub analysis_retina: bool,
 }
 
 fn env_f64(key: &str, default: f64) -> f64 {
@@ -736,13 +857,17 @@ impl WorkerConfig {
                     ls_analyzer::ppe::anchored_child(&model_root, name).as_ref() == Some(&active)
                 })
             });
-        // UX（2026-11-21）：推理设备偏好（app_settings runtime.ep；默认 dml=GPU，
-        // DML 初始化失败 ls-infer 自动回落 CPU——任意厂商 GPU 鲁棒）
         let cv_backend = crate::detect::runtime_backend(s);
-        detector.use_gpu = cv_backend != "cpu";
-        // RA2-S1 / LS-041：PPE 级联优先级与 ppe_status 对齐：
-        // LS_PPE_MODEL 环境变量 → app_settings["ppe_model"]（网页上传/下载）→ 随包 models/yolo11n_ppe.onnx。
+        detector.use_gpu = true;
+        let coat_confirm_enabled = s
+            .setting_get("ppe.coat_confirm_enabled")
+            .ok()
+            .flatten()
+            .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off" | "no"));
         let selection = resolve_ppe_model(s);
+        let ppe_config_error = (selection.enabled && selection.path.is_none())
+            .then_some(selection.warning)
+            .flatten();
         let ppe = selection
             .path
             .filter(|_| selection.enabled)
@@ -759,7 +884,7 @@ impl WorkerConfig {
                     use_gpu: detector.use_gpu,
                     violation_conf,
                     wearing_conf,
-                    coat_confirmation: stock.then(|| {
+                    coat_confirmation: (stock && coat_confirm_enabled).then(|| {
                         ls_analyzer::ppe::anchored_child(
                             &dir,
                             ls_analyzer::ppe::COAT_CONFIRMATION_FILE,
@@ -786,13 +911,11 @@ impl WorkerConfig {
             cv_backend,
             vulkan_adapter: crate::detect::runtime_vulkan_adapter(s),
             ppe,
+            ppe_config_error,
             evidence_fps: efps,
             max_restarts: DEFAULT_MAX_RESTARTS,
             analysis_source: c.analysis_source,
             analysis_shared: c.analysis_shared,
-            analysis_retina: s
-                .camera_uses_retina(cid)
-                .map_err(|error| error.to_string())?,
         }))
     }
 }
@@ -826,41 +949,42 @@ pub(crate) fn resolve_ppe_model(store: &ls_store::Store) -> PpeModelSelection {
             .is_none_or(|value| !matches!(value.trim(), "0" | "false" | "off" | "no")),
         warning: None,
     };
-    let candidates = [
-        (
-            "env",
-            "环境变量指定的 PPE 模型",
-            env.as_deref().map(|path| PathBuf::from(path.trim())),
-        ),
-        (
-            "custom",
-            "自定义 PPE 模型",
-            custom.as_deref().map(|path| PathBuf::from(path.trim())),
-        ),
-        (
-            "bundled",
-            "随包 PPE 模型",
-            selection.bundled.then_some(bundled),
-        ),
-    ];
     let compatibility = ls_analyzer::ppe::PpeConfig::default();
-    for (source, label, candidate) in candidates {
-        let Some(candidate) = candidate else { continue };
-        let valid = ls_analyzer::detector::anchor_model_file(&candidate).filter(|path| {
-            compatibility.supports_labels(&ls_analyzer::ppe::load_class_names(path))
-        });
-        if let Some(path) = valid {
+    let validate = |candidate: &Path| {
+        ls_analyzer::detector::anchor_model_file(candidate)
+            .filter(|path| compatibility.supports_labels(&ls_analyzer::ppe::load_class_names(path)))
+    };
+    if let Some(env_path) = env.as_deref() {
+        selection.source = "env";
+        if let Some(path) = validate(Path::new(env_path.trim())) {
             selection.path = Some(path);
-            selection.source = source;
-            if source == "env" && custom.is_some() {
+            if custom.is_some() {
                 selection.warning =
                     Some("当前由环境变量 LS_PPE_MODEL 覆盖，网页上传的自定义模型暂未生效".into());
             }
-            break;
+        } else {
+            selection.warning = Some(
+                "环境变量 LS_PPE_MODEL 指定的 PPE 模型不可用或缺少匹配的类名表（已拒绝静默回退到随包权重）"
+                    .into(),
+            );
         }
-        selection
-            .warning
-            .get_or_insert_with(|| format!("{label}不可用或缺少匹配的类名表，已尝试备用模型"));
+    } else if let Some(custom_path) = custom.as_deref() {
+        selection.source = "custom";
+        if let Some(path) = validate(Path::new(custom_path.trim())) {
+            selection.path = Some(path);
+        } else {
+            selection.warning = Some(
+                "已配置的自定义 PPE 模型不可用或缺少匹配的类名表（已拒绝静默回退到随包权重）"
+                    .into(),
+            );
+        }
+    } else if selection.bundled {
+        if let Some(path) = validate(&bundled) {
+            selection.path = Some(path);
+            selection.source = "bundled";
+        } else {
+            selection.warning = Some("随包 PPE 模型不可用或缺少匹配的类名表".into());
+        }
     }
     selection
 }
@@ -907,7 +1031,24 @@ pub(crate) fn close_mask_assets() -> Option<ls_analyzer::ppe::CloseMaskAssets> {
 /// 启动 worker（handler 入口）：组装配置 → 注册句柄 → 起分析线程。
 /// folder 源走扫描登记线程（RA1.3），rtsp/file/usb 走 ffmpeg 帧循环。
 pub fn start_worker(st: &Shared, cfg: WorkerConfig) -> Result<(), String> {
+    start_worker_with_intent(st, cfg, || Ok(()))
+}
+
+pub(crate) fn start_worker_with_intent(
+    st: &Shared,
+    mut cfg: WorkerConfig,
+    remember: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let cid = cfg.camera_id;
+    let task_id = format!("camera:{cid}");
+    let cpu_consented = st.compute.allow_cpu_for(&task_id);
+    cfg.detector.use_gpu = !cpu_consented;
+    if let Some(ppe) = &mut cfg.ppe {
+        ppe.use_gpu = !cpu_consented;
+    }
+    if cpu_consented {
+        st.compute.clear_paused(&task_id);
+    }
     let handle = Arc::new(WorkerHandle {
         stop: Arc::new(AtomicBool::new(false)),
         ffmpeg: Arc::new(Mutex::new(None)),
@@ -919,11 +1060,17 @@ pub fn start_worker(st: &Shared, cfg: WorkerConfig) -> Result<(), String> {
         ppe_loaded: OnceLock::new(),
         person_device: OnceLock::new(),
         ppe_device: OnceLock::new(),
+        tracker_active: OnceLock::new(),
         applied_policy_revision: AtomicU64::new(u64::MAX),
         image_health: Default::default(),
+        exit_state: (Mutex::new(false), std::sync::Condvar::new()),
     });
-    if !st.workers.insert(cid, Arc::clone(&handle)) {
-        return Err("已在运行".into());
+    let permit = st.workers.insert(cid, Arc::clone(&handle))?;
+    if let Err(error) = remember() {
+        handle.mark_exited();
+        st.workers
+            .remove_and_stop(None, cid, Some(&handle), "error");
+        return Err(error);
     }
     if cfg.spec.type_ == "rtsp" {
         st.go2rtc.refresh();
@@ -931,18 +1078,23 @@ pub fn start_worker(st: &Shared, cfg: WorkerConfig) -> Result<(), String> {
     let st2 = Arc::clone(st);
     let worker_handle = Arc::clone(&handle);
     let is_folder = cfg.spec.type_ == "folder";
-    let spawned = if is_folder {
-        std::thread::Builder::new()
-            .name(format!("ls-folder-{cid}"))
-            .spawn(move || folder_loop(st2, cfg, worker_handle))
-    } else {
-        std::thread::Builder::new()
-            .name(format!("ls-worker-{cid}"))
-            .spawn(move || worker_loop(st2, cfg, worker_handle))
-    };
+    let name = if is_folder { "ls-folder" } else { "ls-worker" };
+    let spawned = std::thread::Builder::new()
+        .name(format!("{name}-{cid}"))
+        .spawn(move || {
+            // The registry entry can disappear before the decoder/model has exited.
+            let _permit = permit;
+            let _exit_guard = WorkerExitGuard(Arc::clone(&worker_handle));
+            if is_folder {
+                folder_loop(st2, cfg, worker_handle);
+            } else {
+                worker_loop(st2, cfg, worker_handle);
+            }
+        });
     match spawned {
         Ok(_) => Ok(()),
         Err(e) => {
+            handle.mark_exited();
             let store = ls_store::Store::open(&st.db_path).ok();
             st.workers
                 .remove_and_stop(store.as_ref(), cid, Some(&handle), "error");
@@ -951,13 +1103,142 @@ pub fn start_worker(st: &Shared, cfg: WorkerConfig) -> Result<(), String> {
     }
 }
 
-/// 停止 worker（幂等）：置停标志 + kill ffmpeg slot + 状态写 stopped。
-/// 返回 False = 该路本来就没在运行。
+/// 停止 worker（幂等）：LS-000 严格两段次序——当该路处于受限 CPU 降级会话时，
+/// 先撤销 CPU 授权、置停并等待工作线程退出，最后才解除全局 CPU 上限；
+/// 普通 GPU 路保持非阻塞停止契约。返回 False = 该路本来就没在运行。
 pub fn stop_worker(st: &Shared, cid: i64) -> bool {
+    stop_worker_with_wait(st, cid, false)
+}
+
+pub(crate) fn stop_worker_with_wait(st: &Shared, cid: i64, force_wait_exit: bool) -> bool {
+    let task_id = format!("camera:{cid}");
+    let revoking_cpu = st.compute.begin_revoke_task(&task_id);
+    st.compute.clear_paused(&task_id);
     let store = ls_store::Store::open(&st.db_path).ok();
-    st.workers
-        .remove_and_stop(store.as_ref(), cid, None, "stopped")
-        .is_some()
+    let stopped = st
+        .workers
+        .remove_and_stop(store.as_ref(), cid, None, "stopped");
+    let had = stopped.is_some();
+    if revoking_cpu || force_wait_exit {
+        if let Some(h) = stopped {
+            let _ = h.wait_exited(Duration::from_secs(5));
+        }
+    }
+    st.compute.finish_clear_cap_if_idle();
+    had
+}
+
+/// 批量停止指定相机并等待退出，但**不解除**操作系统级 CPU 上限：
+/// 供 `runtime_cpu_cap` 失败与 `runtime_retry_gpu` 严格按两段撤销执行
+/// （全部 worker + `local_vlm` + 在途 CPU 推理均停稳后，由调用方统一 `finish_clear_cap_if_idle()`）。
+pub(crate) fn stop_workers_without_clearing_cap(
+    st: &Shared,
+    cids: &[i64],
+    status: &str,
+    force_wait_exit: bool,
+) -> usize {
+    let mut handles: Vec<(Arc<WorkerHandle>, bool)> = Vec::new();
+    for &cid in cids {
+        let task_id = format!("camera:{cid}");
+        let revoking_cpu = st.compute.begin_revoke_task(&task_id);
+        if let Some(h) = st.workers.remove_and_stop(None, cid, None, status) {
+            handles.push((h, revoking_cpu || force_wait_exit));
+        }
+    }
+    for (h, wait) in &handles {
+        if *wait {
+            let _ = h.wait_exited(Duration::from_secs(5));
+        }
+    }
+    if !cids.is_empty() {
+        let _ = st.pool.with_write(|store| {
+            for &cid in cids {
+                let _ = store.set_camera_status(cid, status);
+            }
+            Ok(())
+        });
+    }
+    handles.len()
+}
+
+/// 无 DB 写锁软重启单路（在锁外执行 `stop_worker` 与 `wait_exited`，避免持 SQLite 写锁阻塞）。
+pub(crate) fn restart_camera_unlocked(st: &Shared, cid: i64) -> bool {
+    let was_running = st
+        .pool
+        .with_read(|store| {
+            Ok(store.camera(cid)?.is_some_and(|c| {
+                matches!(c.status.as_str(), "starting" | "running" | "reconnecting")
+            }))
+        })
+        .unwrap_or(false);
+    if !was_running {
+        return false;
+    }
+    stop_worker(st, cid);
+    let cfg = st
+        .pool
+        .with_read(|store| Ok(WorkerConfig::from_db(store, cid)))
+        .ok();
+    match cfg {
+        Some(Ok(Some(cfg))) => match start_worker(st, cfg) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::logger::error(&format!("[ls-worker] cam-{cid} 软重启失败: {e}"));
+                false
+            }
+        },
+        _ => {
+            crate::logger::error(&format!("[ls-worker] cam-{cid} 软重启配置载入失败"));
+            let not_running = st
+                .workers
+                .map
+                .lock()
+                .is_ok_and(|map| !map.contains_key(&cid));
+            if not_running {
+                let _ = st.pool.with_write(|store| {
+                    let _ = store.set_camera_status(cid, "error");
+                    Ok(())
+                });
+            }
+            false
+        }
+    }
+}
+
+pub(crate) fn restart_cameras_unlocked(st: &Shared, cids: &[i64]) -> usize {
+    cids.iter()
+        .filter(|&&cid| restart_camera_unlocked(st, cid))
+        .count()
+}
+
+pub(crate) fn restart_all_running_unlocked(st: &Shared) -> usize {
+    let ids: Vec<i64> = st
+        .pool
+        .with_read(|store| {
+            Ok(store
+                .cameras()?
+                .into_iter()
+                .filter(|c| matches!(c.status.as_str(), "starting" | "running" | "reconnecting"))
+                .map(|c| c.id)
+                .collect())
+        })
+        .unwrap_or_default();
+    restart_cameras_unlocked(st, &ids)
+}
+
+pub(crate) fn restart_following_global_unlocked(st: &Shared) -> usize {
+    let ids: Vec<i64> = st
+        .pool
+        .with_read(|store| {
+            Ok(store
+                .cameras()?
+                .into_iter()
+                .filter(|c| c.status == "running" && matches!(c.analyzer.as_str(), "default" | ""))
+                .map(|c| c.id)
+                .collect())
+        })
+        .unwrap_or_default();
+    restart_cameras_unlocked(st, &ids)
 }
 
 /// UX2：软重启单路（运行中才重启；配置组载失败保持停止并写 error）。
@@ -1003,43 +1284,24 @@ pub fn stop_all_workers(st: &Shared) -> usize {
         m.keys().copied().collect()
     };
     let store = ls_store::Store::open(&st.db_path).ok();
-    ids.into_iter()
-        .filter(|cid| {
+    let handles: Vec<(Arc<WorkerHandle>, bool)> = ids
+        .into_iter()
+        .filter_map(|cid| {
+            let task_id = format!("camera:{cid}");
+            let revoking_cpu = st.compute.begin_revoke_task(&task_id);
+            st.compute.clear_paused(&task_id);
             st.workers
-                .remove_and_stop(store.as_ref(), *cid, None, "stopped")
-                .is_some()
+                .remove_and_stop(store.as_ref(), cid, None, "stopped")
+                .map(|h| (h, revoking_cpu))
         })
-        .count()
-}
-
-/// UX（2026-11-21）：推理设备（runtime.ep）变更后重启**全部**运行中相机
-/// （EP 影响所有模型加载；返回重启路数）。
-pub fn restart_all_running(st: &Shared, store: &ls_store::Store) -> usize {
-    let Ok(cams) = store.cameras() else {
-        return 0;
-    };
-    cams.iter()
-        .filter(|c| matches!(c.status.as_str(), "starting" | "running" | "reconnecting"))
-        .map(|c| c.id)
-        .filter(|cid| restart_camera_if_running(st, store, *cid))
-        .count()
-}
-
-/// UX2：全局检测模式变更后，重启所有「跟随全局」（analyzer='default'/空）的
-/// 运行中相机；显式覆盖（rust/vlm/cascade）不受全局切换影响。返回重启路数。
-pub fn restart_following_global(st: &Shared, store: &ls_store::Store) -> usize {
-    let Ok(cams) = store.cameras() else {
-        return 0;
-    };
-    let running: Vec<i64> = cams
-        .iter()
-        .filter(|c| c.status == "running" && matches!(c.analyzer.as_str(), "default" | ""))
-        .map(|c| c.id)
         .collect();
-    running
-        .iter()
-        .filter(|cid| restart_camera_if_running(st, store, **cid))
-        .count()
+    for (handle, revoking_cpu) in &handles {
+        if *revoking_cpu {
+            let _ = handle.wait_exited(Duration::from_secs(5));
+        }
+    }
+    st.compute.finish_clear_cap_if_idle();
+    handles.len()
 }
 
 /// 可中断睡眠（停止标志每 200ms 检查；True=完整睡完，False=被停止打断）。
@@ -1097,17 +1359,11 @@ fn worker_detector(
     if st.testing && cfg.detector.model_path.is_none() {
         return Some(Box::new(ls_analyzer::pipeline::NullDetector));
     }
-    let vulkan = cfg.vulkan_cv(&st.data_dir);
-    match ls_analyzer::detector::load_detector_cv(&cfg.detector, vulkan.as_ref()) {
-        Ok(detector) => {
-            if let Some(device) = detector.inference_device() {
-                let _ = handle.person_device.set(device);
-            }
-            Some(detector)
-        }
-        Err(error) => {
-            crate::logger::error(&format!(
-                "[ls-worker] cam-{} 人员模型加载失败: {error}",
+    let task_id = format!("camera:{}", cfg.camera_id);
+    if cfg.detector.use_gpu {
+        if let Some(reason) = crate::detect::legacy_cpu_blocked(store) {
+            crate::logger::warn(&format!(
+                "[ls-worker] cam-{} GPU 门控暂停: {reason}",
                 cfg.camera_id
             ));
             if cfg.spec.type_ == "file" && !cfg.spec.file_loop {
@@ -1115,14 +1371,90 @@ fn worker_detector(
                     store.add_check_event(
                         cfg.camera_id,
                         "video_check",
-                        "视频检查失败。人员模型无法加载，请检查所选模型与诊断日志。",
+                        &format!("视频检查失败（已暂停）：{reason}"),
+                        &crate::util::iso_now(),
+                        None,
+                    )
+                });
+            }
+            st.compute
+                .mark_paused(&task_id, &cfg.spec.name, &cfg.spec.type_, &reason, None);
+            let _ = st.events_tx.send(
+                serde_json::json!({"op":"gpu_paused","camera_id":cfg.camera_id,"reason":reason})
+                    .to_string(),
+            );
+            st.workers
+                .remove_and_stop(Some(store), cfg.camera_id, Some(handle), "gpu_paused");
+            return None;
+        }
+    }
+    let vulkan = cfg.vulkan_cv(&st.data_dir);
+    match ls_analyzer::detector::load_detector_cv(&cfg.detector, vulkan.as_ref()) {
+        Ok(detector) => {
+            if let Some(device) = detector.inference_device() {
+                let label = device.label();
+                if cfg.detector.use_gpu {
+                    let engine = if label.contains("Vulkan") {
+                        "Vulkan"
+                    } else if label.contains("DirectML") {
+                        "DirectML"
+                    } else {
+                        "GPU"
+                    };
+                    crate::detect::record_gpu_engine_validated(store, &st.version, engine);
+                }
+                let _ = handle.person_device.set(device);
+            }
+            st.compute.clear_paused(&task_id);
+            Some(detector)
+        }
+        Err(error) => {
+            crate::logger::error(&format!(
+                "[ls-worker] cam-{} 人员模型加载失败: {error}",
+                cfg.camera_id
+            ));
+            let next_status = if cfg.detector.use_gpu
+                && !crate::compute::is_model_format_or_contract_error(&error)
+            {
+                let engine = if cfg.cv_backend == "vulkan" {
+                    "Vulkan"
+                } else {
+                    "DirectML"
+                };
+                crate::detect::record_gpu_engine_failed(store, &st.version, engine, &error);
+                st.compute.mark_paused(
+                    &task_id,
+                    &cfg.spec.name,
+                    &cfg.spec.type_,
+                    format!("GPU 不可用或人员模型初始化失败（未自动切换 CPU）：{error}"),
+                    None,
+                );
+                let _ = st.events_tx.send(
+                    serde_json::json!({"op":"gpu_paused","camera_id":cfg.camera_id,"reason":error})
+                        .to_string(),
+                );
+                "gpu_paused"
+            } else {
+                "model_error"
+            };
+            if cfg.spec.type_ == "file" && !cfg.spec.file_loop {
+                let msg = if next_status == "gpu_paused" {
+                    "视频检查失败（GPU 不可用，已暂停）：人员模型无法在 GPU 上加载，请在设置中重试 GPU 或确认受限 CPU 兜底。"
+                } else {
+                    "视频检查失败。人员模型无法加载，请检查所选模型与诊断日志。"
+                };
+                let _ = st.workers.with_current(cfg.camera_id, handle, || {
+                    store.add_check_event(
+                        cfg.camera_id,
+                        "video_check",
+                        msg,
                         &crate::util::iso_now(),
                         None,
                     )
                 });
             }
             st.workers
-                .remove_and_stop(Some(store), cfg.camera_id, Some(handle), "model_error");
+                .remove_and_stop(Some(store), cfg.camera_id, Some(handle), next_status);
             None
         }
     }
@@ -1133,15 +1465,77 @@ fn load_worker_ppe(
     st: &Shared,
     cfg: &WorkerConfig,
     handle: &WorkerHandle,
-) -> Option<Box<dyn ls_analyzer::pipeline::PpeRunner>> {
-    let model = cfg.ppe.as_ref()?;
-    let vulkan = cfg.vulkan_cv(&st.data_dir);
-    let runner = ls_analyzer::ppe::make_ppe_runner_cv(model, vulkan.as_ref());
-    let _ = handle.ppe_loaded.set(runner.is_some());
-    if let Some(device) = runner.as_ref().and_then(|model| model.inference_device()) {
-        let _ = handle.ppe_device.set(device);
+) -> Result<Option<Box<dyn ls_analyzer::pipeline::PpeRunner>>, String> {
+    if let Some(err) = &cfg.ppe_config_error {
+        let _ = handle.ppe_loaded.set(false);
+        return Err(err.clone());
     }
-    runner
+    let Some(model) = cfg.ppe.as_ref() else {
+        return Ok(None);
+    };
+    let vulkan = cfg.vulkan_cv(&st.data_dir);
+    match ls_analyzer::ppe::make_ppe_runner_cv_checked(model, vulkan.as_ref()) {
+        Ok(runner) => {
+            let _ = handle.ppe_loaded.set(true);
+            if let Some(device) = runner.inference_device() {
+                let _ = handle.ppe_device.set(device);
+            }
+            Ok(Some(runner))
+        }
+        Err(err) => {
+            let _ = handle.ppe_loaded.set(false);
+            Err(err)
+        }
+    }
+}
+
+fn fail_ppe_init(
+    st: &Shared,
+    store: &ls_store::Store,
+    cfg: &WorkerConfig,
+    handle: &Arc<WorkerHandle>,
+    error: &str,
+) {
+    crate::logger::error(&format!(
+        "[ls-worker] cam-{} 已启用 PPE 但加载失败: {error}",
+        cfg.camera_id
+    ));
+    let task_id = format!("camera:{}", cfg.camera_id);
+    let next_status =
+        if cfg.detector.use_gpu && !crate::compute::is_model_format_or_contract_error(error) {
+            st.compute.mark_paused(
+                &task_id,
+                &cfg.spec.name,
+                &cfg.spec.type_,
+                format!("GPU 不可用或 PPE 模型初始化失败（未自动退化为仅人员检测）：{error}"),
+                None,
+            );
+            let _ = st.events_tx.send(
+                serde_json::json!({"op":"gpu_paused","camera_id":cfg.camera_id,"reason":error})
+                    .to_string(),
+            );
+            "gpu_paused"
+        } else {
+            "model_error"
+        };
+    if cfg.spec.type_ == "file" && !cfg.spec.file_loop {
+        let msg = if next_status == "gpu_paused" {
+            format!("视频检查失败（GPU 不可用，已暂停）：已启用实验服/PPE 检测，但 PPE 模型初始化失败（{error}）。")
+        } else {
+            format!("视频检查失败：已启用实验服/PPE 检测，但 PPE 模型加载失败（{error}），未降级伪装为完成。")
+        };
+        let _ = st.workers.with_current(cfg.camera_id, handle, || {
+            store.add_check_event(
+                cfg.camera_id,
+                "video_check",
+                &msg,
+                &crate::util::iso_now(),
+                None,
+            )
+        });
+    }
+    st.workers
+        .remove_and_stop(Some(store), cfg.camera_id, Some(handle), next_status);
 }
 
 fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
@@ -1201,10 +1595,31 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
     let mut last_det_broadcast = std::time::Instant::now() - std::time::Duration::from_secs(3600);
     let mut last_face_sample: Option<std::time::Instant> = None;
     let mut next_face = 0usize;
-    // RA2-S1：PPE 级联注入管线（未配置模型 → None → 仅人员检测，ppe 恒 Unknown）
-    let ppe_runner = load_worker_ppe(&st, &cfg, &handle);
+    // UX2（2026-11-20）：检测模式解析——per-camera analyzer 覆盖全局策略
+    // （default=跟随全局 / rust=仅本地 / vlm=仅 API / cascade=协作）。
+    // 读取顺序 DB → env → 默认（DetectCfg::load）；api 模式沿用 RA5 抽样判定
+    // 限流（默认 6 次/分钟/路）；cascade 模式走异步复核队列（见下方触发门）。
+    let dcfg = crate::detect::DetectCfg::for_role(&store, Path::new(&st.data_dir), "verifier");
+    let mode = crate::detect::effective_mode(&cfg.analyzer, &dcfg.mode);
+    let continuous_ppe =
+        mode != "api" || !dcfg.compliance_ok() || !policy.lab.ppe_policies.is_empty();
+    // LS-001 / LS-003：仅当本路需要本地 PPE 推理时加载 PPE（`api` 模式不加载无用 PPE 模型）；
+    // 若已启用 PPE 但加载失败，禁止静默降级后标完成。
+    let ppe_runner = if continuous_ppe {
+        match load_worker_ppe(&st, &cfg, &handle) {
+            Ok(runner) => runner,
+            Err(err) => {
+                fail_ppe_init(&st, &store, &cfg, &handle, &err);
+                return;
+            }
+        }
+    } else {
+        None
+    };
     pipe.set_ppe(ppe_runner);
-    let evidence = Arc::new(ls_analyzer::evidence::Evidence::default());
+    let evidence = Arc::new(ls_analyzer::evidence::Evidence::with_budget(
+        st.workers.recording_memory.clone(),
+    ));
     let ingest_config = ls_ingest::IngestConfig {
         source: cfg.spec.source.clone(),
         analysis_fps: cfg.spec.analysis_fps,
@@ -1214,16 +1629,7 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
         rtsp_transport_tcp: true,
     };
     let live_capture = matches!(cfg.spec.type_.as_str(), "rtsp" | "usb");
-    let sink = EventSink::new(Arc::clone(&st));
-    // UX2（2026-11-20）：检测模式解析——per-camera analyzer 覆盖全局策略
-    // （default=跟随全局 / rust=仅本地 / vlm=仅 API / cascade=协作）。
-    // 读取顺序 DB → env → 默认（DetectCfg::load）；api 模式沿用 RA5 抽样判定
-    // 限流（默认 6 次/分钟/路）；cascade 模式走异步复核队列（见下方触发门）。
-    let dcfg = crate::detect::DetectCfg::for_role(&store, Path::new(&st.data_dir), "verifier");
-    let mode = crate::detect::effective_mode(&cfg.analyzer, &dcfg.mode);
-    let sink = sink.use_cascade(mode != "local");
-    let continuous_ppe =
-        mode != "api" || !dcfg.compliance_ok() || !policy.lab.ppe_policies.is_empty();
+    let sink = EventSink::new(Arc::clone(&st)).use_cascade(mode != "local");
     pipe.set_continuous_ppe(continuous_ppe);
     let mut episodes = episodes::EpisodeRuntime::default();
     let mut geometry_rules = lab::GeometryRules::default();
@@ -1327,20 +1733,24 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
     };
     let mut live_index = 0;
     let mut use_main_stream = false;
-    let mut retina_enabled = cfg.analysis_retina;
-    let mut fallback_input = None;
+    let ppe_required = continuous_ppe && (cfg.ppe.is_some() || cfg.ppe_config_error.is_some());
     let mut exit_status = "stopped";
     let video_file = cfg.spec.type_ == "file";
     let mut checked_frames = 0u64;
     let mut person_frames = 0u64;
     let mut failed_frames = 0u64;
+    let mut ppe_failed_frames = 0u64;
+    let mut ppe_executed_frames = 0u64;
+    let mut pose_failed_frames = 0u64;
     let mut consecutive_failures = 0u32;
+    let mut consecutive_ppe_failures = 0u32;
+    let mut consecutive_pose_failures = 0u32;
     let mut alert_events = 0u64;
     'outer: loop {
         if handle.stop.load(Ordering::SeqCst) {
             break;
         }
-        let (input, input_kind) = fallback_input.take().unwrap_or_else(|| {
+        let (input, input_kind) = {
             let mut input = ingest_config.clone();
             let mut kind = "main";
             if !use_main_stream && cfg.spec.type_ == "rtsp" {
@@ -1358,13 +1768,15 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                 }
             }
             (input, kind)
-        });
+        };
         let child = Arc::clone(&handle.ffmpeg);
-        let retina =
-            retina_enabled && cfg.spec.type_ == "rtsp" && input.source.starts_with("rtsp://");
-        let retry_with_ffmpeg = retina.then(|| (input.clone(), input_kind));
         let session = if cfg.spec.type_ == "rtsp" {
-            ls_ingest::capture::FrameReader::start_with_recording(input, child, true, retina)
+            ls_ingest::capture::FrameReader::start_with_recording(
+                input,
+                child,
+                true,
+                st.workers.recording_memory.clone(),
+            )
         } else {
             ls_ingest::capture::FrameReader::start(input, child, live_capture)
                 .map(|reader| (reader, None))
@@ -1374,14 +1786,6 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
             Err(e) => {
                 if let Ok(mut metrics) = handle.performance.lock() {
                     metrics.reconnect();
-                }
-                if retina {
-                    retina_enabled = false;
-                    fallback_input = retry_with_ffmpeg;
-                    crate::logger::warn(&format!(
-                        "[ls-worker] cam-{cid} Retina 启动失败，使用 FFmpeg 重试同一码流"
-                    ));
-                    continue;
                 }
                 if input_kind != "main" {
                     use_main_stream = true;
@@ -1398,7 +1802,10 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
             }
         };
         evidence.flush();
-        evidence.new_ring(cfg.spec.analysis_fps as f64, cfg.evidence_fps);
+        if recorder.is_none() {
+            evidence.new_ring(cfg.spec.analysis_fps as f64, cfg.evidence_fps);
+        }
+        let mut last_preview_jpeg: Option<std::time::Instant> = None;
         let mut falls = fall::Falls::default();
         let mut motion_recording = recording::MotionRecording::default();
         let stream_index_base = live_index;
@@ -1408,6 +1815,9 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
         if let Ok(mut metrics) = handle.performance.lock() {
             metrics.input_kind = input_kind;
             metrics.capture_backend = "";
+        }
+        if reconnect.attempts > 0 {
+            pipe.reset_tracking_session();
         }
         loop {
             if handle.stop.load(Ordering::SeqCst) {
@@ -1448,7 +1858,10 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                             .store(revision, Ordering::Release);
                     }
                     if !running_marked {
-                        let status = if consecutive_failures >= 3 {
+                        let status = if consecutive_failures >= 3
+                            || consecutive_ppe_failures >= 3
+                            || consecutive_pose_failures >= 1
+                        {
                             "model_error"
                         } else {
                             "running"
@@ -1457,7 +1870,7 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                             break 'outer;
                         }
                         if let Ok(mut metrics) = handle.performance.lock() {
-                            metrics.capture_backend = if retina { "retina" } else { "ffmpeg" };
+                            metrics.capture_backend = "ffmpeg";
                         }
                         running_marked = true;
                     }
@@ -1472,20 +1885,40 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                         frame.index = frame.index.saturating_add(stream_index_base);
                         live_index = frame.index;
                     }
-                    // 先喂证据环（事件帧须已在环内；同时自动补活动录像 post 帧）
+                    // 先喂证据环：RTSP 原编码录制启用时仅按 ~1Hz 懒编码最新预览 JPEG，避免每帧重复压缩
                     let jpeg_start = std::time::Instant::now();
-                    let mut ev_snapshot: Option<Vec<u8>> = evidence.feed(frame.index, || {
-                        ls_analyzer::evidence::encode_jpeg_bgr(
-                            &frame.data,
-                            frame.width,
-                            frame.height,
-                        )
-                        .unwrap_or_default()
-                    });
+                    let mut ev_snapshot = if recorder.is_some() {
+                        let due = last_preview_jpeg.is_none_or(|t| {
+                            captured.arrived.saturating_duration_since(t)
+                                >= std::time::Duration::from_secs(1)
+                        });
+                        if due {
+                            last_preview_jpeg = Some(captured.arrived);
+                            ls_analyzer::evidence::encode_jpeg_bgr(
+                                &frame.data,
+                                frame.width,
+                                frame.height,
+                            )
+                            .ok()
+                            .filter(|jpeg| !jpeg.is_empty())
+                            .map(Bytes::from)
+                        } else {
+                            None
+                        }
+                    } else {
+                        evidence.feed(frame.index, || {
+                            ls_analyzer::evidence::encode_jpeg_bgr(
+                                &frame.data,
+                                frame.width,
+                                frame.height,
+                            )
+                            .unwrap_or_default()
+                        })
+                    };
                     if let Some(j) = ev_snapshot.as_ref().filter(|jpeg| !jpeg.is_empty()) {
                         if let Ok(mut slot) = handle.latest_jpeg.lock() {
                             *slot = Some(Snapshot {
-                                jpeg: j.clone().into(),
+                                jpeg: j.clone(),
                                 captured_at_ms: captured
                                     .timestamp
                                     .duration_since(std::time::UNIX_EPOCH)
@@ -1531,6 +1964,16 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                             motion_gate.config().threshold,
                         )
                     {
+                        if ev_snapshot.as_ref().is_none_or(|j| j.is_empty()) {
+                            ev_snapshot = ls_analyzer::evidence::encode_jpeg_bgr(
+                                &frame.data,
+                                frame.width,
+                                frame.height,
+                            )
+                            .ok()
+                            .filter(|j| !j.is_empty())
+                            .map(Bytes::from);
+                        }
                         let photo = ev_snapshot
                             .as_deref()
                             .and_then(|jpeg| sink.save_snapshot(cid, &ts, jpeg).ok());
@@ -1609,6 +2052,7 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                                     frame.height,
                                 )
                                 .ok()
+                                .map(Bytes::from)
                             });
                             if let Ok(id) =
                                 sink.record_ext(&cand, jpeg.as_deref(), abnormal.is_some())
@@ -1665,6 +2109,11 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                         );
                     }
                     handle.motion_total.fetch_add(1, Ordering::Relaxed);
+                    if !cfg.detector.use_gpu && !st.compute.allow_cpu_for(&format!("camera:{cid}"))
+                    {
+                        exit_status = "gpu_paused";
+                        break 'outer;
+                    }
                     let detect_start = std::time::Instant::now();
                     let dets = if motion_skip {
                         handle.motion_skipped.fetch_add(1, Ordering::Relaxed);
@@ -1672,7 +2121,11 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                     } else {
                         match detector.try_detect(&frame) {
                             Ok(dets) => {
-                                if live_capture && consecutive_failures >= 3 {
+                                if live_capture
+                                    && consecutive_failures >= 3
+                                    && consecutive_ppe_failures < 3
+                                    && consecutive_pose_failures == 0
+                                {
                                     let _ = set_status("running");
                                 }
                                 consecutive_failures = 0;
@@ -1686,10 +2139,29 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                                         "[ls-worker] cam-{cid} 人员推理失败: {error}"
                                     ));
                                 }
+                                ls_infer::yolo::take_inference_timings();
+                                if cfg.detector.use_gpu && (video_file || consecutive_failures >= 3)
+                                {
+                                    let reason = format!(
+                                        "运行中 GPU 推理失败（已暂停，未自动切换 CPU）：{error}"
+                                    );
+                                    st.compute.mark_paused(
+                                        format!("camera:{cid}"),
+                                        &cfg.spec.name,
+                                        &cfg.spec.type_,
+                                        &reason,
+                                        Some(format!("已处理 {checked_frames} 帧")),
+                                    );
+                                    let _ = st.events_tx.send(
+                                        serde_json::json!({"op":"gpu_paused","camera_id":cid,"reason":reason})
+                                            .to_string(),
+                                    );
+                                    exit_status = "gpu_paused";
+                                    break 'outer;
+                                }
                                 if live_capture && consecutive_failures == 3 {
                                     let _ = set_status("model_error");
                                 }
-                                ls_infer::yolo::take_inference_timings();
                                 continue;
                             }
                         }
@@ -1734,13 +2206,58 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                         // Keep existing tracks until an observed frame resumes analysis.
                         Vec::new()
                     } else {
-                        pipe.process_with_recheck(
+                        let out = pipe.process_with_recheck(
                             &dets,
                             &ts,
                             Some((&frame.data, frame.width, frame.height)),
                             sample_ppe,
                             recheck,
-                        )
+                        );
+                        let _ = handle.tracker_active.set(pipe.active_tracker());
+                        if pipe.last_ppe_executed() {
+                            ppe_executed_frames += 1;
+                        }
+                        if let Some(ppe_err) = pipe.last_ppe_error() {
+                            ppe_failed_frames += 1;
+                            consecutive_ppe_failures = consecutive_ppe_failures.saturating_add(1);
+                            if consecutive_ppe_failures == 1 {
+                                crate::logger::error(&format!(
+                                    "[ls-worker] cam-{cid} PPE 推理失败: {ppe_err}"
+                                ));
+                            }
+                            if cfg.detector.use_gpu && (video_file || consecutive_ppe_failures >= 3)
+                            {
+                                let reason = format!(
+                                    "运行中 PPE GPU 推理失败（已暂停，未自动降级）：{ppe_err}"
+                                );
+                                st.compute.mark_paused(
+                                    format!("camera:{cid}"),
+                                    &cfg.spec.name,
+                                    &cfg.spec.type_,
+                                    &reason,
+                                    Some(format!("已处理 {checked_frames} 帧")),
+                                );
+                                let _ = st.events_tx.send(
+                                    serde_json::json!({"op":"gpu_paused","camera_id":cid,"reason":reason})
+                                        .to_string(),
+                                );
+                                exit_status = "gpu_paused";
+                                break 'outer;
+                            }
+                            if live_capture && consecutive_ppe_failures == 3 {
+                                let _ = set_status("model_error");
+                            }
+                        } else if pipe.last_ppe_executed() {
+                            if live_capture
+                                && consecutive_ppe_failures >= 3
+                                && consecutive_failures < 3
+                                && consecutive_pose_failures == 0
+                            {
+                                let _ = set_status("running");
+                            }
+                            consecutive_ppe_failures = 0;
+                        }
+                        out
                     };
                     let dispatch_now = !cascade_suppress;
                     let episode_frame = episodes::EpisodeFrame {
@@ -1758,12 +2275,40 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                         !motion_skip,
                     ));
                     if mode != "api" && !motion_skip {
-                        cands.extend(falls.observe(
-                            &policy,
-                            &pipe,
-                            &episode_frame,
-                            cfg.detector.use_gpu,
-                        ));
+                        let pose_out =
+                            falls.observe(&policy, &pipe, &episode_frame, cfg.detector.use_gpu);
+                        if pose_out.failed {
+                            pose_failed_frames += 1;
+                            consecutive_pose_failures = consecutive_pose_failures.saturating_add(1);
+                            if let Some(reason) = pose_out.gpu_pause {
+                                st.compute.mark_paused(
+                                    format!("camera:{cid}"),
+                                    &cfg.spec.name,
+                                    &cfg.spec.type_,
+                                    &reason,
+                                    None,
+                                );
+                                let _ = st.events_tx.send(
+                                    serde_json::json!({"op":"gpu_paused","camera_id":cid,"reason":reason})
+                                        .to_string(),
+                                );
+                                exit_status = "gpu_paused";
+                                break 'outer;
+                            }
+                            if live_capture && consecutive_pose_failures == 1 {
+                                let _ = set_status("model_error");
+                            }
+                        } else if pose_out.executed {
+                            if live_capture
+                                && consecutive_pose_failures > 0
+                                && consecutive_failures < 3
+                                && consecutive_ppe_failures < 3
+                            {
+                                let _ = set_status("running");
+                            }
+                            consecutive_pose_failures = 0;
+                        }
+                        cands.extend(pose_out.events);
                     }
                     if mode != "local" {
                         fixed_rules.observe(&policy, &episode_frame, &dcfg, &sink, &evidence);
@@ -1819,6 +2364,7 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                                         frame.height,
                                     )
                                     .unwrap_or_default()
+                                    .into()
                                 });
                                 crate::local_face::identify_event(
                                     &st,
@@ -1835,18 +2381,33 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                     let analyzed = std::time::Instant::now();
                     let analysis_elapsed = analyzed - received;
                     let inference = ls_infer::yolo::take_inference_timings();
-                    if sample_ppe && inference.calls > 0 {
-                        let sample = pipe.last_ppe_sample();
-                        if let Some(day) = ts.get(..10) {
-                            let _ = store.add_compliance_sample(
-                                cid,
-                                day,
-                                sample.compliant,
-                                sample.violations,
-                                sample.unknown,
-                            );
+                    if live_capture && mode != "api" {
+                        let due = last_compliance_sample.is_none_or(|last| {
+                            captured.arrived.saturating_duration_since(last)
+                                >= COMPLIANCE_SAMPLE_INTERVAL
+                        });
+                        if motion_skip && due {
+                            if let Some(day) = ts.get(..10) {
+                                // Motion Gate 空场正常巡检留痕：累计巡检帧计数而不写 unknown/violations
+                                let _ = store.add_compliance_sample(cid, day, 0, 0, 0);
+                            }
+                            last_compliance_sample = Some(captured.arrived);
+                        } else if sample_ppe
+                            && inference.calls > 0
+                            && pipe.last_ppe_error().is_none()
+                        {
+                            let sample = pipe.last_ppe_sample();
+                            if let Some(day) = ts.get(..10) {
+                                let _ = store.add_compliance_sample(
+                                    cid,
+                                    day,
+                                    sample.compliant,
+                                    sample.violations,
+                                    sample.unknown,
+                                );
+                            }
+                            last_compliance_sample = Some(captured.arrived);
                         }
-                        last_compliance_sample = Some(captured.arrived);
                     }
                     // LS-051：≤5Hz 推送实时检测框元数据（tracks + zones）到 WS 订阅者
                     let broadcast_due =
@@ -1925,7 +2486,8 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                                 frame.width,
                                 frame.height,
                             )
-                            .unwrap_or_default(),
+                            .unwrap_or_default()
+                            .into(),
                         };
                         for cand in cands {
                             let bounds = tracked_box(cand.track_id);
@@ -2016,19 +2578,18 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                         }
                         if !groups.is_empty() {
                             last_vlm = Some(Instant::now());
-                            let jpeg = axum::body::Bytes::from(
-                                ev_snapshot
-                                    .filter(|jpeg| !jpeg.is_empty())
-                                    .or_else(|| {
-                                        ls_analyzer::evidence::encode_jpeg_bgr(
-                                            &frame.data,
-                                            frame.width,
-                                            frame.height,
-                                        )
-                                        .ok()
-                                    })
-                                    .unwrap_or_default(),
-                            );
+                            let jpeg = ev_snapshot
+                                .filter(|jpeg| !jpeg.is_empty())
+                                .or_else(|| {
+                                    ls_analyzer::evidence::encode_jpeg_bgr(
+                                        &frame.data,
+                                        frame.width,
+                                        frame.height,
+                                    )
+                                    .ok()
+                                    .map(Bytes::from)
+                                })
+                                .unwrap_or_default();
                             for (track_id, events) in groups {
                                 let track = tracks
                                     .iter()
@@ -2066,7 +2627,7 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                                 );
                             }
                         }
-                    } else if let (true, Some(jpeg)) = (vlm_cfg.enabled, ev_snapshot.as_deref()) {
+                    } else if let (true, Some(jpeg)) = (vlm_cfg.enabled, ev_snapshot.as_ref()) {
                         let peak = dets
                             .iter()
                             .map(|detection| detection.score)
@@ -2082,7 +2643,11 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                             },
                             vlm_interval,
                         ) {
-                            alert_events += scanner.review(sequence, &mut api_counts);
+                            alert_events += scanner.review(
+                                sequence,
+                                &mut api_counts,
+                                video_file.then_some(&handle.stop),
+                            );
                         }
                     }
                     if let Ok(mut metrics) = handle.performance.lock() {
@@ -2132,39 +2697,46 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                 }
             }
         }
-        let file_completed = cfg.spec.type_ == "file"
-            && !cfg.spec.file_loop
-            && running_marked
-            && stream_ended
-            && reader.file_exit_ok()
-            && checked_frames > 0
-            && failed_frames == 0;
+        let file_exit_ok = reader.file_exit_ok();
         drop(reader);
+        drop(recorder); // A pending original clip holds its own session reference.
         if handle.stop.load(Ordering::SeqCst) {
             break;
         }
         if vlm_cfg.enabled && video_file && stream_ended {
             if let Some(sequence) = api_window.finish() {
-                alert_events += scanner.review(sequence, &mut api_counts);
+                alert_events += scanner.review(sequence, &mut api_counts, Some(&handle.stop));
             }
         } else {
             api_window.discard();
         }
+        let vlm_failed = vlm_cfg.enabled
+            && (api_counts.attempted > api_counts.succeeded
+                || api_counts.preparation_failed > 0
+                || api_counts.budget_skipped > 0);
+        let file_completed = cfg.spec.type_ == "file"
+            && !cfg.spec.file_loop
+            && running_marked
+            && stream_ended
+            && file_exit_ok
+            && checked_frames > 0
+            && failed_frames == 0
+            && ppe_failed_frames == 0
+            && pose_failed_frames == 0
+            && !vlm_failed;
+        evidence.flush(); // Release the old session before any reconnect/backoff.
         if cfg.spec.type_ == "file" && !cfg.spec.file_loop {
-            exit_status = if file_completed { "completed" } else { "error" };
+            exit_status = if file_completed {
+                "completed"
+            } else if exit_status == "gpu_paused" {
+                "gpu_paused"
+            } else {
+                "error"
+            };
             break;
         }
         if let Ok(mut metrics) = handle.performance.lock() {
             metrics.reconnect();
-        }
-        if retina {
-            retina_enabled = false;
-            fallback_input = retry_with_ffmpeg;
-            reconnect.good_since = None;
-            crate::logger::warn(&format!(
-                "[ls-worker] cam-{cid} Retina 画面中断，使用 FFmpeg 重试同一码流"
-            ));
-            continue;
         }
         if input_kind != "main" {
             use_main_stream = true;
@@ -2182,21 +2754,66 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
     }
     evidence.flush();
     episodes.interrupt(&store, &sink, cid, &crate::util::iso_now());
-    if video_file && (checked_frames > 0 || failed_frames > 0 || exit_status == "error") {
+    if video_file
+        && (checked_frames > 0
+            || failed_frames > 0
+            || exit_status == "error"
+            || exit_status == "gpu_paused")
+    {
         let outcome = match exit_status {
             "completed" => "检查完成",
+            "gpu_paused" => "检查失败（GPU 不可用，已暂停）",
             "error" => "检查异常",
             _ => "检查已停止",
         };
+        let person_state = if failed_frames > 0 {
+            "failed"
+        } else if checked_frames > 0 {
+            "ok"
+        } else {
+            "skipped"
+        };
+        let ppe_state = if !ppe_required {
+            "skipped"
+        } else if ppe_failed_frames > 0 {
+            "failed"
+        } else if ppe_executed_frames > 0 || person_frames == 0 {
+            "ok"
+        } else {
+            "skipped"
+        };
+        let pose_needed = mode != "api"
+            && policy
+                .rules
+                .iter()
+                .any(|r| r.enabled && r.behavior == "person_fall");
+        let pose_state = if !pose_needed {
+            "skipped"
+        } else if pose_failed_frames > 0 {
+            "failed"
+        } else {
+            "ok"
+        };
+        let vlm_state = if !vlm_cfg.enabled {
+            "skipped"
+        } else if api_counts.attempted > api_counts.succeeded
+            || api_counts.preparation_failed > 0
+            || api_counts.budget_skipped > 0
+        {
+            "partial"
+        } else {
+            "ok"
+        };
         let enabled_rules = policy.rules.iter().filter(|rule| rule.enabled).count();
         let mut detail = format!(
-            "视频{outcome}。已处理 {checked_frames} 帧，{person_frames} 帧检出人员，{failed_frames} 帧人员推理失败，启用规则 {enabled_rules} 条，已记录规则和模型事件 {alert_events} 条。"
+            "视频{outcome}。已处理 {checked_frames} 帧，{person_frames} 帧检出人员，{failed_frames} 帧人员推理失败，{ppe_failed_frames} 帧 PPE 推理失败，{pose_failed_frames} 帧姿态推理失败，启用规则 {enabled_rules} 条，已记录规则和模型事件 {alert_events} 条。分项状态：人员={person_state}、PPE={ppe_state}、姿态={pose_state}、VLM={vlm_state}。"
         );
         if vlm_cfg.enabled {
             detail.push_str(&format!(
-                " 视觉 API {} 次返回结果，{} 次失败，{} 次因预算跳过。",
+                " 视觉 API {} 次返回结果，{} 次发送后失败，{} 次准备失败未发送，{} 次因预算跳过。",
                 api_counts.succeeded,
                 api_counts.attempted - api_counts.succeeded,
+                api_counts.preparation_failed,
                 api_counts.budget_skipped
             ));
         }
@@ -2236,23 +2853,9 @@ fn worker_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
 // 在 Rust 数据面支持范围」（pipeline.py:674），RA2 引图像解码依赖后补推理。
 // ---------------------------------------------------------------------------
 
-/// UNIX 秒 → ISO "YYYY-MM-DDTHH:MM:SS"（UTC 口径；std 无本地时区。同一路相机
-/// 同一时刻只由一个实现写入，字典序/day 截断与 Python 混写仍成立）。
+/// UNIX 秒 → 本地时区 ISO "YYYY-MM-DDTHH:MM:SS"（彻底消除与全站 8 小时时区撕裂）。
 fn iso_secs(secs: u64) -> String {
-    let days = (secs / 86400) as i64;
-    let rem = secs % 86400;
-    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mo <= 2 { y + 1 } else { y };
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}")
+    ls_core::time::local_iso_from_unix(secs as i64)
 }
 
 /// 可中断等待：stop → false；wake → true（提前醒，调用方消费标志）。
@@ -2316,7 +2919,17 @@ fn folder_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
         return;
     };
     let api_prompt = crate::vlm::monitor_prompt(&dcfg.effective_prompt());
-    let mut ppe_runner = load_worker_ppe(&st, &cfg, &handle);
+    let mut ppe_runner = if vlm_cfg.enabled {
+        None
+    } else {
+        match load_worker_ppe(&st, &cfg, &handle) {
+            Ok(runner) => runner,
+            Err(err) => {
+                fail_ppe_init(&st, &store, &cfg, &handle, &err);
+                return;
+            }
+        }
+    };
     let mut policy = cfg.policy.clone();
     let sink = EventSink::new(Arc::clone(&st)).use_cascade(mode != "local");
     let provenance = provenance::Inputs::new(
@@ -2418,71 +3031,130 @@ fn folder_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                     continue;
                 }
             }
+            // 单图解码 → BGR 1280x720（ffmpeg；中文路径安全）
+            let (bgr, w, h) = match ls_ingest::decode_image(&c.path, 1280, 720) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = store.update_folder_image_analysis(
+                        iid,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        "[]",
+                        "[]",
+                        false,
+                        false,
+                        None,
+                        Some(&format!("无法解码（损坏或非图片文件）: {e}")),
+                        &processed_ts,
+                    );
+                    continue;
+                }
+            };
+            let frame = ls_ingest::Frame {
+                width: w,
+                height: h,
+                data: bgr,
+                index: 0,
+            };
+            if !cfg.detector.use_gpu
+                && !st
+                    .compute
+                    .allow_cpu_for(&format!("camera:{}", cfg.camera_id))
+            {
+                st.workers.remove_and_stop(
+                    Some(&store),
+                    cfg.camera_id,
+                    Some(&handle),
+                    "gpu_paused",
+                );
+                return;
+            }
+            let bgr = frame.data.as_slice();
             // RA5：外部联网 VLM 判定路径（LS_ANALYZER_BACKEND=vlm + LS_VLM_*）——
             // 解码后单图交外部模型，persons/violations 真值回填+事件；失败降级
             // 如实落 error（绝不误报）。与 YOLO 路径互斥，continue 隔离。
             if vlm_cfg.enabled {
-                let (bgr, w, h) = match ls_ingest::decode_image(&c.path, 1280, 720) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = store.update_folder_image_analysis(
+                let local_count = match detector.try_detect(&frame) {
+                    Ok(dets) => dets.len(),
+                    Err(error) => {
+                        crate::logger::error(&format!(
+                            "[ls-folder] cam-{} 人员推理失败: {error}",
+                            cfg.camera_id
+                        ));
+                        if cfg.detector.use_gpu {
+                            let reason = format!(
+                                "运行中 GPU 推理失败（已暂停文件夹扫描，未标记已完成）：{error}"
+                            );
+                            st.compute.mark_paused(
+                                format!("camera:{}", cfg.camera_id),
+                                &cfg.spec.name,
+                                &cfg.spec.type_,
+                                &reason,
+                                Some(format!("本轮已扫描 {scanned} 张，未检查图片保持待处理")),
+                            );
+                            let _ = st.events_tx.send(
+                                serde_json::json!({"op":"gpu_paused","camera_id":cfg.camera_id,"reason":reason})
+                                    .to_string(),
+                            );
+                            st.workers.remove_and_stop(
+                                Some(&store),
+                                cfg.camera_id,
+                                Some(&handle),
+                                "gpu_paused",
+                            );
+                            return;
+                        }
+                        let _ = store.set_folder_image_error(
                             iid,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            "[]",
-                            "[]",
-                            false,
-                            false,
-                            None,
-                            Some(&format!("无法解码（损坏或非图片文件）: {e}")),
+                            "本地人员检测失败，请检查所选人员模型（保持待重试）",
                             &processed_ts,
                         );
+                        scanned += 1;
                         continue;
                     }
                 };
-                let local_count = detector
-                    .try_detect(&ls_ingest::Frame {
-                        width: w,
-                        height: h,
-                        data: bgr.clone(),
-                        index: 0,
-                    })
-                    .map(|dets| dets.len());
-                let jpeg = if local_count.as_ref().is_ok_and(|count| *count > 0) {
-                    ls_analyzer::evidence::encode_jpeg_bgr(&bgr, w, h).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let verdict = if local_count.is_err() {
-                    Err("本地人员检测失败，请检查所选人员模型".into())
-                } else if local_count == Ok(0) {
+                let mut jpeg = Vec::new();
+                let verdict = if local_count == 0 {
                     Ok(
                         serde_json::json!({"persons":0,"no_ppe":0,"violations":[],"summary":"本地未检出人员，跳过 API"}),
                     )
-                } else if jpeg.is_empty() {
-                    Err("JPEG 编码失败".into())
-                } else if !dcfg.still_authorized(
-                    &store,
-                    Path::new(&st.data_dir),
-                    cfg.camera_id,
-                    "api",
-                ) {
-                    Err("视觉接入已变更，请重新检查".into())
-                } else if crate::detect::usage_try_consume(&store, &dcfg, true).0 {
-                    Err("今日视觉调用已达设置的预算".into())
                 } else {
-                    crate::vlm::analyze_frames(&vlm_cfg, &api_prompt, std::slice::from_ref(&jpeg))
-                        .map(|mut result| {
-                            crate::vlm::limit_to_local_people(
-                                &mut result,
-                                local_count.unwrap_or(0),
-                            );
-                            result
-                        })
+                    let Some(slot) = crate::vlm::ReviewSlot::acquire_for_file(&handle.stop) else {
+                        break; // Preserve the pending row so a later scan may finish it.
+                    };
+                    if !dcfg.still_authorized(&store, Path::new(&st.data_dir), cfg.camera_id, "api")
+                    {
+                        Err("视觉接入已变更，请重新检查".into())
+                    } else if crate::detect::usage_today(&store, &dcfg).exhausted() {
+                        Err("今日视觉调用已达设置的预算".into())
+                    } else {
+                        jpeg =
+                            ls_analyzer::evidence::encode_jpeg_bgr(bgr, w, h).unwrap_or_default();
+                        if jpeg.is_empty() {
+                            Err("JPEG 编码失败".into())
+                        } else {
+                            crate::vlm::prepare_visual(
+                                &slot,
+                                &vlm_cfg,
+                                &api_prompt,
+                                std::slice::from_ref(&jpeg),
+                            )
+                            .and_then(|prepared| {
+                                if crate::detect::usage_try_consume(&store, &dcfg, true).0 {
+                                    return Err("今日视觉调用已达设置的预算".into());
+                                }
+                                prepared.verdict()
+                            })
+                            .map(|mut result| {
+                                crate::vlm::limit_to_local_people(&mut result, local_count);
+                                result
+                            })
+                        }
+                    }
                 };
                 match verdict {
                     Ok(v) => {
@@ -2501,9 +3173,11 @@ fn folder_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                         let violation = !violations.is_empty();
                         let (snapshot_path, snapshot_jpeg) = if violation {
                             let snap_dir = PathBuf::from(&st.data_dir).join("snapshots");
-                            let _ = std::fs::create_dir_all(&snap_dir);
                             let snap_path = snap_dir.join(format!("folder_{iid}.jpg"));
-                            if !jpeg.is_empty() && std::fs::write(&snap_path, &jpeg).is_ok() {
+                            if !jpeg.is_empty()
+                                && crate::storage::write_evidence_jpeg(&st, &snap_path, &jpeg)
+                                    .is_ok()
+                            {
                                 (Some(snap_path.to_string_lossy().into_owned()), Some(jpeg))
                             } else {
                                 (None, None)
@@ -2567,20 +3241,9 @@ fn folder_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                         }
                     }
                     Err(e) => {
-                        let _ = store.update_folder_image_analysis(
+                        let _ = store.set_folder_image_error(
                             iid,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            "[]",
-                            "[]",
-                            false,
-                            false,
-                            None,
-                            Some(&format!("VLM 判定失败: {e}")),
+                            &format!("VLM 判定失败（未标完成，保持待重试）: {e}"),
                             &processed_ts,
                         );
                     }
@@ -2588,35 +3251,6 @@ fn folder_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                 scanned += 1;
                 continue;
             }
-            // 单图解码 → BGR 1280x720（ffmpeg；中文路径安全）
-            let (bgr, w, h) = match ls_ingest::decode_image(&c.path, 1280, 720) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = store.update_folder_image_analysis(
-                        iid,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        "[]",
-                        "[]",
-                        false,
-                        false,
-                        None,
-                        Some(&format!("无法解码（损坏或非图片文件）: {e}")),
-                        &processed_ts,
-                    );
-                    continue;
-                }
-            };
-            let frame = ls_ingest::Frame {
-                width: w,
-                height: h,
-                data: bgr.clone(),
-                index: 0,
-            };
             let mut dets = match detector.try_detect(&frame) {
                 Ok(dets) => dets,
                 Err(error) => {
@@ -2624,20 +3258,32 @@ fn folder_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                         "[ls-folder] cam-{} 人员推理失败: {error}",
                         cfg.camera_id
                     ));
-                    let _ = store.update_folder_image_analysis(
+                    if cfg.detector.use_gpu {
+                        let reason = format!(
+                            "运行中 GPU 推理失败（已暂停文件夹扫描，未标记已完成）：{error}"
+                        );
+                        st.compute.mark_paused(
+                            format!("camera:{}", cfg.camera_id),
+                            &cfg.spec.name,
+                            &cfg.spec.type_,
+                            &reason,
+                            Some(format!("本轮已扫描 {scanned} 张，未检查图片保持待处理")),
+                        );
+                        let _ = st.events_tx.send(
+                            serde_json::json!({"op":"gpu_paused","camera_id":cfg.camera_id,"reason":reason})
+                                .to_string(),
+                        );
+                        st.workers.remove_and_stop(
+                            Some(&store),
+                            cfg.camera_id,
+                            Some(&handle),
+                            "gpu_paused",
+                        );
+                        return;
+                    }
+                    let _ = store.set_folder_image_error(
                         iid,
-                        w as i64,
-                        h as i64,
-                        0,
-                        0,
-                        0,
-                        0,
-                        "[]",
-                        "[]",
-                        false,
-                        false,
-                        None,
-                        Some("人员推理失败，请检查所选模型与诊断日志"),
+                        "人员推理失败，请检查所选模型与诊断日志（保持待重试）",
                         &processed_ts,
                     );
                     scanned += 1;
@@ -2650,7 +3296,45 @@ fn folder_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
             if !dets.is_empty() {
                 if let Some(runner) = ppe_runner.as_mut() {
                     let boxes: Vec<[f32; 4]> = dets.iter().map(|d| d.box_).collect();
-                    ppe_observations = runner.observations(&bgr, w, h, &boxes);
+                    ppe_observations = runner.observations(bgr, w, h, &boxes);
+                    if let Some(ppe_err) = runner.last_error() {
+                        crate::logger::error(&format!(
+                            "[ls-folder] cam-{} PPE 推理失败: {ppe_err}",
+                            cfg.camera_id
+                        ));
+                        if cfg.detector.use_gpu
+                            && !crate::compute::is_model_format_or_contract_error(ppe_err)
+                        {
+                            let reason = format!(
+                                "运行中 PPE GPU 推理失败（已暂停文件夹扫描，未标记完成）：{ppe_err}"
+                            );
+                            st.compute.mark_paused(
+                                format!("camera:{}", cfg.camera_id),
+                                &cfg.spec.name,
+                                &cfg.spec.type_,
+                                &reason,
+                                Some(format!("本轮已扫描 {scanned} 张，未检查图片保持待处理")),
+                            );
+                            let _ = st.events_tx.send(
+                                serde_json::json!({"op":"gpu_paused","camera_id":cfg.camera_id,"reason":reason})
+                                    .to_string(),
+                            );
+                            st.workers.remove_and_stop(
+                                Some(&store),
+                                cfg.camera_id,
+                                Some(&handle),
+                                "gpu_paused",
+                            );
+                            return;
+                        }
+                        let _ = store.set_folder_image_error(
+                            iid,
+                            &format!("PPE 推理失败（未标完成，保持待重试）：{ppe_err}"),
+                            &processed_ts,
+                        );
+                        scanned += 1;
+                        continue;
+                    }
                     for (index, (d, observation)) in
                         dets.iter_mut().zip(&ppe_observations).enumerate()
                     {
@@ -2665,7 +3349,7 @@ fn folder_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
             let audit_frame = crate::spatial::AuditFrame {
                 data_dir: &st.data_dir,
                 jpeg: None,
-                pixels: Some((&bgr, w, h)),
+                pixels: Some((bgr, w, h)),
             };
             let uncoated: HashSet<_> = dets
                 .iter()
@@ -2828,10 +3512,11 @@ fn folder_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
             // data/snapshots 且保留字节供 EventSink 入库（绝对路径入 DB 与 Python 同口径）
             let (snapshot_path, snapshot_jpeg) = if violation {
                 let snap_dir = PathBuf::from(&st.data_dir).join("snapshots");
-                let _ = std::fs::create_dir_all(&snap_dir);
                 let snap_path = snap_dir.join(format!("folder_{iid}.jpg"));
-                let jpeg = ls_analyzer::evidence::encode_jpeg_bgr(&bgr, w, h).unwrap_or_default();
-                if !jpeg.is_empty() && std::fs::write(&snap_path, &jpeg).is_ok() {
+                let jpeg = ls_analyzer::evidence::encode_jpeg_bgr(bgr, w, h).unwrap_or_default();
+                if !jpeg.is_empty()
+                    && crate::storage::write_evidence_jpeg(&st, &snap_path, &jpeg).is_ok()
+                {
                     (Some(snap_path.to_string_lossy().into_owned()), Some(jpeg))
                 } else {
                     (None, None)
@@ -2927,7 +3612,7 @@ fn folder_loop(st: Shared, cfg: WorkerConfig, handle: Arc<WorkerHandle>) {
                     last_review = Some(Instant::now());
                     let jpeg = axum::body::Bytes::from(
                         snapshot_jpeg
-                            .or_else(|| ls_analyzer::evidence::encode_jpeg_bgr(&bgr, w, h).ok())
+                            .or_else(|| ls_analyzer::evidence::encode_jpeg_bgr(bgr, w, h).ok())
                             .unwrap_or_default(),
                     );
                     for (track_id, events) in groups {
@@ -3038,15 +3723,16 @@ mod tests {
         assert_eq!(row.track_id, 7);
         let snap = row.snapshot.expect("截图路径已入库");
         assert!(std::path::Path::new(&snap).is_file(), "截图文件真实存在");
-        let webp = std::fs::read(&snap).unwrap();
+        let saved = std::fs::read(&snap).unwrap();
+        assert_eq!(saved, jpeg);
         assert_eq!(
-            image::guess_format(&webp).unwrap(),
-            image::ImageFormat::WebP
+            image::guess_format(&saved).unwrap(),
+            image::ImageFormat::Jpeg
         );
         use sha2::{Digest, Sha256};
         assert_eq!(
             row.snapshot_sha256.as_deref(),
-            Some(format!("{:x}", Sha256::digest(&webp)).as_str())
+            Some(format!("{:x}", Sha256::digest(&saved)).as_str())
         );
         let jpeg = ls_jobs::media::snapshot_jpeg(std::path::Path::new(&snap)).unwrap();
         assert_eq!(
@@ -3057,6 +3743,65 @@ mod tests {
         let payload = rx.try_recv().unwrap();
         assert!(payload.contains("\"has_snapshot\":true"), "{payload}");
         assert!(!payload.contains(&snap), "绝对路径不外泄");
+    }
+
+    #[tokio::test]
+    async fn event_stays_queryable_when_snapshot_exceeds_storage_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("test.db");
+        seed_schema(&db);
+        let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
+        store
+            .add_camera_full("cam-1", "rtsp://fixture", "rtsp", "")
+            .unwrap();
+        store.setting_set("storage.max_total_mb", "256").unwrap();
+        // Simulate an already-used data directory without creating production data.
+        let filler = tmp.path().join("existing-evidence.bin");
+        std::fs::File::create(&filler)
+            .unwrap()
+            .set_len(192 * 1024 * 1024)
+            .unwrap();
+        let st = test_state_custom(
+            db.to_str().unwrap(),
+            "",
+            false,
+            tmp.path().to_str().unwrap(),
+            true,
+            "",
+        );
+        let sink = EventSink::new(st.clone());
+        let mut rx = st.events_tx.subscribe();
+        let jpeg = ls_analyzer::evidence::encode_jpeg_bgr(&[110; 8 * 8 * 3], 8, 8).unwrap();
+        let saved = sink
+            .record(&cand(1, "over-quota"), Some(&jpeg))
+            .unwrap()
+            .unwrap();
+        assert!(store
+            .event_by_id(saved)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .is_none());
+        assert!(rx.try_recv().unwrap().contains("\"has_snapshot\":false"));
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("snapshots"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(std::fs::metadata(filler).unwrap().len(), 192 * 1024 * 1024);
+        let reply = crate::tests::helpers::req_hdr(
+            &crate::build_router(st),
+            "GET",
+            "/api/storage",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(reply.status(), axum::http::StatusCode::OK);
+        let usage = crate::tests::helpers::body_json(reply).await;
+        assert_eq!(usage["evidence_writes_denied"], 1);
+        assert_eq!(usage["last_evidence_denial"], "storage_quota");
     }
 
     #[test]
@@ -3102,10 +3847,83 @@ mod tests {
             st.clone(),
             SinkPaths::from_data_dir(tmp.path().to_str().unwrap()),
         );
-        let err = sink.finalize(eid, &[], 5.0, None).unwrap_err();
-        assert_eq!(err, "no frames");
+        let err = sink
+            .finalize(eid, &[] as &[Vec<u8>], 5.0, None)
+            .unwrap_err();
+        assert_eq!(err, "encode_failed");
         let s = ls_store::Store::open(&st.db_path).unwrap();
         assert!(s.event_by_id(eid).unwrap().unwrap().video.is_none());
+    }
+
+    #[test]
+    fn finalize_reencoded_event_discards_partial_clip_and_reuses_budget() {
+        if !ls_core::bin::available("ffmpeg") {
+            eprintln!("skip: ffmpeg 不可用");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("test.db");
+        seed_schema(&db);
+        let db = db.to_str().unwrap();
+        let st = test_state_custom(db, "", false, root.path().to_str().unwrap(), true, "");
+        let store = ls_store::Store::open(db).unwrap();
+        store
+            .add_camera_full("cam-1", "rtsp://fixture", "rtsp", "")
+            .unwrap();
+        store.setting_set("storage.max_total_mb", "256").unwrap();
+        let sink = EventSink::new(st);
+        let event = sink
+            .record_ext(&cand(1, "clip-fixture"), None, false)
+            .unwrap()
+            .unwrap();
+        assert!(store.start_event_recording(event).unwrap());
+        let already_used: u64 = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap())
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len())
+            .sum();
+        let filler = std::fs::File::create(root.path().join("protected-fixture.bin")).unwrap();
+        filler
+            .set_len(192 * 1024 * 1024 - already_used - 80 * 1024)
+            .unwrap();
+        let mut seed = 109u32;
+        let frames: Vec<_> = (0..20)
+            .map(|_| {
+                let bgr: Vec<u8> = (0..320 * 240 * 3)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        seed as u8
+                    })
+                    .collect();
+                ls_analyzer::evidence::encode_jpeg_bgr(&bgr, 320, 240).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            sink.finalize(event, &frames, 10.0, None),
+            Err("storage_clip_limit")
+        );
+        assert!(store.event_by_id(event).unwrap().unwrap().video.is_none());
+        let videos = root.path().join("videos");
+        assert_eq!(std::fs::read_dir(&videos).unwrap().count(), 0);
+        store.setting_set("storage.max_total_mb", "512").unwrap();
+        sink.finalize(event, &frames, 10.0, None).unwrap();
+        let row = store.event_by_id(event).unwrap().unwrap();
+        let path = root.path().join(row.video.unwrap());
+        let bytes = std::fs::read(path).unwrap();
+        assert!(bytes.len() > 80 * 1024);
+        assert_eq!(&bytes[4..8], b"ftyp");
+        assert_eq!(
+            store.event_recording(event).unwrap().unwrap().state,
+            "reencoded"
+        );
+        assert_eq!(std::fs::read_dir(&videos).unwrap().count(), 1);
+        println!(
+            "partial clip discarded; same event saved {} bytes after quota increased",
+            bytes.len()
+        );
     }
 
     // ---- RA1.2：worker 生命周期 ----
@@ -3170,6 +3988,137 @@ mod tests {
         assert!(cfg.detector.model_path.is_none(), "默认 NullDetector");
         // 不存在的相机 → None
         assert!(WorkerConfig::from_db(&s, 999).unwrap().is_none());
+    }
+
+    #[test]
+    fn analysis_capacity_counts_a_stopping_admission_and_releases_after_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.db");
+        seed_schema(&path);
+        let db = path.to_str().unwrap();
+        let st = test_state_custom(db, "", false, tmp.path().to_str().unwrap(), true, "");
+        let store = ls_store::Store::open(db).unwrap();
+        let add = |name: &str| {
+            store
+                .conn_add_camera(name, tmp.path().to_str().unwrap(), "folder")
+                .unwrap()
+        };
+        let first = add("stopping");
+        let second = add("waiting");
+        let slots = st
+            .workers
+            .worker_slots
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_ANALYSIS_WORKERS)));
+        let dummy = Arc::clone(slots)
+            .try_acquire_many_owned((MAX_ANALYSIS_WORKERS - 1) as u32)
+            .unwrap();
+        let cfg = |id| WorkerConfig::from_db(&store, id).unwrap().unwrap();
+        let pending = cfg(first);
+        let (entered, reached) = std::sync::mpsc::channel();
+        let (unblock, release) = std::sync::mpsc::channel();
+        let server = Arc::clone(&st);
+        let worker = std::thread::spawn(move || {
+            start_worker_with_intent(&server, pending, || {
+                entered.send(()).unwrap();
+                release
+                    .recv_timeout(Duration::from_secs(4))
+                    .map_err(|err| err.to_string())
+            })
+        });
+        reached.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(start_worker(&st, cfg(first)).unwrap_err(), "已在运行");
+        assert!(stop_worker(&st, first));
+        assert!(st.workers.get(first).is_none());
+        assert!(!st.workers.is_idle());
+        assert_eq!(
+            start_worker_with_intent(&st, cfg(second), || panic!(
+                "must not persist rejected start"
+            ))
+            .unwrap_err(),
+            ANALYSIS_CAPACITY_REACHED
+        );
+        assert!(st.workers.get(second).is_none());
+        unblock.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        let end = Instant::now() + Duration::from_secs(4);
+        while slots.available_permits() != 1 {
+            assert!(Instant::now() < end, "stopped job still holds the slot");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        start_worker(&st, cfg(second)).unwrap();
+        assert!(stop_worker(&st, second));
+        drop(dummy);
+        let end = Instant::now() + Duration::from_secs(4);
+        while !st.workers.is_idle() {
+            assert!(Instant::now() < end, "worker failed to release resources");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("busy through stop/unregister; no persist on rejection; slots restored to {MAX_ANALYSIS_WORKERS}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "uses the packaged ORT/model and an invalid adapter in an isolated test process"]
+    fn unavailable_gpu_stops_file_and_folder_before_analysis() {
+        use ls_infer::ort_session::{directml_adapter, select_directml_adapter};
+
+        struct RestoreAdapter(Option<i32>);
+        impl Drop for RestoreAdapter {
+            fn drop(&mut self) {
+                select_directml_adapter(self.0);
+            }
+        }
+        let _restore = RestoreAdapter(directml_adapter());
+        select_directml_adapter(Some(i32::MAX));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.db");
+        seed_schema(&path);
+        let db = path.to_str().unwrap();
+        let root = tmp.path().to_str().unwrap();
+        let st = test_state_custom(db, "", false, root, true, "");
+        let store = ls_store::Store::open(db).unwrap();
+        let model = PathBuf::from(std::env::var_os("LS_BENCH_PERSON_MODEL").unwrap());
+        assert!(model.is_file());
+        for (kind, source) in [("file", "never-open.mp4"), ("folder", root)] {
+            let id = store.add_camera_full(kind, source, kind, "").unwrap();
+            let mut cfg = WorkerConfig::from_db(&store, id).unwrap().unwrap();
+            cfg.detector.model_path = Some(model.clone());
+            cfg.detector.use_gpu = true;
+            cfg.cv_backend = "dml".into();
+            cfg.spec.file_loop = false;
+            start_worker(&st, cfg).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let status: String = store
+                    .conn()
+                    .query_row("SELECT status FROM cameras WHERE id=?", [id], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                if status == "gpu_paused" && st.workers.is_idle() {
+                    assert!(st.workers.get(id).is_none());
+                    eprintln!("{kind}: {status}, no active inference worker");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{kind} remained {status}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(
+            st.compute.paused_tasks().len(),
+            2,
+            "file and folder both recorded in paused_tasks"
+        );
+        let (events, failed): (i64, i64) = store
+            .conn()
+            .query_row(
+                "SELECT count(*), sum(CASE WHEN type='video_check' AND detail LIKE '%视频检查失败%' THEN 1 ELSE 0 END) FROM events",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((events, failed), (1, 1));
     }
 
     #[test]
@@ -3584,136 +4533,39 @@ mod tests {
 
     #[tokio::test]
     async fn face_compliance_gates() {
-        use crate::tests::helpers::{body_json, req, test_state};
+        use crate::tests::helpers::{body_json, test_state};
         use crate::*;
         use axum::http::StatusCode;
+        use tower::ServiceExt;
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("t.db");
         seed_schema(&db);
         let app = build_router(test_state(db.to_str().unwrap()));
-        // 默认关（LS_FACE_ENABLED 未设）→ 403 合规门（在任何 CompreFace 调用前）
-        let r = req(&app, "GET", "/api/face/persons", None).await;
+        // 默认关 → POST /api/face/recognize 触发 403 合规门（在任何模型调用前）
+        let boundary = "----LSFACEGATE";
+        let jpeg = ls_analyzer::evidence::encode_jpeg_bgr(&[125; 64 * 64 * 3], 64, 64).unwrap();
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"consent\"\r\n\r\ntrue\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"p.jpg\"\r\n\
+             Content-Type: image/jpeg\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(&jpeg);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/face/recognize")
+            .header("host", "127.0.0.1")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let r = app.oneshot(request).await.unwrap();
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         let j = body_json(r).await;
         assert!(j["detail"].as_str().unwrap().contains("未开启"), "合规文案");
-        // /face/status 只读不受门控：enabled=false
-        let j = body_json(req(&app, "GET", "/api/face/status", None).await).await;
-        assert_eq!(j["enabled"], false);
-        assert!(j.get("configured").is_some() && j.get("threshold").is_some());
-    }
-
-    #[test]
-    fn genai_parse_review_strict_and_status_default() {
-        // 严格 JSON：verdict 白名单 / reason 截断 / confidence 夹取 / 围栏剥离
-        let ok = crate::genai::parse_review(
-            "```json\n{\"verdict\":\"likely_false\",\"reason\":\"无人\",\"confidence\":0.8}\n```",
-        )
-        .unwrap();
-        assert_eq!(ok["verdict"], "likely_false");
-        assert_eq!(ok["reason"], "无人");
-        assert_eq!(ok["confidence"], 0.8);
-        assert!(crate::genai::parse_review("not json").is_err());
-        assert!(crate::genai::parse_review("{\"verdict\":\"bogus\"}").is_err());
-        let clamped =
-            crate::genai::parse_review("{\"verdict\":\"uncertain\",\"confidence\":9.9}").unwrap();
-        assert_eq!(clamped["confidence"], 1.0);
-        // 默认 provider=none：status 九字段 + 零开销（不入队、不建线程）
-        let g = crate::genai::GenAI::from_env();
-        let s = g.status();
-        assert_eq!(s["provider"], "none");
-        assert!(s.get("queue_depth").is_some() && s.get("max_inflight").is_some());
-        assert!(!g.maybe_enqueue(1, Some("/x.jpg"), 3, ":memory:"));
-    }
-
-    #[test]
-    fn set_ai_review_writes_marker_without_status_change() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("t.db");
-        seed_schema(&db);
-        let s = ls_store::Store::open(db.to_str().unwrap()).unwrap();
-        let eid = s
-            .add_event(&ls_store::NewEvent {
-                camera_id: 1,
-                type_: "person_enter",
-                level: 2,
-                track_id: 1,
-                detail: "x",
-                snapshot: None,
-                ts: "2026-11-13T00:00:00",
-            })
-            .unwrap();
-        s.set_ai_review(
-            eid,
-            "{\"verdict\":\"likely_true\"}",
-            "2026-11-13T00:00:01",
-            "llava",
-        )
-        .unwrap();
-        let (review, status): (Option<String>, String) = s
-            .conn()
-            .query_row(
-                "SELECT ai_review, status FROM events WHERE id=?",
-                [eid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert!(review.unwrap().contains("likely_true"));
-        assert_eq!(status, "new", "AI 复核绝不改 status");
-    }
-
-    #[tokio::test]
-    async fn plugins_s7_contract() {
-        use crate::tests::helpers::{body_json, req, test_state_custom};
-        use crate::*;
-        use axum::http::StatusCode;
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("t.db");
-        let data = dir.path().join("data");
-        let plug = data.join("plugins");
-        let good = plug.join("demo-plug");
-        std::fs::create_dir_all(&good).unwrap();
-        std::fs::write(
-            good.join("plugin.json"),
-            r#"{"id":"demo-plug","name":"Demo","version":"1.0","description":"x",
-                "command":["{python}","--version"],"permissions":["read"],"env":{"FOO":"bar"}}"#,
-        )
-        .unwrap();
-        let bad = plug.join("bad-plug");
-        std::fs::create_dir_all(&bad).unwrap();
-        std::fs::write(
-            bad.join("plugin.json"),
-            r#"{"id":"../escape","command":[]}"#,
-        )
-        .unwrap();
-        seed_schema(&db);
-        let app = build_router(test_state_custom(
-            db.to_str().unwrap(),
-            "",
-            false,
-            data.to_str().unwrap(),
-            true,
-            "",
-        ));
-        // scan：好插件 + 坏清单 error 项
-        let j = body_json(req(&app, "GET", "/api/plugins", None).await).await;
-        let arr = j["plugins"].as_array().unwrap();
-        assert!(arr
-            .iter()
-            .any(|p| p["id"] == "demo-plug" && p["name"] == "Demo"));
-        assert!(
-            arr.iter()
-                .any(|p| p["id"] == "bad-plug" && p["error"].is_string()),
-            "坏清单生成 error 项"
-        );
-        // enable → {id,enabled:true}
-        let j = body_json(req(&app, "POST", "/api/plugins/demo-plug/enable", None).await).await;
-        assert_eq!(j["enabled"], true);
-        // 不存在的插件 → 404
-        let r = req(&app, "POST", "/api/plugins/nope/enable", None).await;
-        assert_eq!(r.status(), StatusCode::NOT_FOUND);
-        // logs（无日志文件 → 空串，不崩）
-        let j = body_json(req(&app, "GET", "/api/plugins/demo-plug/logs", None).await).await;
-        assert_eq!(j["id"], "demo-plug");
     }
 
     #[tokio::test]
@@ -3724,12 +4576,6 @@ mod tests {
         let db = dir.path().join("t.db");
         seed_schema(&db);
         let app = build_router(test_state(db.to_str().unwrap()));
-        // S9：model/status 形状对齐 Python（classes/ppe/backend/imgsz/conf/analysis_fps）
-        let j = body_json(req(&app, "GET", "/api/model/status", None).await).await;
-        assert!(j.get("backend").is_some() && j.get("imgsz").is_some());
-        assert!(j.get("classes").is_some() && j["classes"].get("names").is_some());
-        assert!(j.get("ppe").is_some() && j["ppe"].get("conf").is_some());
-        assert!(j.get("face_enabled").is_some());
         // S2：mqtt/status 九字段（默认关）
         let j = body_json(req(&app, "GET", "/api/mqtt/status", None).await).await;
         assert_eq!(j["enabled"], false);
@@ -3739,11 +4585,6 @@ mod tests {
                 && j.get("host").is_some()
                 && j.get("topic_prefix").is_some()
         );
-        // genai/plugins 现状如实占位（S5/S7 待接）
-        let j = body_json(req(&app, "GET", "/api/genai/status", None).await).await;
-        assert_eq!(j["provider"], "none");
-        let j = body_json(req(&app, "GET", "/api/plugins", None).await).await;
-        assert!(j["plugins"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3798,5 +4639,141 @@ mod tests {
         assert_eq!(j["code"], "no_worker");
         let r = req(&app, "GET", "/api/cameras/99/snapshot", None).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn ls001_broken_ppe_stops_file_worker_without_marking_completed() {
+        use crate::tests::helpers::{seed_schema as _seed, test_state_cfg_dir};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ls001_ppe.db");
+        _seed(&db);
+        let st = test_state_cfg_dir(
+            db.to_str().unwrap(),
+            "",
+            false,
+            dir.path().to_str().unwrap(),
+        );
+        let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
+        let cid = store
+            .add_camera_full("vid-ppe", "D:/no_such_video.mp4", "file", "")
+            .unwrap();
+        store
+            .setting_set("ppe_model", "D:/no_such_model/broken_ppe.onnx")
+            .unwrap();
+        let cfg = WorkerConfig::from_db(&store, cid).unwrap().unwrap();
+        assert!(cfg.ppe_config_error.is_some());
+        start_worker(&st, cfg).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cam = store.camera(cid).unwrap().unwrap();
+            if cam.status != "starting" && st.workers.get(cid).is_none() {
+                assert_ne!(cam.status, "completed");
+                assert_eq!(cam.status, "model_error");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not stop cleanly on broken PPE"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let detail: String = store
+            .conn()
+            .query_row(
+                "SELECT detail FROM events WHERE camera_id=? AND type='video_check' ORDER BY id DESC LIMIT 1",
+                [cid],
+                |r| r.get(0),
+            )
+            .expect("expected video_check failure event");
+        assert!(
+            detail.contains("视频检查失败"),
+            "unexpected detail: {detail}"
+        );
+    }
+
+    #[test]
+    fn ls001_folder_error_keeps_pending_and_empty_compliance_logs_frames() {
+        use crate::tests::helpers::seed_schema as _seed;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ls001_folder.db");
+        _seed(&db);
+        let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
+        let cid = store
+            .add_camera_full("fold-1", dir.path().to_str().unwrap(), "folder", "")
+            .unwrap();
+        let iid = store
+            .add_folder_image(
+                cid,
+                "img1.jpg",
+                Some("img1.jpg"),
+                1,
+                100,
+                "2026-12-07T10:00:00",
+                "2026-12-07T10:00:00",
+                None,
+                None,
+                0,
+                0,
+                0,
+                0,
+                "[]",
+                "[]",
+                false,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .set_folder_image_error(
+                iid,
+                "PPE 推理失败（未标完成，保持待重试）",
+                "2026-12-07T10:00:01",
+            )
+            .unwrap();
+        let row = store.folder_image(iid).unwrap().unwrap();
+        assert!(
+            row.width.is_none(),
+            "failed image must remain width=NULL for retry"
+        );
+        assert!(row.error.as_deref().unwrap_or("").contains("未标完成"));
+
+        // Normal empty-room live inspection records frames without polluting unknown
+        store
+            .add_compliance_sample(cid, "2026-12-07", 0, 0, 0)
+            .unwrap();
+        let (frames, compliant, violations, unknown): (i64, i64, i64, i64) = store
+            .conn()
+            .query_row(
+                "SELECT frames, compliant, violations, unknown FROM compliance_daily WHERE camera_id=? AND day=?",
+                rusqlite::params![cid, "2026-12-07"],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((frames, compliant, violations, unknown), (1, 0, 0, 0));
+    }
+
+    #[test]
+    fn ls001_broken_custom_ppe_model_does_not_silently_fallback_to_bundled() {
+        use crate::tests::helpers::seed_schema as _seed;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ls001_no_fallback.db");
+        _seed(&db);
+        let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
+        store
+            .setting_set(
+                "ppe_model",
+                dir.path().join("missing-custom-ppe.onnx").to_str().unwrap(),
+            )
+            .unwrap();
+        let sel = resolve_ppe_model(&store);
+        assert_eq!(sel.source, "custom");
+        assert!(sel.path.is_none());
+        assert!(sel
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("已拒绝静默回退"));
     }
 }

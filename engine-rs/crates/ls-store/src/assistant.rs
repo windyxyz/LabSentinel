@@ -1,7 +1,15 @@
 use rusqlite::{params, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::Serialize;
 
-use super::{EventsFilter, Store, ALERT_EVENTS_SQL, EVENT_COLUMNS};
+use super::{EventsFilter, Store, ALERT_EVENTS_SQL, CHECK_EVENTS_SQL, EVENT_COLUMNS};
+
+#[derive(Serialize)]
+pub struct AiEventCounts {
+    pub events: i64,
+    pub alerts: i64,
+    pub checks: i64,
+    pub unhandled_alerts: i64,
+}
 
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS ai_chat_sessions (
@@ -321,6 +329,28 @@ impl Store {
             "UPDATE ai_reports SET archived_at=? WHERE id=? AND state='done'",
             params![stamp, id],
         )? > 0)
+    }
+
+    pub fn ai_event_counts(&self, filter: &EventsFilter<'_>) -> rusqlite::Result<AiEventCounts> {
+        let (conditions, args) = filter.conditions();
+        self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*),
+                        COUNT(*) FILTER (WHERE {ALERT_EVENTS_SQL}),
+                        COUNT(*) FILTER (WHERE {CHECK_EVENTS_SQL}),
+                        COUNT(*) FILTER (WHERE {ALERT_EVENTS_SQL} AND COALESCE(status,'new')='new')
+                   FROM events{conditions}"
+            ),
+            rusqlite::params_from_iter(&args),
+            |row| {
+                Ok(AiEventCounts {
+                    events: row.get(0)?,
+                    alerts: row.get(1)?,
+                    checks: row.get(2)?,
+                    unhandled_alerts: row.get(3)?,
+                })
+            },
+        )
     }
 
     pub fn ai_event_distribution(

@@ -6,7 +6,7 @@ import Events from '../src/views/Events.vue'
 import FolderImages from '../src/views/FolderImages.vue'
 import Zones from '../src/views/Zones.vue'
 import FsPicker from '../src/components/FsPicker.vue'
-import { adminToken, mediaUrl } from '../src/api'
+import { mediaUrl } from '../src/api'
 
 function mockFetch(responses) {
   const fn = vi.fn().mockImplementation((url, opts = {}) => {
@@ -18,6 +18,7 @@ function mockFetch(responses) {
     return Promise.resolve({
       ok: true,
       status: 200,
+      headers: new Headers(),
       json: async () => (typeof body === 'function' ? body(url, opts) : body),
     })
   })
@@ -46,6 +47,42 @@ describe('LS-042 前后端契约与 P0 回归', () => {
     expect(w.findAll('svg').length).toBeGreaterThan(0)
   })
 
+  it('ReportsView: custom dates and camera are the same in the chart and CSV, and printing stays native', async () => {
+    const fetch = mockFetch({
+      'GET /api/cameras': [{ id: 18, name: '机位十八' }],
+      'GET /api/stats/summary': { total: 0, by_level: {}, top_days: [], days: 30 },
+      'GET /api/stats/hourly': { hours: {} },
+      'GET /api/stats/daily': url => ({
+        days: url.includes('start_ts=2024-02-28') ? [{ date: '2024-02-29', total: 2, l2: 2 }] : [],
+      }),
+    })
+    const print = vi.spyOn(window, 'print').mockImplementation(() => {})
+    const w = mount(ReportsView)
+    try {
+      await flushPromises()
+      await w.get('input[title^="自定义开始"]').setValue('2024-02-28')
+      await w.get('input[title="自定义结束日期"]').setValue('2024-03-01')
+      await w.get('select').setValue(7)
+      const camera = w.findAll('select').find(s => s.text().includes('机位十八'))
+      await camera.setValue('18')
+      await flushPromises()
+      const query = url => new URL(url, 'http://localhost').searchParams
+      const chart = fetch.mock.calls.filter(([url]) => url.startsWith('/api/stats/daily?')).at(-1)[0]
+      for (const endpoint of ['stats.csv', 'events.csv']) {
+        const link = w.get('a[href*="/api/export/' + endpoint + '"]').attributes('href')
+        for (const key of ['start_ts', 'end_ts', 'camera_id']) {
+          expect(query(link).get(key)).toBe(query(chart).get(key))
+        }
+      }
+      expect(w.text()).toContain('2024-02-29')
+      await w.findAll('button').find(b => b.text().includes('存为 PDF')).trigger('click')
+      expect(print).toHaveBeenCalledOnce()
+    } finally {
+      w.unmount()
+      print.mockRestore()
+    }
+  })
+
   it('Events：表头含「时间」列且与数据列数一致（10 列）', async () => {
     mockFetch({
       'GET /api/cameras': [{ id: 1, name: '测试相机' }],
@@ -59,20 +96,17 @@ describe('LS-042 前后端契约与 P0 回归', () => {
     expect(ths[1].text()).toBe('时间')
   })
 
-  it('mediaUrl 对 undefined/空值安全防御（开启 admin_token 不抛 split 异常）', () => {
-    adminToken.set('secret-tok')
+  it('mediaUrl 对 undefined/空值安全防御', () => {
     expect(mediaUrl(undefined)).toBe('')
     expect(mediaUrl('')).toBe('')
   })
 
-  it('FolderImages：开启 admin_token 且条目缺 thumb_url 时不崩溃', async () => {
-    adminToken.set('tok123')
+  it('FolderImages：条目缺 thumb_url 时不崩溃', async () => {
     mockFetch({
       'GET /api/cameras': [{ id: 2, name: '图片源', type: 'folder', status: 'running' }],
       'GET /api/folder-images/summary': { days: 7, items: [], totals: { total: 1, key: 0, violation: 0 } },
       'GET /api/system': { cameras: [{ id: 2, name: '图片源', type: 'folder', status: 'running' }] },
       'GET /api/folder-images': { items: [{ id: 10, camera_id: 2, name: 'a.jpg', ts: '2026-11-22T09:00:00', persons: 1, in_zone: 0, ppe_no: 0, ppe_wearing: 1, key: false, violation: false }], total: 1 },
-      'GET /api/media/sign': { exp: 9999999999, sig: 'abc' },
     })
     const w = mount(FolderImages)
     await flushPromises()
@@ -94,8 +128,7 @@ describe('LS-042 前后端契约与 P0 回归', () => {
     expect(w.text()).toContain('1 条')
   })
 
-  it('FsPicker：使用 api.fsList 携带 admin_token 并展示条目', async () => {
-    adminToken.set('adm-xyz')
+  it('FsPicker：使用 api.fsList 展示条目', async () => {
     const f = mockFetch({
       'GET /api/fs/list': { path: 'D:/', entries: [{ name: 'pics', path: 'D:/pics', is_dir: true }] },
     })
@@ -103,8 +136,7 @@ describe('LS-042 前后端契约与 P0 回归', () => {
     w.vm.openAt('D:/')
     await flushPromises()
     expect(w.text()).toContain('pics')
-    const [, opts] = f.mock.calls[0]
-    expect(opts.headers['X-Admin-Token']).toBe('adm-xyz')
+    expect(f.mock.calls[0][0]).toContain('/api/fs/list')
   })
 
   it('FsPicker：视频模式返回选中的视频文件路径', async () => {

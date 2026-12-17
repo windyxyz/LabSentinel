@@ -25,5 +25,25 @@ pub mod ncnn;
 #[cfg(all(windows, feature = "vulkan-cv"))]
 pub mod vulkan_assets;
 
+/// Names owned by the disposable Vulkan pipeline cache, excluding native DLLs and models.
+pub fn is_vulkan_pipeline_cache_name(name: &str) -> bool {
+    name.strip_prefix("ncnn-")
+        .and_then(|stem| stem.strip_suffix(".dpapi"))
+        .and_then(|stem| stem.split_once("-pipelines-"))
+        .is_some_and(|(hash, gpu)| {
+            hash.len() == 64
+                && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && !gpu.is_empty()
+                && gpu.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+/// Names owned by the disposable ORT optimized graph cache (`ort-<64 hex>.onnx`).
+pub fn is_ort_graph_cache_name(name: &str) -> bool {
+    name.strip_prefix("ort-")
+        .and_then(|stem| stem.strip_suffix(".onnx"))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 #[cfg(any(feature = "tract", feature = "ort"))]
 pub mod yolo;

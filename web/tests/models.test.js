@@ -29,6 +29,27 @@ const STATUS = {
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('Models.vue（0.4.0）', () => {
+  it('passes the explicit YOLO tensor layout to the existing PPE settings API', async () => {
+    const fetch = mockFetch({
+      'GET /api/models/ppe/status': { ...STATUS, source: 'custom', output_format: 'auto' },
+      'PUT /api/models/ppe/config': { ok: true, restarted: 0 },
+    })
+    const w = mount(Models)
+    try {
+      await flushPromises()
+      const picker = w.get('option[value="yolo_xyxy"]').element.parentElement
+      expect(Array.from(picker.options, option => option.value)).toEqual(expect.arrayContaining([
+        'yolo_raw_channels', 'yolo_raw_rows', 'yolo_xyxy', 'rtdetr_topk',
+      ]))
+      await w.findAll('select').find(select => select.element === picker).setValue('yolo_xyxy')
+      await flushPromises()
+      const put = fetch.mock.calls.find(([, options]) => options?.method === 'PUT')
+      expect(JSON.parse(put[1].body)).toEqual({ output_format: 'yolo_xyxy' })
+    } finally {
+      w.unmount()
+    }
+  })
+
   it('单独启用随包的近景口罩分类', async () => {
     const fn = mockFetch({
       'GET /api/models/ppe/status': { ...STATUS, close_mask_available: true, close_mask_enabled: false },

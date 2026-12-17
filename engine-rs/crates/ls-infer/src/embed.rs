@@ -64,19 +64,40 @@ impl ImageEncoder {
     }
 
     pub fn encode(&mut self, bgr: &[u8], width: u32, height: u32) -> Result<Vec<f32>, String> {
+        self.encode_pixels(bgr, width, height, true)
+    }
+
+    /// Direct RGB input avoids redundant RGB->BGR->RGB channel flips in callers.
+    pub fn encode_rgb(&mut self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>, String> {
+        self.encode_pixels(rgb, width, height, false)
+    }
+
+    fn encode_pixels(
+        &mut self,
+        pixels_in: &[u8],
+        width: u32,
+        height: u32,
+        is_bgr: bool,
+    ) -> Result<Vec<f32>, String> {
         let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|len| len.checked_mul(3));
-        if width == 0 || height == 0 || expected != Some(bgr.len()) {
+        if width == 0 || height == 0 || expected != Some(pixels_in.len()) {
             return Err("语义索引图像尺寸无效".into());
         }
-        let resized = resize_u8_linear_cv2(bgr, width, height, IMAGE_SIZE, IMAGE_SIZE, 3);
+        let resized = resize_u8_linear_cv2(pixels_in, width, height, IMAGE_SIZE, IMAGE_SIZE, 3);
         let size = IMAGE_SIZE as usize;
         let pixels = size * size;
         let mut rgb = vec![0.0; pixels * 3];
-        for (i, bgr) in resized.as_chunks::<3>().0.iter().enumerate() {
-            for channel in 0..3 {
-                rgb[channel * pixels + i] = f32::from(bgr[2 - channel]) / 127.5 - 1.0;
+        for (i, px) in resized.as_chunks::<3>().0.iter().enumerate() {
+            if is_bgr {
+                rgb[i] = f32::from(px[2]) / 127.5 - 1.0;
+                rgb[pixels + i] = f32::from(px[1]) / 127.5 - 1.0;
+                rgb[2 * pixels + i] = f32::from(px[0]) / 127.5 - 1.0;
+            } else {
+                rgb[i] = f32::from(px[0]) / 127.5 - 1.0;
+                rgb[pixels + i] = f32::from(px[1]) / 127.5 - 1.0;
+                rgb[2 * pixels + i] = f32::from(px[2]) / 127.5 - 1.0;
             }
         }
         let input = Tensor::from_array(([1, 3, size, size], rgb)).map_err(|err| err.to_string())?;

@@ -1,14 +1,14 @@
-"""把训练好的 best.pt 导出为 ONNX（opset 13，imgsz 640），供 LabSentinel 推理。
+"""把训练好的 best.pt 导出为 ONNX（默认 opset 13，imgsz 640），供 LabSentinel 推理。
 
-默认: models/yolo11n_ppe.pt -> models/yolo11n_ppe.onnx（server/.env 的 LS_PPE_MODEL 指向它）。
-导出后打印 10 类别顺序——PPE 引擎（PpeEngine）按类别名匹配，依赖 data.yaml 的 names 顺序。
+默认: models/yolo11n_ppe.pt -> models/yolo11n_ppe.onnx（LS_PPE_MODEL 或网页上传可指向它）。
+导出后默认调用 onnxslim 精简计算图（缺包时友好提示并降级保留原图，可用 --no-slim 跳过），
+并打印类别顺序——PPE 引擎按类别名匹配，依赖 data.yaml 的 names 顺序。
 
 用法（m0-venv）:
     D:\\LabSentinel\\m0-venv\\Scripts\\python.exe tools/export_onnx.py
     D:\\LabSentinel\\m0-venv\\Scripts\\python.exe tools/export_onnx.py --weights Resources/runs/detect/runs/ppe_v1/weights/best.pt
     D:\\LabSentinel\\m0-venv\\Scripts\\python.exe tools/export_onnx.py --help
 
-导出成功后可用 tools/quantize_npu.py（npu-venv）进一步做 NPU XINT8 量化。
 """
 import argparse
 import json
@@ -46,6 +46,8 @@ def parse_args():
                     help="LS-056：导出 FP16 ONNX（DirectML FP16 提速；CPU 推理需 EP 支持）")
     ap.add_argument("--arch", choices=["yolo", "rtdetr"], default="yolo",
                     help="输入权重架构（默认 yolo）")
+    ap.add_argument("--no-slim", action="store_true",
+                    help="跳过 onnxslim 计算图精简步骤（默认自动检测并执行精简）")
     return ap.parse_args()
 
 
@@ -91,6 +93,30 @@ def mark_rtdetr_export(out: Path, nc: int):
     print(f"[verify] RT-DETR 输出格式: {output_format}")
 
 
+def slim_onnx_graph(model_path: Path, skip_slim: bool = False) -> None:
+    """LS-012：导出后用 onnxslim 精简计算图；缺包时给出友好提示，不阻断旧流程。"""
+    if skip_slim:
+        print("[info] 已指定 --no-slim，跳过 onnxslim 计算图精简")
+        return
+    import importlib.util
+    if importlib.util.find_spec("onnxslim") is None:
+        print("[warn] 未安装 onnxslim，已跳过计算图精简（建议安装以缩减冷启图优化开销："
+              f"{sys.executable} -m pip install onnxslim）")
+        return
+    import onnx
+    import onnxslim
+
+    before_bytes = model_path.stat().st_size
+    before_nodes = len(onnx.load(str(model_path)).graph.node)
+    slimmed = onnxslim.slim(str(model_path))
+    onnx.checker.check_model(slimmed)
+    onnx.save(slimmed, str(model_path))
+    after_bytes = model_path.stat().st_size
+    after_nodes = len(slimmed.graph.node)
+    print(f"[slim] onnxslim 精简完成: 节点 {before_nodes} -> {after_nodes}，"
+          f"体积 {before_bytes / 1e6:.2f} MB -> {after_bytes / 1e6:.2f} MB")
+
+
 def main():
     args = parse_args()
     weights = Path(args.weights)
@@ -99,7 +125,7 @@ def main():
 
     # 依赖预检（AutoUpdate 已关闭，缺包时手动安装，勿污染 venv）
     import importlib.util
-    required = ["onnx", "onnxslim"]
+    required = ["onnx"]
     if args.half:
         required.append("onnxconverter_common")
     missing = [m for m in required if importlib.util.find_spec(m) is None]
@@ -117,7 +143,8 @@ def main():
     check_names(names, args.data)
 
     print(f"[info] 导出 FP32 ONNX: {weights.name} -> opset={args.opset} imgsz={args.imgsz}")
-    exported = Path(model.export(format="onnx", imgsz=args.imgsz, opset=args.opset, half=False))
+    exported = Path(model.export(format="onnx", imgsz=args.imgsz, opset=args.opset, half=False, simplify=False))
+    slim_onnx_graph(exported, skip_slim=args.no_slim)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     if args.half:

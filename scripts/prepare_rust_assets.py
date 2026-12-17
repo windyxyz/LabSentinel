@@ -10,10 +10,13 @@
 """
 import argparse
 import gzip
+import hashlib
+import json
 import shutil
 import sys
 import tarfile
 import tempfile
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -149,41 +152,94 @@ def ensure_ffmpeg(force: bool) -> None:
         log("ffprobe 已存在")
 
 
-def ensure_ort(force: bool) -> None:
-    """onnxruntime 运行时 DLL——**DirectML 版**（UX 2026-11-21：GPU 推理默认开）。
+def load_ort_runtime_lock() -> dict:
+    """读取 scripts/assets.lock.json 中的 ort_runtime 锁定清单（LS-012）。"""
+    return json.loads((ROOT / "scripts" / "assets.lock.json").read_text(encoding="utf-8")).get("ort_runtime", {})
 
-    DML = DX12 统一层：N 卡 / A 卡 / Intel i 卡 / 各核显全部走同一 DLL（微软
-    官方 nuget Microsoft.ML.OnnxRuntime.DirectML；哈希钉死）。CPU-only 机器同
-    一 DLL 也可跑 CPU EP。依赖系统 DirectML.dll（Win10 1709+ 自带）。
-    """
-    ORTDIR.mkdir(parents=True, exist_ok=True)
-    target = ORTDIR / "onnxruntime.dll"
-    WANT_SHA256 = "903c92c54acc57caa77d44d4c856c829eb82f5cf6755b47367a8153bd3fabeb6"
-    NUGET_URL = "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.20.1"
-    if target.is_file():
-        import hashlib
-        got = hashlib.sha256(target.read_bytes()).hexdigest()
-        if got == WANT_SHA256:
-            log("onnxruntime.dll 已存在（DirectML 版，哈希一致）")
-            return
-        log(f"onnxruntime.dll 哈希不符（旧 CPU 版?）——重取 DML 版: {got[:16]}…")
-    # 下载 nuget（zip）→ 解压 win-x64 native onnxruntime.dll → 校验哈希 → 落盘
-    import hashlib
-    import urllib.request
+
+def forbidden_ort_dlls() -> set[str]:
+    spec = load_ort_runtime_lock()
+    names = spec.get("forbidden_dlls") or ["DirectML.Debug.dll", "onnxruntime_providers_shared.dll"]
+    return {name.lower() for name in names}
+
+
+def allowed_ort_dll_specs() -> dict[str, dict]:
+    """返回允许进入发行包的 ORT/DirectML DLL 清单（未锁定一律不入包）。"""
+    spec = load_ort_runtime_lock()
+    ort_spec = spec.get("onnxruntime.dll") or {
+        "nuget_url": "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.20.1",
+        "member": "runtimes/win-x64/native/onnxruntime.dll",
+        "sha256": "903c92c54acc57caa77d44d4c856c829eb82f5cf6755b47367a8153bd3fabeb6",
+    }
+    allowed: dict[str, dict] = {"onnxruntime.dll": ort_spec}
+    dml_spec = spec.get("directml_dll")
+    if isinstance(dml_spec, dict) and dml_spec.get("sha256"):
+        allowed["DirectML.dll"] = dml_spec
+    return allowed
+
+
+def valid_ort_dll(path: Path, spec: dict | None = None) -> bool:
+    if not path.is_file():
+        return False
+    if path.name.lower() in forbidden_ort_dlls():
+        return False
+    if spec is None:
+        spec = allowed_ort_dll_specs().get(path.name)
+    if not isinstance(spec, dict) or not spec.get("sha256"):
+        return False
+    size = spec.get("size")
+    if isinstance(size, int) and path.stat().st_size != size:
+        return False
+    got = hashlib.sha256(path.read_bytes()).hexdigest()
+    return got == spec["sha256"].lower()
+
+
+def _download_nuget_dll(name: str, target: Path, spec: dict) -> None:
+    url = spec["nuget_url"]
+    member = spec["member"]
+    want_sha = spec["sha256"].lower()
+    want_size = spec.get("size")
+    if not url.startswith("https://"):
+        raise SystemExit(f"[失败] {name} 下载源必须为 https: {url}")
     with tempfile.TemporaryDirectory() as td:
-        pkg = Path(td) / "ortdml.nupkg"
-        log(f"下载 onnxruntime-directml nuget ← {NUGET_URL}")
+        pkg = Path(td) / f"{target.stem}.nupkg"
+        log(f"下载 {name} nuget ← {url}")
         op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with op.open(NUGET_URL, timeout=600) as r, pkg.open("wb") as dst:
+        with op.open(url, timeout=600) as r, pkg.open("wb") as dst:
             shutil.copyfileobj(r, dst)
         with zipfile.ZipFile(pkg) as z:
-            member = "runtimes/win-x64/native/onnxruntime.dll"
             data = z.read(member)
+        if isinstance(want_size, int) and len(data) != want_size:
+            raise SystemExit(f"[失败] {name} 大小不符: {len(data)} != {want_size}")
         got = hashlib.sha256(data).hexdigest()
-        if got != WANT_SHA256:
-            raise SystemExit(f"[失败] onnxruntime.dll 哈希不符: {got}")
+        if got != want_sha:
+            raise SystemExit(f"[失败] {name} 哈希不符: {got}")
         target.write_bytes(data)
-        log(f"onnxruntime.dll（DirectML 版 {len(data)/1e6:.1f}MB）已落盘，SHA256 一致")
+        log(f"{name}（{len(data)/1e6:.1f}MB）已落盘，SHA256 一致")
+
+
+def ensure_ort(force: bool) -> None:
+    """onnxruntime 运行时 DLL——**DirectML 版**（LS-012 长期跨厂商通用 GPU 底座）。
+
+    DML = DX12 统一层：N 卡 / A 卡 / Intel i 卡 / 各核显全部走同一 DLL（微软
+    官方 nuget Microsoft.ML.OnnxRuntime.DirectML；哈希钉死在 assets.lock.json）。
+    默认沿用系统 DirectML.dll（Win10 1709+ 自带）；若后续在 assets.lock.json
+    的 ort_runtime.directml_dll 锁定精简版 DirectML.dll，也会按同一哈希锁下载校验。
+    严禁保留或携带 DirectML.Debug.dll 等调试/未锁定 DLL。
+    """
+    ORTDIR.mkdir(parents=True, exist_ok=True)
+    forbidden = forbidden_ort_dlls()
+    for existing in ORTDIR.glob("*.dll"):
+        if existing.name.lower() in forbidden:
+            log(f"[警告] 检测到禁止随包的调试/未锁定 DLL：{existing.name}（build_rust.py 将强制排除）")
+    for dll_name, spec in allowed_ort_dll_specs().items():
+        target = ORTDIR / dll_name
+        if not force and valid_ort_dll(target, spec):
+            log(f"{dll_name} 已存在，SHA256 一致")
+            continue
+        if target.is_file():
+            log(f"{dll_name} 哈希不符或指定 --force，重新获取锁定版本")
+        _download_nuget_dll(dll_name, target, spec)
 
 
 def main() -> int:

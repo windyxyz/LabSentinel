@@ -10,43 +10,24 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use serde_json::{json, Value};
 
-pub(crate) async fn actuator_get(State(st): State<Shared>) -> Response {
-    with_store(&st, |store| match ls_jobs::actuator::load(store) {
-        Ok(config) => {
-            let status = st.jobs.actuator_status().for_config(&config);
-            Ok(Json(json!({"config": config, "status": status})).into_response())
-        }
-        Err(error) => Ok(detail_err(StatusCode::INTERNAL_SERVER_ERROR, &error)),
-    })
-}
-
-pub(crate) async fn actuator_put(
-    State(st): State<Shared>,
-    Json(config): Json<ls_jobs::actuator::Config>,
-) -> Response {
-    if let Err(error) = config.validate() {
-        return detail_err(StatusCode::UNPROCESSABLE_ENTITY, error).into_response();
-    }
-    with_store(&st, |store| {
-        store.setting_set(ls_jobs::actuator::SETTING_KEY, &json!(config).to_string())?;
-        Ok(Json(json!({"ok": true})).into_response())
-    })
-}
-
 pub(crate) async fn alerts_status(State(st): State<Shared>) -> Response {
-    with_store(&st, |s| {
-        let counts = s.deliveries(None, 10_000)?;
+    with_read_store(&st, |s| {
+        let counts = s.alerts_status_counts_sql()?;
         let mut summary = std::collections::BTreeMap::new();
-        let mut per_ch: std::collections::BTreeMap<String, (usize, usize, usize)> =
-            Default::default();
-        for d in &counts {
-            *summary.entry(d.status.clone()).or_insert(0) += 1;
-            let e = per_ch.entry(d.channel.clone()).or_insert((0, 0, 0));
-            match d.status.as_str() {
-                "ok" => e.0 += 1,
-                "failed" => e.1 += 1,
-                _ => e.2 += 1,
-            }
+        if counts.ok > 0 {
+            summary.insert("ok".to_string(), counts.ok);
+        }
+        if counts.pending > 0 {
+            summary.insert("pending".to_string(), counts.pending);
+        }
+        if counts.retrying > 0 {
+            summary.insert("retrying".to_string(), counts.retrying);
+        }
+        if counts.failed > 0 {
+            summary.insert("failed".to_string(), counts.failed);
+        }
+        if counts.dead_letter > 0 {
+            summary.insert("dead_letter".to_string(), counts.dead_letter);
         }
         let snapshot = st.jobs.alert_channels_snapshot();
         let all: &[(&str, ls_dispatch::Channel)] = &[
@@ -56,6 +37,7 @@ pub(crate) async fn alerts_status(State(st): State<Shared>) -> Response {
             ("serverchan", ls_dispatch::Channel::Serverchan),
             ("pushplus", ls_dispatch::Channel::Pushplus),
             ("qmsg", ls_dispatch::Channel::Qmsg),
+            ("bark", ls_dispatch::Channel::Bark),
             ("email", ls_dispatch::Channel::Email),
             ("webhook", ls_dispatch::Channel::Webhook),
         ];
@@ -64,11 +46,11 @@ pub(crate) async fn alerts_status(State(st): State<Shared>) -> Response {
         for (name, ch) in all {
             let is_cfg = snapshot.iter().any(|(c, _)| c == ch);
             configured.insert((*name).to_string(), json!(is_cfg));
-            let (ok, failed, pending) = per_ch.get(*name).copied().unwrap_or((0, 0, 0));
+            let (ok, failed) = counts.by_channel.get(*name).copied().unwrap_or((0, 0));
             channels.push(json!({
                 "name": name,
                 "configured": is_cfg,
-                "deliveries": {"ok": ok, "failed": failed, "pending": pending},
+                "deliveries": {"ok": ok, "failed": failed, "pending": 0},
             }));
         }
         Ok(Json(json!({
@@ -76,7 +58,7 @@ pub(crate) async fn alerts_status(State(st): State<Shared>) -> Response {
             "channels": channels,
             "note": "渠道配置优先取网页端保存（app_settings，密钥加密），其次环境变量；此处汇总投递状态",
             "deliveries_summary": summary,
-            "deliveries_total": counts.len(),
+            "deliveries_total": counts.total,
         }))
         .into_response())
     })
@@ -205,6 +187,7 @@ pub(crate) fn channels_from_settings(
         ls_dispatch::Channel::Wecom,
         ls_dispatch::ChannelConfig {
             url: wecom.clone(),
+            proxy_url: get("wecom_proxy_url"),
             ..Default::default()
         },
         !wecom.trim().is_empty(),
@@ -216,6 +199,8 @@ pub(crate) fn channels_from_settings(
         ls_dispatch::Channel::Dingtalk,
         ls_dispatch::ChannelConfig {
             url: dingtalk.clone(),
+            secret: get("dingtalk_secret"),
+            proxy_url: get("dingtalk_proxy_url"),
             ..Default::default()
         },
         !dingtalk.trim().is_empty(),
@@ -227,6 +212,8 @@ pub(crate) fn channels_from_settings(
         ls_dispatch::Channel::Feishu,
         ls_dispatch::ChannelConfig {
             url: feishu.clone(),
+            secret: get("feishu_secret"),
+            proxy_url: get("feishu_proxy_url"),
             ..Default::default()
         },
         !feishu.trim().is_empty(),
@@ -238,6 +225,7 @@ pub(crate) fn channels_from_settings(
             ls_dispatch::Channel::Serverchan,
             ls_dispatch::ChannelConfig {
                 url: format!("https://sctapi.ftqq.com/{}.send", sendkey.trim()),
+                proxy_url: get("serverchan_proxy_url"),
                 ..Default::default()
             },
         ));
@@ -249,6 +237,7 @@ pub(crate) fn channels_from_settings(
             ls_dispatch::ChannelConfig {
                 url: "https://www.pushplus.plus/send".into(),
                 token: token.clone(),
+                proxy_url: get("pushplus_proxy_url"),
                 ..Default::default()
             },
         ));
@@ -262,6 +251,26 @@ pub(crate) fn channels_from_settings(
                 url: format!("https://qmsg.zendee.cn/send/{}", key.trim()),
                 key: key.clone(),
                 qq: qq.clone(),
+                proxy_url: get("qmsg_proxy_url"),
+                ..Default::default()
+            },
+        ));
+    }
+    let bark_key = get("bark_device_key");
+    if !bark_key.trim().is_empty() {
+        let bark_server = get("bark_server_url");
+        channels.push((
+            ls_dispatch::Channel::Bark,
+            ls_dispatch::ChannelConfig {
+                url: if bark_server.trim().is_empty() {
+                    ls_dispatch::DEFAULT_BARK_SERVER.into()
+                } else {
+                    bark_server.trim().trim_end_matches('/').to_string()
+                },
+                key: bark_key.trim().to_string(),
+                bark_group: get("bark_group"),
+                bark_sound: get("bark_sound"),
+                proxy_url: get("bark_proxy_url"),
                 ..Default::default()
             },
         ));
@@ -274,6 +283,8 @@ pub(crate) fn channels_from_settings(
                 url: wh.clone(),
                 secret: get("webhook_secret"),
                 allow_http: get("webhook_allow_http") == "1",
+                body_template: get("webhook_body_template"),
+                proxy_url: get("webhook_proxy_url"),
                 ..Default::default()
             },
         ));
@@ -322,12 +333,61 @@ pub(crate) mod alert_cfg {
     pub const PREFIX: &str = "alert.";
     /// channel -> (api 字段, settings 字段)
     pub const FIELDS: &[(&str, &[(&str, &str)])] = &[
-        ("wecom", &[("webhook", "wecom_webhook")]),
-        ("dingtalk", &[("webhook", "dingtalk_webhook")]),
-        ("feishu", &[("webhook", "feishu_webhook")]),
-        ("serverchan", &[("sendkey", "serverchan_sendkey")]),
-        ("pushplus", &[("token", "pushplus_token")]),
-        ("qmsg", &[("key", "qmsg_key"), ("qq", "qmsg_qq")]),
+        (
+            "wecom",
+            &[
+                ("webhook", "wecom_webhook"),
+                ("proxy_url", "wecom_proxy_url"),
+            ],
+        ),
+        (
+            "dingtalk",
+            &[
+                ("webhook", "dingtalk_webhook"),
+                ("secret", "dingtalk_secret"),
+                ("proxy_url", "dingtalk_proxy_url"),
+            ],
+        ),
+        (
+            "feishu",
+            &[
+                ("webhook", "feishu_webhook"),
+                ("secret", "feishu_secret"),
+                ("proxy_url", "feishu_proxy_url"),
+            ],
+        ),
+        (
+            "serverchan",
+            &[
+                ("sendkey", "serverchan_sendkey"),
+                ("proxy_url", "serverchan_proxy_url"),
+            ],
+        ),
+        (
+            "pushplus",
+            &[
+                ("token", "pushplus_token"),
+                ("proxy_url", "pushplus_proxy_url"),
+            ],
+        ),
+        (
+            "qmsg",
+            &[
+                ("key", "qmsg_key"),
+                ("qq", "qmsg_qq"),
+                ("proxy_url", "qmsg_proxy_url"),
+            ],
+        ),
+        (
+            "bark",
+            &[
+                ("server_url", "bark_server_url"),
+                ("device_key", "bark_device_key"),
+                ("group", "bark_group"),
+                ("sound", "bark_sound"),
+                ("proxy_url", "bark_proxy_url"),
+            ],
+        ),
         (
             "email",
             &[
@@ -345,24 +405,54 @@ pub(crate) mod alert_cfg {
                 ("url", "webhook_url"),
                 ("secret", "webhook_secret"),
                 ("allow_http", "webhook_allow_http"),
+                ("body_template", "webhook_body_template"),
+                ("proxy_url", "webhook_proxy_url"),
             ],
         ),
     ];
     pub const SECRET_FIELDS: &[&str] = &[
         "wecom_webhook",
         "dingtalk_webhook",
+        "dingtalk_secret",
         "feishu_webhook",
+        "feishu_secret",
         "serverchan_sendkey",
         "pushplus_token",
         "qmsg_key",
+        "bark_device_key",
         "smtp_pass",
         "webhook_secret",
+        "wecom_proxy_url",
+        "dingtalk_proxy_url",
+        "feishu_proxy_url",
+        "serverchan_proxy_url",
+        "pushplus_proxy_url",
+        "qmsg_proxy_url",
+        "bark_proxy_url",
+        "webhook_proxy_url",
     ];
     pub const URL_FIELDS: &[&str] = &[
         "wecom_webhook",
         "dingtalk_webhook",
         "feishu_webhook",
         "webhook_url",
+        "bark_server_url",
+    ];
+    pub const PROXY_FIELDS: &[&str] = &[
+        "wecom_proxy_url",
+        "dingtalk_proxy_url",
+        "feishu_proxy_url",
+        "serverchan_proxy_url",
+        "pushplus_proxy_url",
+        "qmsg_proxy_url",
+        "bark_proxy_url",
+        "webhook_proxy_url",
+    ];
+    pub const CLEARABLE_FIELDS: &[&str] = &[
+        "webhook_body_template",
+        "bark_server_url",
+        "bark_group",
+        "bark_sound",
     ];
     pub const BOOL_FIELDS: &[&str] = &["webhook_allow_http"];
     pub const INT_FIELDS: &[&str] = &["smtp_port"];
@@ -387,6 +477,14 @@ pub(crate) mod alert_cfg {
 
     pub fn is_url(field: &str) -> bool {
         URL_FIELDS.contains(&field)
+    }
+
+    pub fn is_proxy(field: &str) -> bool {
+        PROXY_FIELDS.contains(&field)
+    }
+
+    pub fn is_clearable(field: &str) -> bool {
+        CLEARABLE_FIELDS.contains(&field)
     }
 
     pub fn is_bool(field: &str) -> bool {
@@ -482,7 +580,18 @@ pub(crate) fn alerts_config_status(s: &ls_store::Store, st: &Shared) -> Value {
             }
             let configured_like = !val.trim().is_empty();
             item.insert(format!("has_{api_name}"), json!(configured_like));
-            if alert_cfg::is_url(field) {
+            if alert_cfg::is_proxy(field) {
+                item.insert(
+                    api_name.to_string(),
+                    json!(if val.trim().is_empty() {
+                        String::new()
+                    } else {
+                        ls_dispatch::sanitize_proxy_url(&val)
+                    }),
+                );
+            } else if *field == "bark_server_url" {
+                item.insert(api_name.to_string(), json!(val));
+            } else if alert_cfg::is_url(field) {
                 item.insert(api_name.to_string(), json!(mask_url(&val)));
             } else if alert_cfg::is_secret(field) {
                 item.insert(api_name.to_string(), json!(""));
@@ -490,13 +599,20 @@ pub(crate) fn alerts_config_status(s: &ls_store::Store, st: &Shared) -> Value {
                 item.insert(api_name.to_string(), json!(val));
             }
         }
-        // configured 判定（Python _configured 同口径；qmsg 需 key+qq、email 需 host+to）
+        // configured 判定（仅核心凭据齐全才标 configured，避免仅填 secret/proxy_url 误报已配置）
         let get = |f: &str| alert_field_value(s, st, f);
         let configured = match *channel {
+            "wecom" => !get("wecom_webhook").trim().is_empty(),
+            "dingtalk" => !get("dingtalk_webhook").trim().is_empty(),
+            "feishu" => !get("feishu_webhook").trim().is_empty(),
+            "serverchan" => !get("serverchan_sendkey").trim().is_empty(),
+            "pushplus" => !get("pushplus_token").trim().is_empty(),
             "qmsg" => !get("qmsg_key").trim().is_empty() && !get("qmsg_qq").trim().is_empty(),
+            "bark" => !get("bark_device_key").trim().is_empty(),
             "email" => {
                 !get("smtp_host").trim().is_empty() && !get("alert_email_to").trim().is_empty()
             }
+            "webhook" => !get("webhook_url").trim().is_empty(),
             _ => mapping
                 .iter()
                 .any(|(_, f)| !get(f).trim().is_empty() && !alert_cfg::is_bool(f)),
@@ -532,6 +648,22 @@ pub(crate) fn validate_alert_url(field: &str, url: &str) -> Result<(), String> {
                 return Err("Webhook URL 不能携带 user:pass@ 凭证".into());
             }
         }
+    }
+    if field == "bark_server_url" {
+        let parsed = ::url::Url::parse(url).map_err(|_| "Bark 服务地址必须是有效的 https URL")?;
+        if parsed.scheme() != "https" {
+            return Err("Bark 服务地址仅允许 https://".into());
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("Bark 服务地址不能携带凭据".into());
+        }
+        if parsed.host_str().unwrap_or("").is_empty() {
+            return Err("Bark 服务地址缺少主机名".into());
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err("Bark 服务地址不能包含查询参数或锚点".into());
+        }
+        return Ok(());
     }
     if field == "webhook_url" {
         let ok_scheme = url.starts_with("https://") || url.starts_with("http://");
@@ -571,6 +703,7 @@ pub(crate) async fn alerts_config_put(
         return detail_err(StatusCode::UNPROCESSABLE_ENTITY, "body 必须是对象").into_response();
     };
     let mut pending: Vec<(String, String)> = Vec::new(); // (field, serialized)
+    let mut deletes: Vec<String> = Vec::new();
     for (channel, values) in body_obj {
         let Some(mapping) = alert_cfg::fields_of(channel) else {
             return (
@@ -639,9 +772,27 @@ pub(crate) async fn alerts_config_put(
                 pending.push((field.to_string(), n.to_string()));
                 continue;
             }
-            let Some(text) = text.filter(|s| !s.is_empty()) else {
+            let Some(text) = text else {
                 continue;
             };
+            if text.is_empty() {
+                if alert_cfg::is_clearable(field) {
+                    deletes.push(format!("{}{field}", alert_cfg::PREFIX));
+                }
+                continue;
+            }
+            if alert_cfg::is_proxy(field) {
+                if let Err(e) = ls_dispatch::validate_proxy_url(&text) {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))).into_response();
+                }
+            }
+            if *field == "webhook_body_template" && text.len() > 16 * 1024 {
+                return detail_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Webhook body_template 长度不能超过 16 KiB",
+                )
+                .into_response();
+            }
             if alert_cfg::is_url(field) {
                 if let Err(e) = validate_alert_url(field, &text) {
                     return (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))).into_response();
@@ -688,6 +839,9 @@ pub(crate) async fn alerts_config_put(
         }
     }
     with_store(&st, |s| {
+        if !deletes.is_empty() {
+            s.settings_delete(&deletes)?;
+        }
         for (field, val) in &pending {
             s.setting_set(&format!("{}{field}", alert_cfg::PREFIX), val)?;
         }
@@ -739,18 +893,6 @@ pub(crate) async fn alerts_config_reset(
 
 // ---- 局域网发现（任务113；require_admin 口径同 Python） ----
 
-/// Python TYPE_TEXT/LEVEL_ICON 同口径（constants.py 同步维护）
-pub(crate) fn type_text(t: &str) -> &str {
-    match t {
-        "enter" => "进入安全区",
-        "enter_no_ppe" => "进入安全区未穿实验服",
-        "exit" => "离开安全区",
-        "occupancy_over" => "在场人数超限",
-        "stranger" => "陌生人进入",
-        other => other,
-    }
-}
-
 pub(crate) fn level_icon(level: i64) -> &'static str {
     match level {
         1 => "ℹ️",
@@ -760,7 +902,7 @@ pub(crate) fn level_icon(level: i64) -> &'static str {
     }
 }
 
-/// Python alerts.render_alert 复刻：占位符白名单 + 未知占位符原样保留
+/// 全仓唯一单遍模板渲染器：复用 ls_dispatch::render_alert_template 彻底消除链式 .replace() 二次替换 Bug。
 pub(crate) fn render_alert_row(
     template: &str,
     ts: &str,
@@ -775,23 +917,32 @@ pub(crate) fn render_alert_row(
     } else {
         format!(" · track {track_id}")
     };
-    let vals: Vec<(&str, String)> = vec![
-        ("icon", level_icon(level).to_string()),
-        ("level", level.to_string()),
-        ("type", type_.to_string()),
-        ("type_text", type_text(type_).to_string()),
-        ("ts", ts.to_string()),
-        ("camera_id", camera_id.to_string()),
-        ("track_id", track_id.to_string()),
-        ("track_part", track_part),
-        ("detail", detail.to_string()),
-    ];
-    // 单次替换：先按长度降序尝试每个 {key}；未知占位符原样保留
-    let mut out = template.to_string();
-    for (k, v) in &vals {
-        out = out.replace(&format!("{{{k}}}"), v);
-    }
-    out
+    let severity = match level {
+        3 => "严重",
+        2 => "警告",
+        _ => "提示",
+    };
+    let level_s = level.to_string();
+    let cam_s = camera_id.to_string();
+    let cam_label = format!("#{camera_id}");
+    let track_s = track_id.to_string();
+    let type_txt = ls_dispatch::type_text(type_);
+    ls_dispatch::render_alert_template(
+        template,
+        &[
+            ("severity", severity),
+            ("icon", level_icon(level)),
+            ("level", &level_s),
+            ("type", type_),
+            ("type_text", &type_txt),
+            ("ts", ts),
+            ("camera", &cam_label),
+            ("camera_id", &cam_s),
+            ("track_id", &track_s),
+            ("track_part", &track_part),
+            ("detail", detail),
+        ],
+    )
 }
 
 /// 默认告警文案（与 ls-jobs escalation::DEFAULT_TEMPLATE 同串；单一来源归 jobs，
@@ -857,56 +1008,61 @@ pub(crate) async fn alert_test(
     State(st): State<Shared>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let want = q.get("channel").map(|s| s.as_str().to_string());
+    let want = q.get("channel").cloned();
     // UX 修复（2026-11-21 用户实测）：测试必须与实际派发**同源**——此前自读
     // env（网页保存的 SMTP/渠道凭据被无视）且 email/serverchan 等不在清单，
     // 「保存后点发送测试」永远「未知错误」。改用 jobs 渠道快照（启动注入 +
     // ApplyConfig 更新，与派发同一数据源）。
-    let snapshot = st.jobs.alert_channels_snapshot();
-    let all: &[(&str, ls_dispatch::Channel)] = &[
-        ("wecom", ls_dispatch::Channel::Wecom),
-        ("dingtalk", ls_dispatch::Channel::Dingtalk),
-        ("feishu", ls_dispatch::Channel::Feishu),
-        ("serverchan", ls_dispatch::Channel::Serverchan),
-        ("pushplus", ls_dispatch::Channel::Pushplus),
-        ("qmsg", ls_dispatch::Channel::Qmsg),
-        ("email", ls_dispatch::Channel::Email),
-        ("webhook", ls_dispatch::Channel::Webhook),
-    ];
-    let mut results: Vec<Value> = Vec::new();
-    let mut sent = 0usize;
-    for (name, ch) in all {
+    tokio::task::spawn_blocking(move || {
+        let snapshot = st.jobs.alert_channels_snapshot();
+        let all: &[(&str, ls_dispatch::Channel)] = &[
+            ("wecom", ls_dispatch::Channel::Wecom),
+            ("dingtalk", ls_dispatch::Channel::Dingtalk),
+            ("feishu", ls_dispatch::Channel::Feishu),
+            ("serverchan", ls_dispatch::Channel::Serverchan),
+            ("pushplus", ls_dispatch::Channel::Pushplus),
+            ("qmsg", ls_dispatch::Channel::Qmsg),
+            ("bark", ls_dispatch::Channel::Bark),
+            ("email", ls_dispatch::Channel::Email),
+            ("webhook", ls_dispatch::Channel::Webhook),
+        ];
+        let mut results: Vec<Value> = Vec::new();
+        let mut sent = 0usize;
+        for (name, ch) in all {
+            if let Some(w) = &want {
+                if w != name {
+                    continue;
+                }
+            }
+            match snapshot.iter().find(|(c, _)| c == ch) {
+                Some((_, cfg)) => {
+                    let d = ls_dispatch::deliver(*ch, cfg, 2, "LabSentinel 渠道自检测试");
+                    if d.ok {
+                        sent += 1;
+                    }
+                    results.push(json!({"channel": name, "ok": d.ok, "attempts": d.attempts,
+                                         "error": d.error}));
+                }
+                None => {
+                    if want.as_deref() == Some(*name) {
+                        results.push(json!({"channel": name, "ok": false,
+                                             "error": "未配置——请先在网页保存该渠道凭据（或设置对应环境变量）"}));
+                    }
+                }
+            }
+        }
         if let Some(w) = &want {
-            if w != name {
-                continue;
+            if !all.iter().any(|(n, _)| n == w) {
+                results.push(json!({"channel": w, "ok": false, "error": "未知渠道"}));
             }
         }
-        match snapshot.iter().find(|(c, _)| c == ch) {
-            Some((_, cfg)) => {
-                let d = ls_dispatch::deliver(*ch, cfg, 2, "LabSentinel 渠道自检测试");
-                if d.ok {
-                    sent += 1;
-                }
-                results.push(json!({"channel": name, "ok": d.ok, "attempts": d.attempts,
-                                     "error": d.error}));
-            }
-            None => {
-                if want.as_deref() == Some(*name) {
-                    results.push(json!({"channel": name, "ok": false,
-                                         "error": "未配置——请先在网页保存该渠道凭据（或设置对应环境变量）"}));
-                }
-            }
-        }
-    }
-    if let Some(w) = &want {
-        if !all.iter().any(|(n, _)| n == w) {
-            results.push(json!({"channel": w, "ok": false, "error": "未知渠道"}));
-        }
-    }
-    Json(json!({"ok": sent > 0,
-                "sent": sent, "results": results,
-                "note": "渠道凭据与实际派发同源：网页保存（app_settings）优先，其次环境变量"}))
-    .into_response()
+        Json(json!({"ok": sent > 0,
+                    "sent": sent, "results": results,
+                    "note": "渠道凭据与实际派发同源：网页保存（app_settings）优先，其次环境变量"}))
+        .into_response()
+    })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
 /// UX（2026-11-21）：推送策略——告警随消息带截图开关 + 同人推送冷却秒数。
@@ -978,6 +1134,145 @@ fn push_cooldown_s(s: &ls_store::Store) -> i64 {
         .flatten()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(60)
+}
+
+#[cfg(test)]
+mod ls010_tests {
+    use super::*;
+    use crate::tests::helpers::{body_json, req, seed_schema, test_state_cfg_dir};
+
+    #[tokio::test]
+    async fn ls010_alert_config_encrypts_secrets_and_proxies_and_redacts_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("alerts_ls010.db");
+        seed_schema(&db);
+        let st = test_state_cfg_dir(
+            db.to_str().unwrap(),
+            "",
+            false,
+            dir.path().to_str().unwrap(),
+        );
+        let app = crate::build_router(st.clone());
+
+        let put = req(
+            &app,
+            "PUT",
+            "/api/alerts/config",
+            Some(json!({
+                "dingtalk": {
+                    "webhook": "https://oapi.dingtalk.com/robot/send?access_token=tok123456",
+                    "secret": "SEC_ding_secret_999",
+                    "proxy_url": "http://proxyuser:proxypass@10.0.0.5:8080"
+                },
+                "feishu": {
+                    "webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/abcdef123456",
+                    "secret": "FS_secret_888"
+                },
+                "bark": {
+                    "server_url": "https://api.day.app",
+                    "device_key": "BARK_KEY_777",
+                    "group": "Lab1",
+                    "sound": "alarm",
+                    "proxy_url": "socks5://u:p@127.0.0.1:1080"
+                },
+                "webhook": {
+                    "url": "https://hooks.example.org/lab",
+                    "body_template": "{\"title\":\"{title}\",\"msg\":\"{content}\"}"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::OK);
+        let body = body_json(put).await;
+
+        // GET/PUT 返回不回显明文 secret、device_key 与 proxy 凭据
+        assert_eq!(body["channels"]["dingtalk"]["configured"], true);
+        assert_eq!(body["channels"]["dingtalk"]["has_secret"], true);
+        assert_eq!(body["channels"]["dingtalk"]["secret"], "");
+        assert_eq!(body["channels"]["dingtalk"]["has_proxy_url"], true);
+        let dt_proxy = body["channels"]["dingtalk"]["proxy_url"].as_str().unwrap();
+        assert!(!dt_proxy.contains("proxypass"));
+        assert!(dt_proxy.contains("10.0.0.5"));
+
+        assert_eq!(body["channels"]["feishu"]["has_secret"], true);
+        assert_eq!(body["channels"]["feishu"]["secret"], "");
+
+        assert_eq!(body["channels"]["bark"]["configured"], true);
+        assert_eq!(
+            body["channels"]["bark"]["server_url"],
+            "https://api.day.app"
+        );
+        assert_eq!(body["channels"]["bark"]["has_device_key"], true);
+        assert_eq!(body["channels"]["bark"]["device_key"], "");
+        assert_eq!(body["channels"]["bark"]["group"], "Lab1");
+        assert_eq!(body["channels"]["bark"]["sound"], "alarm");
+
+        assert_eq!(
+            body["channels"]["webhook"]["body_template"],
+            "{\"title\":\"{title}\",\"msg\":\"{content}\"}"
+        );
+
+        // 数据库原始存储必须是 Fernet 密文（绝不含明文）
+        let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
+        let raw_dt_sec = store.setting_get("alert.dingtalk_secret").unwrap().unwrap();
+        assert!(!raw_dt_sec.contains("SEC_ding_secret_999"));
+        let raw_proxy = store
+            .setting_get("alert.dingtalk_proxy_url")
+            .unwrap()
+            .unwrap();
+        assert!(!raw_proxy.contains("proxypass"));
+        let raw_bark = store.setting_get("alert.bark_device_key").unwrap().unwrap();
+        assert!(!raw_bark.contains("BARK_KEY_777"));
+
+        // channels_from_settings 正确解密并组装全部新增渠道与字段
+        let chs = channels_from_settings(&store, dir.path());
+        let dt_cfg = &chs
+            .iter()
+            .find(|(c, _)| *c == ls_dispatch::Channel::Dingtalk)
+            .unwrap()
+            .1;
+        assert_eq!(dt_cfg.secret, "SEC_ding_secret_999");
+        assert_eq!(dt_cfg.proxy_url, "http://proxyuser:proxypass@10.0.0.5:8080");
+        let bark_cfg = &chs
+            .iter()
+            .find(|(c, _)| *c == ls_dispatch::Channel::Bark)
+            .unwrap()
+            .1;
+        assert_eq!(bark_cfg.url, "https://api.day.app");
+        assert_eq!(bark_cfg.key, "BARK_KEY_777");
+        assert_eq!(bark_cfg.bark_group, "Lab1");
+        assert_eq!(bark_cfg.bark_sound, "alarm");
+
+        // 清空可选 body_template 生效；非法 proxy_url 与 http Bark 地址被拒绝
+        let clr = req(
+            &app,
+            "PUT",
+            "/api/alerts/config",
+            Some(json!({"webhook": {"body_template": ""}})),
+        )
+        .await;
+        assert_eq!(clr.status(), StatusCode::OK);
+        let clr_body = body_json(clr).await;
+        assert_eq!(clr_body["channels"]["webhook"]["body_template"], "");
+
+        let bad_proxy = req(
+            &app,
+            "PUT",
+            "/api/alerts/config",
+            Some(json!({"dingtalk": {"proxy_url": "ftp://bad.proxy:21"}})),
+        )
+        .await;
+        assert_eq!(bad_proxy.status(), StatusCode::BAD_REQUEST);
+
+        let bad_bark = req(
+            &app,
+            "PUT",
+            "/api/alerts/config",
+            Some(json!({"bark": {"server_url": "http://insecure.bark.local"}})),
+        )
+        .await;
+        assert_eq!(bad_bark.status(), StatusCode::BAD_REQUEST);
+    }
 }
 
 // ---- PPE 按需下载（Q-08 复刻：锁文件白名单 + SHA256 + 许可确认） ----

@@ -668,6 +668,7 @@ mod tests {
             box_: [6.0, 6.0, 45.0, 58.0],
             score: 0.99,
             ppe: PpeStatus::Unknown,
+            native_track_id: None,
         };
         let mut runtime = EpisodeRuntime::default();
         let mut observe = |seconds, detection| {

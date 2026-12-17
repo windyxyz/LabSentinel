@@ -44,7 +44,7 @@ pub struct PpeConfig {
     pub violation_class_name: String,
     /// 穿戴类名列表（逗号拆分后逐个查索引）
     pub wearing_class_names: Vec<String>,
-    /// UX（2026-11-21）：GPU 推理（与主检测同设备；DirectML，失败回落 CPU）
+    /// GPU 推理随主检测偏好；GPU 初始化失败不自动启用 CPU。
     pub use_gpu: bool,
     /// LS-055：灰度/低照度 ROI 启用 CLAHE 局部对比度增强
     pub clahe_enabled: bool,
@@ -155,11 +155,13 @@ pub struct YoloPpeRunner {
     clahe_enabled: bool,
     close_mask: Option<FaceMaskModel>,
     coat_confirmation: Option<CoatConfirmation>,
+    crop_buffer: Vec<u8>,
     timings: PpeTimings,
+    last_error: Option<String>,
 }
 
 struct CoatConfirmation {
-    model: Option<YoloModel>,
+    model: YoloModel,
 }
 
 fn apply_coat_confirmation(
@@ -364,8 +366,12 @@ fn coat_assignment(coat: [f32; 4], people: &[[f32; 4]]) -> Option<(usize, f32)> 
     (best.1 >= 0.60 && gap >= 0.15).then_some((best.0, gap))
 }
 
-struct PpeCrop {
-    bgr: Vec<u8>,
+// Only small/medium crops are kept between frames; unusually large inputs do
+// not permanently increase memory per camera.
+const MAX_RETAINED_CROP_BYTES: usize = 1024 * 1024;
+
+struct PpeCrop<'a> {
+    bgr: &'a mut [u8],
     width: u32,
     height: u32,
     origin: [f32; 2],
@@ -382,7 +388,13 @@ fn crop_coat_gap(
 }
 
 /// 裁切 BGR 子图（带 15% padding），用于远景/灰度监控图人框 ROI 二次精检。
-fn crop_bgr_roi(bgr: &[u8], w: u32, h: u32, pb: [f32; 4]) -> Option<PpeCrop> {
+fn crop_bgr_roi<'a>(
+    bgr: &[u8],
+    w: u32,
+    h: u32,
+    pb: [f32; 4],
+    out: &'a mut Vec<u8>,
+) -> Option<PpeCrop<'a>> {
     let bw = (pb[2] - pb[0]).max(0.0);
     let bh = (pb[3] - pb[1]).max(0.0);
     if bw < 32.0 || bh < 32.0 {
@@ -399,7 +411,8 @@ fn crop_bgr_roi(bgr: &[u8], w: u32, h: u32, pb: [f32; 4]) -> Option<PpeCrop> {
     if rw < 32 || rh < 32 || bgr.len() < (w as usize) * (h as usize) * 3 {
         return None;
     }
-    let mut out = Vec::with_capacity((rw as usize) * (rh as usize) * 3);
+    out.clear();
+    out.reserve_exact((rw as usize) * (rh as usize) * 3);
     for y in y1..y2 {
         let start = ((y as usize) * (w as usize) + (x1 as usize)) * 3;
         let end = start + (rw as usize) * 3;
@@ -420,6 +433,10 @@ impl PpeRunner for YoloPpeRunner {
 
     fn last_timings(&self) -> PpeTimings {
         self.timings
+    }
+
+    fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
     fn statuses(
@@ -443,6 +460,7 @@ impl PpeRunner for YoloPpeRunner {
         person_boxes: &[[f32; 4]],
     ) -> Vec<PpeObservation> {
         self.timings = PpeTimings::default();
+        self.last_error = None;
         if person_boxes.is_empty() {
             return Vec::new();
         }
@@ -469,17 +487,21 @@ impl PpeRunner for YoloPpeRunner {
         let started = Instant::now();
         let full_frame = self.model.detect_classes(bgr, w, h, &specs);
         self.timings.full_frame = Some(started.elapsed());
-        let Ok(mut all_dets) = full_frame else {
-            return vec![
-                PpeObservation {
-                    coat_diagnostic: crate::pipeline::CoatDiagnostic {
-                        result: "model_error",
+        let mut all_dets = match full_frame {
+            Ok(dets) => dets,
+            Err(err) => {
+                self.last_error = Some(err);
+                return vec![
+                    PpeObservation {
+                        coat_diagnostic: crate::pipeline::CoatDiagnostic {
+                            result: "model_error",
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                person_boxes.len()
-            ];
+                    };
+                    person_boxes.len()
+                ];
+            }
         };
         let bounded = |start: Option<usize>| start.and_then(|index| all_dets.get(index..index + 2));
         let gloves = accessory_evidence(person_boxes, bounded(accessory_indices[0]), true);
@@ -558,6 +580,7 @@ impl PpeRunner for YoloPpeRunner {
         }
         let mut inputs = vec!["frame"; person_boxes.len()];
         let mut reasons = vec!["no_detection"; person_boxes.len()];
+        let mut roi_error: Option<String> = None;
         let mut coats: Vec<_> = person_boxes
             .iter()
             .enumerate()
@@ -587,99 +610,113 @@ impl PpeRunner for YoloPpeRunner {
                         width: rw,
                         height: rh,
                         origin,
-                    }) = crop_bgr_roi(bgr, w, h, *pb)
+                    }) = crop_bgr_roi(bgr, w, h, *pb, &mut self.crop_buffer)
                     {
                         inputs[index] = "person_crop";
                         // LS-055：灰度/低照度 ROI 先做 CLAHE 增强（仅灰度图触发，避免彩色失真）
-                        let roi = if self.clahe_enabled
-                            && ls_infer::preprocess::looks_grayscale(&roi, rw, rh)
+                        if self.clahe_enabled && ls_infer::preprocess::looks_grayscale(roi, rw, rh)
                         {
-                            ls_infer::preprocess::clahe_bgr(
-                                &roi,
+                            ls_infer::preprocess::clahe_bgr_in_place(
+                                roi,
                                 rw,
                                 rh,
                                 ls_infer::preprocess::ClaheConfig::default(),
-                            )
-                        } else {
-                            roi
-                        };
-                        let result =
-                            self.model
-                                .detect_classes(&roi, rw, rh, &specs[..coat_classes]);
-                        *self.timings.crops.get_or_insert_default() += started.elapsed();
-                        if let Ok(roi_dets) = result {
-                            let group_gap = |detection: &Det| {
-                                crop_coat_gap(detection.box_, origin, person_boxes, index)
-                            };
-                            let missing = roi_dets
-                                .iter()
-                                .take(1)
-                                .flatten()
-                                .filter_map(|detection| {
-                                    group_gap(detection).map(|gap| (detection.score, gap))
-                                })
-                                .max_by(|(a, _), (b, _)| a.total_cmp(b));
-                            let wearing = roi_dets
-                                .iter()
-                                .skip(1)
-                                .flatten()
-                                .any(|detection| group_gap(detection).is_some());
-                            return match (missing, wearing) {
-                                (Some((score, gap)), false) => {
-                                    coat_confidence[index] = score;
-                                    coat_assignment_gap[index] = Some(gap);
-                                    PpeStatus::NoPpe
-                                }
-                                (None, true) => PpeStatus::Wearing,
-                                (Some(_), true) => {
-                                    reasons[index] = "conflicting_labels";
-                                    PpeStatus::Unknown
-                                }
-                                (None, false) => PpeStatus::Unknown,
-                            };
+                            );
                         }
-                        reasons[index] = "model_error";
+                        let result = self
+                            .model
+                            .detect_classes(roi, rw, rh, &specs[..coat_classes]);
+                        *self.timings.crops.get_or_insert_default() += started.elapsed();
+                        match result {
+                            Ok(roi_dets) => {
+                                let group_gap = |detection: &Det| {
+                                    crop_coat_gap(detection.box_, origin, person_boxes, index)
+                                };
+                                let missing = roi_dets
+                                    .iter()
+                                    .take(1)
+                                    .flatten()
+                                    .filter_map(|detection| {
+                                        group_gap(detection).map(|gap| (detection.score, gap))
+                                    })
+                                    .max_by(|(a, _), (b, _)| a.total_cmp(b));
+                                let wearing = roi_dets
+                                    .iter()
+                                    .skip(1)
+                                    .flatten()
+                                    .any(|detection| group_gap(detection).is_some());
+                                return match (missing, wearing) {
+                                    (Some((score, gap)), false) => {
+                                        coat_confidence[index] = score;
+                                        coat_assignment_gap[index] = Some(gap);
+                                        PpeStatus::NoPpe
+                                    }
+                                    (None, true) => PpeStatus::Wearing,
+                                    (Some(_), true) => {
+                                        reasons[index] = "conflicting_labels";
+                                        PpeStatus::Unknown
+                                    }
+                                    (None, false) => PpeStatus::Unknown,
+                                };
+                            }
+                            Err(error) => {
+                                if roi_error.is_none() {
+                                    roi_error = Some(format!("PPE ROI 精检失败: {error}"));
+                                }
+                                reasons[index] = "model_error";
+                            }
+                        }
                     }
                 }
                 PpeStatus::Unknown
             })
             .collect();
+        if let Some(error) = roi_error {
+            self.last_error = Some(error);
+        }
+        if self.crop_buffer.capacity() > MAX_RETAINED_CROP_BYTES {
+            self.crop_buffer = Vec::new();
+        }
         let initial = coats.clone();
         let mut confirmation_scores = vec![None; person_boxes.len()];
         if let Some(confirmation) = self.coat_confirmation.as_mut() {
             if coats.contains(&PpeStatus::Wearing) {
-                let detections = confirmation.model.as_mut().and_then(|model| {
-                    let started = Instant::now();
-                    let result = model.detect_classes(
-                        bgr,
-                        w,
-                        h,
-                        &[
-                            (0, COAT_CONFIRMATION_CONF, 0.0),
-                            (1, COAT_CONFIRMATION_CONF, 0.0),
-                            (2, COAT_CONFIRMATION_CONF, 0.0),
-                        ],
-                    );
-                    self.timings.coat_confirmation = Some(started.elapsed());
-                    result.ok()
-                });
-                let scores = apply_coat_confirmation(
-                    &mut coats,
-                    person_boxes,
-                    detections.as_deref().unwrap_or_default(),
+                let started = Instant::now();
+                let result = confirmation.model.detect_classes(
+                    bgr,
+                    w,
+                    h,
+                    &[
+                        (0, COAT_CONFIRMATION_CONF, 0.0),
+                        (1, COAT_CONFIRMATION_CONF, 0.0),
+                        (2, COAT_CONFIRMATION_CONF, 0.0),
+                    ],
                 );
-                for (index, scores) in scores.into_iter().enumerate() {
-                    if initial[index] == PpeStatus::Wearing {
-                        if detections.is_some() {
-                            confirmation_scores[index] = Some(scores);
+                self.timings.coat_confirmation = Some(started.elapsed());
+                match result {
+                    Ok(detections) => {
+                        let scores = apply_coat_confirmation(&mut coats, person_boxes, &detections);
+                        for (index, scores) in scores.into_iter().enumerate() {
+                            if initial[index] == PpeStatus::Wearing {
+                                confirmation_scores[index] = Some(scores);
+                                reasons[index] = if scores == [0.0, 0.0] {
+                                    "confirmation_no_match"
+                                } else {
+                                    "confirmation_not_positive"
+                                };
+                            }
                         }
-                        reasons[index] = if detections.is_none() {
-                            "confirmation_error"
-                        } else if scores == [0.0, 0.0] {
-                            "confirmation_no_match"
-                        } else {
-                            "confirmation_not_positive"
-                        };
+                    }
+                    Err(error) => {
+                        if self.last_error.is_none() {
+                            self.last_error = Some(format!("白大褂复核推理失败: {error}"));
+                        }
+                        for (index, coat) in coats.iter_mut().enumerate() {
+                            if initial[index] == PpeStatus::Wearing {
+                                *coat = PpeStatus::Unknown;
+                                reasons[index] = "confirmation_error";
+                            }
+                        }
                     }
                 }
             }
@@ -741,21 +778,27 @@ pub fn make_ppe_runner_cv(
     cfg: &PpeConfig,
     vulkan: Option<&VulkanCv>,
 ) -> Option<Box<dyn PpeRunner>> {
+    make_ppe_runner_cv_checked(cfg, vulkan).ok()
+}
+
+pub fn make_ppe_runner_cv_checked(
+    cfg: &PpeConfig,
+    vulkan: Option<&VulkanCv>,
+) -> Result<Box<dyn PpeRunner>, String> {
     let names = load_class_names(&cfg.model_path);
     if names.is_empty() {
-        println!(
-            "[ls-analyzer] PPE 类名文件缺失/为空（仅人员检测）: {}",
-            cfg.model_path.display()
-        );
-        return None;
+        let msg = format!("PPE 类名文件缺失/为空: {}", cfg.model_path.display());
+        println!("[ls-analyzer] {msg}");
+        return Err(msg);
     }
     let find = |name: &str| class_index(&names, name);
     let Some(violation_class) = find(&cfg.violation_class_name) else {
-        println!(
-            "[ls-analyzer] PPE 违规类 {} 不在类表 {:?}",
+        let msg = format!(
+            "PPE 违规类 {} 不在类表 {:?}",
             cfg.violation_class_name, names
         );
-        return None;
+        println!("[ls-analyzer] {msg}");
+        return Err(msg);
     };
     let wearing_classes: Vec<usize> = cfg
         .wearing_class_names
@@ -763,11 +806,12 @@ pub fn make_ppe_runner_cv(
         .filter_map(|n| find(n))
         .collect();
     if wearing_classes.is_empty() {
-        println!(
-            "[ls-analyzer] PPE 穿戴类 {:?} 不在类表 {:?}",
+        let msg = format!(
+            "PPE 穿戴类 {:?} 不在类表 {:?}",
             cfg.wearing_class_names, names
         );
-        return None;
+        println!("[ls-analyzer] {msg}");
+        return Err(msg);
     }
     match YoloModel::load_cv(
         &cfg.model_path,
@@ -783,8 +827,8 @@ pub fn make_ppe_runner_cv(
     ) {
         Ok(mut model) => {
             model.use_output_format(cfg.output_format);
-            let coat_confirmation = cfg.coat_confirmation.as_ref().map(|path| {
-                let model = YoloModel::load_cv(
+            let coat_confirmation = match cfg.coat_confirmation.as_ref() {
+                Some(path) => match YoloModel::load_cv(
                     path,
                     640,
                     COAT_CONFIRMATION_CONF,
@@ -792,17 +836,16 @@ pub fn make_ppe_runner_cv(
                     0.0,
                     cfg.use_gpu,
                     vulkan,
-                )
-                .map(|mut model| {
-                    model.use_output_format(Some(OutputFormat::Yolo));
-                    model
-                })
-                .map_err(|error| {
-                    println!("[ls-analyzer] 白大褂复核模型不可用，穿戴状态保留未知: {error}");
-                })
-                .ok();
-                CoatConfirmation { model }
-            });
+                ) {
+                    Ok(model) => Some(CoatConfirmation { model }),
+                    Err(error) => {
+                        let msg = format!("白大褂复核模型加载失败: {error}");
+                        println!("[ls-analyzer] {msg}");
+                        return Err(msg);
+                    }
+                },
+                None => None,
+            };
             let close_mask = cfg.close_mask.as_ref().and_then(|assets| {
                 match FaceMaskModel::load(&assets.detector, &assets.classifier, cfg.use_gpu) {
                     Ok(model) => Some(model),
@@ -816,7 +859,7 @@ pub fn make_ppe_runner_cv(
                 "[ls-analyzer] PPE 模型已加载: {}（违规类={violation_class} 穿戴类={wearing_classes:?}）",
                 cfg.model_path.display()
             );
-            Some(Box::new(YoloPpeRunner {
+            Ok(Box::new(YoloPpeRunner {
                 model,
                 violation_class,
                 accessory_classes: [
@@ -832,12 +875,14 @@ pub fn make_ppe_runner_cv(
                 clahe_enabled: cfg.clahe_enabled,
                 close_mask,
                 coat_confirmation,
+                crop_buffer: Vec::new(),
                 timings: PpeTimings::default(),
+                last_error: None,
             }))
         }
         Err(e) => {
-            println!("[ls-analyzer] PPE 模型加载失败（仅人员检测）: {e}");
-            None
+            println!("[ls-analyzer] PPE 模型加载失败: {e}");
+            Err(e)
         }
     }
 }
@@ -882,7 +927,8 @@ mod tests {
     fn person_crop_ignores_coat_boxes_from_padding_and_neighbor() {
         let people = [[100.0, 80.0, 180.0, 240.0], [166.0, 80.0, 240.0, 240.0]];
         let pixels = vec![0; 320 * 300 * 3];
-        let crop = crop_bgr_roi(&pixels, 320, 300, people[0]).unwrap();
+        let mut buffer = Vec::new();
+        let crop = crop_bgr_roi(&pixels, 320, 300, people[0], &mut buffer).unwrap();
         assert_eq!(crop.origin, [88.0, 56.0]);
         let own_coat = [32.0, 54.0, 66.0, 130.0];
         let neighbor_coat = [90.0, 54.0, 103.0, 130.0];
@@ -892,6 +938,33 @@ mod tests {
         assert_eq!(crop_coat_gap(neighbor_coat, crop.origin, &people, 0), None);
         assert_eq!(crop_coat_gap(shared_coat, crop.origin, &people, 0), None);
         assert_eq!(crop_coat_gap(above_person, crop.origin, &people, 0), None);
+    }
+
+    #[test]
+    fn person_crop_reuses_buffer_without_carrying_pixels_between_people() {
+        let (w, h) = (160, 112);
+        let source = (0..w * h * 3)
+            .map(|index| ((index * 97) % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut buffer = Vec::new();
+        let first = crop_bgr_roi(&source, w, h, [20.0, 20.0, 118.0, 90.0], &mut buffer).unwrap();
+        assert_eq!(first.origin, [5.0, 9.0]);
+        assert_eq!((first.width, first.height), (128, 92));
+        let allocation = first.bgr.as_ptr();
+        first.bgr.fill(0);
+
+        let second = crop_bgr_roi(&source, w, h, [120.0, 76.0, 160.0, 112.0], &mut buffer).unwrap();
+        assert_eq!(second.origin, [114.0, 70.0]);
+        assert_eq!((second.width, second.height), (46, 42));
+        assert_eq!(second.bgr.as_ptr(), allocation);
+        assert_eq!(second.bgr.len(), 46 * 42 * 3);
+        for row in 0..42 {
+            let start = ((70 + row) * w as usize + 114) * 3;
+            assert_eq!(
+                &second.bgr[row * 46 * 3..(row + 1) * 46 * 3],
+                &source[start..start + 46 * 3]
+            );
+        }
     }
 
     #[test]
@@ -967,5 +1040,186 @@ mod tests {
         assert_eq!(got[0], ("no_gloves".into(), "no_gloves".into()));
         assert_eq!(got[1], ("no_goggles".into(), "no_goggles".into()));
         assert_eq!(got[2], ("no_mask".into(), "no_mask".into()));
+    }
+
+    #[test]
+    fn roi_refinement_failure_reports_last_error_and_avoids_unknown_pollution() {
+        use crate::pipeline::{CameraPipeline, CameraSpec, PersonDetection};
+        use ls_infer::yolo::InferBackend;
+        use std::collections::HashMap;
+
+        struct FailOnRoi {
+            calls: usize,
+        }
+        impl InferBackend for FailOnRoi {
+            fn run(
+                &mut self,
+                _: Vec<f32>,
+                _: u32,
+                _: u32,
+            ) -> Result<(Vec<usize>, Vec<f32>), String> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    // 整帧无检出（2 类分数均为 0）以触发小人框 ROI 二次精检
+                    Ok((vec![1, 1, 6], vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+                } else {
+                    Err("injected roi inference failure".into())
+                }
+            }
+        }
+
+        let runner = YoloPpeRunner {
+            model: YoloModel::from_backend(
+                Box::new(FailOnRoi { calls: 0 }),
+                OutputFormat::YoloXyxy,
+                0.30,
+                0.50,
+            ),
+            violation_class: 0,
+            wearing_classes: vec![1],
+            mask_classes: None,
+            accessory_classes: [None, None],
+            violation_conf: 0.30,
+            wearing_conf: 0.20,
+            clahe_enabled: false,
+            close_mask: None,
+            coat_confirmation: None,
+            crop_buffer: Vec::new(),
+            timings: PpeTimings::default(),
+            last_error: None,
+        };
+        let mut pipe = CameraPipeline::new(
+            CameraSpec {
+                id: 1,
+                name: "cam".into(),
+                source: "x.mp4".into(),
+                type_: "file".into(),
+                analysis_fps: 5.0,
+                file_loop: false,
+            },
+            vec![],
+            vec![],
+            HashMap::new(),
+            1,
+            1,
+        );
+        pipe.set_ppe(Some(Box::new(runner)));
+        let frame = vec![100u8; 640 * 640 * 3];
+        let dets = [PersonDetection {
+            box_: [100.0, 80.0, 180.0, 240.0],
+            score: 0.9,
+            ppe: PpeStatus::Unknown,
+            native_track_id: None,
+        }];
+        let _ = pipe.process_with_ppe_sample(
+            &dets,
+            "2026-12-07T10:00:00",
+            Some((&frame, 640, 640)),
+            true,
+        );
+        assert!(
+            pipe.last_ppe_error()
+                .is_some_and(|e| e.contains("injected roi inference failure")),
+            "expected roi error, got {:?}",
+            pipe.last_ppe_error()
+        );
+        assert!(!pipe.last_ppe_executed());
+        assert_eq!(pipe.last_ppe_sample().unknown, 0);
+    }
+
+    #[test]
+    fn coat_confirmation_inference_failure_reports_last_error_and_avoids_unknown_pollution() {
+        use crate::pipeline::{CameraPipeline, CameraSpec, PersonDetection};
+        use ls_infer::yolo::InferBackend;
+        use std::collections::HashMap;
+
+        struct WearingMain;
+        impl InferBackend for WearingMain {
+            fn run(
+                &mut self,
+                _: Vec<f32>,
+                _: u32,
+                _: u32,
+            ) -> Result<(Vec<usize>, Vec<f32>), String> {
+                // class 1 (wearing) 命中人框躯干，触发 coat_confirmation 复核
+                Ok((vec![1, 1, 6], vec![105.0, 100.0, 175.0, 230.0, 0.9, 1.0]))
+            }
+        }
+        struct FailingConfirm;
+        impl InferBackend for FailingConfirm {
+            fn run(
+                &mut self,
+                _: Vec<f32>,
+                _: u32,
+                _: u32,
+            ) -> Result<(Vec<usize>, Vec<f32>), String> {
+                Err("injected coat confirm gpu error".into())
+            }
+        }
+
+        let runner = YoloPpeRunner {
+            model: YoloModel::from_backend(
+                Box::new(WearingMain),
+                OutputFormat::YoloXyxy,
+                0.30,
+                0.50,
+            ),
+            violation_class: 0,
+            wearing_classes: vec![1],
+            mask_classes: None,
+            accessory_classes: [None, None],
+            violation_conf: 0.30,
+            wearing_conf: 0.20,
+            clahe_enabled: false,
+            close_mask: None,
+            coat_confirmation: Some(CoatConfirmation {
+                model: YoloModel::from_backend(
+                    Box::new(FailingConfirm),
+                    OutputFormat::YoloXyxy,
+                    COAT_CONFIRMATION_CONF,
+                    0.50,
+                ),
+            }),
+            crop_buffer: Vec::new(),
+            timings: PpeTimings::default(),
+            last_error: None,
+        };
+        let mut pipe = CameraPipeline::new(
+            CameraSpec {
+                id: 1,
+                name: "cam".into(),
+                source: "x.mp4".into(),
+                type_: "file".into(),
+                analysis_fps: 5.0,
+                file_loop: false,
+            },
+            vec![],
+            vec![],
+            HashMap::new(),
+            1,
+            1,
+        );
+        pipe.set_ppe(Some(Box::new(runner)));
+        let frame = vec![100u8; 640 * 640 * 3];
+        let dets = [PersonDetection {
+            box_: [100.0, 80.0, 180.0, 240.0],
+            score: 0.9,
+            ppe: PpeStatus::Unknown,
+            native_track_id: None,
+        }];
+        let _ = pipe.process_with_ppe_sample(
+            &dets,
+            "2026-12-07T10:00:00",
+            Some((&frame, 640, 640)),
+            true,
+        );
+        assert!(
+            pipe.last_ppe_error()
+                .is_some_and(|e| e.contains("injected coat confirm gpu error")),
+            "expected coat confirm error, got {:?}",
+            pipe.last_ppe_error()
+        );
+        assert!(!pipe.last_ppe_executed());
+        assert_eq!(pipe.last_ppe_sample().unknown, 0);
     }
 }

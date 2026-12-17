@@ -1,7 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import Dashboard from '../src/views/Dashboard.vue'
-import { adminToken } from '../src/api'
 
 function mockSystem(cameras) {
   const fetch = vi.fn(async url => {
@@ -15,10 +14,8 @@ function mockSystem(cameras) {
 }
 
 enableAutoUnmount(afterEach)
-beforeEach(() => adminToken.set('adm'))
 afterEach(() => {
   vi.unstubAllGlobals()
-  adminToken.set('')
 })
 
 describe('首页监控状态与更新入口', () => {
@@ -61,5 +58,36 @@ describe('首页监控状态与更新入口', () => {
     expect(link.attributes('href')).toBe('https://github.com/windyxyz/LabSentinel/releases/latest')
     expect(link.attributes('rel')).toBe('noopener noreferrer')
     expect(fetch.mock.calls.some(([url]) => url.includes('/update/check'))).toBe(false)
+  })
+
+  it('GPU 暂停摄像头单独计数不误算为离线，并提供处理入口', async () => {
+    mockSystem([
+      { id: 1, type: 'rtsp', status: 'running' },
+      { id: 2, type: 'rtsp', status: 'gpu_paused' },
+    ])
+    const view = mount(Dashboard)
+    await flushPromises()
+    const card = view.get('.monitor-card')
+    expect(card.get('.stat-detail').text()).toContain('0 路离线')
+    expect(card.get('.stat-detail').text()).toContain('1 路 GPU 暂停')
+    const hrefs = card.findAll('a').map(a => a.attributes('href'))
+    expect(hrefs).toContain('#/sources/cams?status=gpu_paused')
+    expect(hrefs).toContain('#/settings/detect')
+  })
+
+  it('点击实时事件行安全跳转至事件页不抛错', async () => {
+    const { useAppState } = await import('../src/composables/useAppState')
+    const state = useAppState()
+    state.liveEvents.value = [{ id: 99, ts: '2026-12-16T10:00:00', camera_id: 1, type: 'enter', level: 2, detail: '测试' }]
+    mockSystem([])
+    const view = mount(Dashboard)
+    try {
+      await flushPromises()
+      await view.get('tbody tr').trigger('click')
+      expect(window.location.hash).toBe('#/events')
+    } finally {
+      state.liveEvents.value = []
+      window.location.hash = ''
+    }
   })
 })

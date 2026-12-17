@@ -1,19 +1,65 @@
-# ---- 环境与密钥（零入库）----
+# ---- 环境、凭据、密钥与证书（零入库）----
 .env
+.env.*
+!.env.example
 *.env.local
+network.env
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.cer
+*.jks
+*.kdbx
+*.secret
+*.token
+minisign.key
+*.minisign.key
+*credentials*.json
+service-account*.json
+.fernet*
 
-# ---- 运行数据（事件库/截图/视频/标注池）----
+# ---- 运行日志、崩溃转储与诊断包 ----
+*.log
+*.log.*
+crash.log*
+update*.log*
+updater*.log*
+config_diag.log*
+logs/
+*.dmp
+*.mdmp
+*diagnostics*.zip
+
+# ---- 运行数据、本地库、备份、槽位与缓存 ----
+data/
 .data/
+backups/
+versions/
+models/slots/
+ort-graph-cache/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite3-*
 
-# ---- 模型与权重（不随库分发，见 NOTICE）----
+# ---- 模型与权重（仅正式随包权重入库，训练/实验/量化残件不入库，见 NOTICE）----
 models/*.onnx
 models/*.pt
 models/*.classes.txt
-# 2026-11-21：实验服模型随发行包分发（用户决策；CC BY 4.0 署名见 NOTICE）——
-# 实验服专项权重与复核模型入库，CI 可按锁文件校验后直接打包。
+# 随仓随包分发的 8 个正式资产（与 scripts/prepare_rust_assets.py PORTABLE_MODEL_ASSETS 及 assets.lock.json 一致；
+# 其余 *.pt、*_v1.*、*_xint8*.onnx、calib/、out_s*/、data/、slots/ 仍严格忽略）：
+!models/yolo11n.onnx
 !models/yolo11n_ppe.onnx
 !models/yolo11n_ppe.classes.txt
 !models/labcoat-confirm.onnx
+!models/face_detection_yunet_2023mar.onnx
+!models/mask_detector.onnx
+!models/yolo26n-pose.onnx
+!models/yolo26n.onnx
 models/calib/
 models/out_s*/
 models/data/
@@ -33,6 +79,7 @@ Resources/旧开发环境/
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
 .venv/
 venv/
 
@@ -42,13 +89,19 @@ web/dist/
 
 # ---- 临时与工具产物 ----
 .mimosa/
+.work/
 .zcode/
-*.log
+ls-target*/
+.DS_Store
+desktop.ini
 Thumbs.db
+*.tmp
+*.bak
+*.orig
 
 # ---- 部署生成物（Resources/dist 里是分发包）----
 tools/node/
-# go2rtc.yaml 由服务端/deploy.py 按本机路径生成
+# go2rtc.yaml 由服务端按本机路径生成
 tools/go2rtc.yaml
 
 # ---- 二进制组件（可再下载，见 NOTICE 与部署指南；不入库）----

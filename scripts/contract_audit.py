@@ -37,9 +37,6 @@ def parse_backend_routes() -> set[tuple[str, str]]:
     routes: set[tuple[str, str]] = set()
     for m, p in re.findall(r'\(\s*"(GET|POST|PUT|PATCH|DELETE)"\s*,\s*"([^"]+)"\s*\)', text):
         routes.add((m.upper(), norm_path(p)))
-    # Also allow parameterized dynamic plugin action route: /api/plugins/:pid/:action
-    if ("POST", "/api/plugins/{param}/enable") in routes:
-        routes.add(("POST", "/api/plugins/{param}/{param}"))
     return routes
 
 

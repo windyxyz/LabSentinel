@@ -1,6 +1,6 @@
 # 依赖漏洞书面豁免（Q-13 / T-409）
 
-> 规则（Q-13，见 docs/plan/78-review-round2-plan-2026-11-07.md §10）：生产依赖出现 High/Critical → 阻断发布，7 天内升级修复；
+> 规则：生产依赖出现 High/Critical → 阻断发布，7 天内升级修复；
 > 无法按期修复时**必须**在本文件写书面豁免（理由、受影响路径、到期日）。
 > 开发依赖 High/Critical 30 天内处理，不阻断发布。
 > 每周定时审计见 `.github/workflows/security-weekly.yml`（失败自动开 issue）。
@@ -11,8 +11,9 @@
 |---|---|---|---|---|---|---|---|
 | （示例，勿留作真实豁免） | — | — | 无 | 无 | — | — | — |
 
-> 当前无登记豁免。新增一行即视为"书面豁免生效"，`scripts/release_check.py`
-> 的 `check_t409` 会校验必填列与到期日（过期豁免按 FAIL 处理）。
+> 当前无登记豁免。新增一行即视为“书面豁免生效”；Rust 侧对应公告须同步在
+> `engine-rs/deny.toml` 与 `.github/workflows/rust.yml` 登记豁免理由，Web 侧由
+> `.github/workflows/tests.yml` 的 `npm audit` 守卫，到期前须复核升级或续期。
 
 ## 模板
 

@@ -8,7 +8,7 @@ function mockFetch(responses) {
     const key = `${opts.method || 'GET'} ${url.split('?')[0]}`
     const body = responses[key]
     if (body === undefined) return Promise.resolve({ ok: false, status: 404, json: async () => ({}) })
-    return Promise.resolve({ ok: true, status: 200, json: async () => body })
+    return Promise.resolve({ ok: true, status: 200, headers: new Headers(), json: async () => body })
   })
   vi.stubGlobal('fetch', fn)
   return fn
@@ -28,7 +28,6 @@ function key(k, extra = {}) {
 
 const baseResponses = () => ({
   'GET /api/events': ROWS,
-  'GET /api/events/count': { count: 3 },
   'GET /api/cameras': [],
   'GET /api/events/timeline': { days: [] },
 })
@@ -52,6 +51,30 @@ describe('Events.vue 键盘快审（LS-052）', () => {
       expect(document.querySelector('.drawer-snap')?.getAttribute('src')).toContain('/api/events/1/snapshot')
     } finally {
       delete document.startViewTransition
+      w.unmount()
+    }
+  })
+
+  it('shows the canonical VLM review reason in the event list and drawer', async () => {
+    const response = baseResponses()
+    response['GET /api/events'] = [{
+      ...ROWS[0],
+      ai_verdict: 'likely_false',
+      vlm_model: 'fixture-vision',
+      vlm_verdict: { verdict: 'likely_false', reason: '画面里没有对应动作', confidence: 0.8 },
+    }]
+    mockFetch(response)
+    const w = mount(Events)
+    try {
+      await flushPromises()
+      const badge = w.get('.events-table tbody .ai-warn')
+      const title = badge.attributes('title')
+      expect(title).toContain('画面里没有对应动作')
+      expect(title).toContain('fixture-vision')
+      await w.get('.events-table tbody tr').trigger('click')
+      await flushPromises()
+      expect(document.querySelector('.drawer .ai-warn')?.getAttribute('title')).toBe(title)
+    } finally {
       w.unmount()
     }
   })

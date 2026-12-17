@@ -3,9 +3,8 @@
 // 2026-11-12 batch A split. Unused items in this superset `use` are cleaned by cargo fix.
 use crate::discovery;
 use crate::state::Shared;
-use crate::url;
 use crate::util::*;
-use axum::extract::{Path as AxPath, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use serde_json::{json, Value};
@@ -35,81 +34,77 @@ pub(crate) async fn health_ready(State(st): State<Shared>) -> Response {
     }
 }
 
-pub(crate) async fn system(State(st): State<Shared>) -> Json<Value> {
-    let s = match ls_store::Store::open(&st.db_path) {
-        Ok(s) => s,
-        Err(_) => return Json(json!({"status": "error"})),
-    };
-    let cams = s.cameras().unwrap_or_default();
-    let outages = s.camera_outages().unwrap_or_default();
-    let _total = s.count_events().unwrap_or(0);
-    // RA2：system 契约补齐（today_counts/unhandled_today/alerts，SQL 口径对齐
-    // Python store.today_event_counts/count_events_today_handled/delivery_counts）
-    let today = s.today_event_counts().unwrap_or_default();
-    let today_iso = ls_core::time::local_today_iso();
-    let unhandled = s
-        .events_query_count(&ls_store::EventsFilter {
-            status: Some("new"),
-            category: Some("alert"),
-            start_ts: Some(&today_iso),
-            end_ts: Some(&today_iso),
-            ..Default::default()
-        })
-        .unwrap_or(0);
-    let (pending, failed, ok) = s.delivery_counts().unwrap_or((0, 0, 0));
-    let mut today_counts = std::collections::BTreeMap::new();
-    for (lv, n) in &today {
-        today_counts.insert(lv.to_string(), n);
-    }
-    // UX（2026-11-21）：推理设备——providers 如实反映设置偏好（dml=DX12 统一
-    // 层：N/A/Intel 卡与核显；实际生效设备以 worker 日志为准，DML 失败回落 CPU）
-    let (providers, gpu_pref, gpu_active) = {
-        let ep = crate::detect::runtime_ep_pref(&s);
-        let arr = match crate::detect::runtime_backend(&s).as_str() {
-            "auto_vulkan" | "vulkan" => {
-                json!(["Vulkan", "DmlExecutionProvider", "CPUExecutionProvider"])
-            }
-            "dml" => json!(["DmlExecutionProvider", "CPUExecutionProvider"]),
-            _ => json!(["CPUExecutionProvider"]),
+pub(crate) async fn system(State(st): State<Shared>) -> Response {
+    with_read_store(&st, |s| {
+        let cams = s.cameras().unwrap_or_default();
+        let outages = s.camera_outages().unwrap_or_default();
+        let today = s.today_event_counts().unwrap_or_default();
+        let today_iso = ls_core::time::local_today_iso();
+        let unhandled = s
+            .events_query_count(&ls_store::EventsFilter {
+                status: Some("new"),
+                category: Some("alert"),
+                start_ts: Some(&today_iso),
+                end_ts: Some(&today_iso),
+                ..Default::default()
+            })
+            .unwrap_or(0);
+        let (pending, failed, ok) = s.delivery_counts().unwrap_or((0, 0, 0));
+        let mut today_counts = std::collections::BTreeMap::new();
+        for (lv, n) in &today {
+            today_counts.insert(lv.to_string(), *n);
+        }
+        let (providers, gpu_pref, gpu_active) = {
+            let ep = crate::detect::runtime_ep_pref(s);
+            let arr = match crate::detect::runtime_backend(s).as_str() {
+                "auto_vulkan" | "vulkan" => {
+                    json!(["Vulkan", "DmlExecutionProvider", "CPUExecutionProvider"])
+                }
+                "dml" => json!(["DmlExecutionProvider", "CPUExecutionProvider"]),
+                _ => json!(["CPUExecutionProvider"]),
+            };
+            let active = ls_infer::yolo::ep_used();
+            (arr, ep, active)
         };
-        // 实际生效（模型加载后实时覆盖更新；None=尚无相机启动过）
-        let active = ls_infer::yolo::ep_used();
-        (arr, ep, active)
-    };
-    // UX2：检测模式与 cascade 用量（仪表盘卡片/设置横幅共用数据源）
-    let detect = {
-        let dcfg = crate::detect::DetectCfg::load(&s, std::path::Path::new(&st.data_dir));
-        let u = crate::detect::usage_today(&s, &dcfg);
-        json!({"mode": dcfg.mode,
-               "usage": {"count": u.count, "budget": u.budget,
-                         "exhausted": u.exhausted()}})
-    };
-    // LS-050：Motion Gate 跳过帧统计（总帧/跳过帧/比例）
-    let (motion_total, motion_skipped) = st.workers.motion_stats();
-    Json(json!({
-        "version": st.version,
-        "schema_version": s.schema_version().unwrap_or(0),
-        "backend": "rust",
-        "perf": {"motion": {"total_frames": motion_total, "skipped_frames": motion_skipped,
-                 "skip_ratio": if motion_total > 0 { motion_skipped as f64 / motion_total as f64 } else { 0.0 }},
-                 "analysis": st.workers.performance_summary()},
-        "cameras": cams.iter().map(|c| {
-            let (age, last_frame, reconnects) = super::cameras::capture_health(&st, c.id);
-            json!({"id": c.id, "name": c.name, "status": c.status, "type": c.type_,
-                "offline_since": outages.get(&c.id), "last_frame_at": last_frame,
-                "frame_age_s": age, "reconnect_count": reconnects})
-        }).collect::<Vec<_>>(),
-        "today_counts": today_counts,
-        "unhandled_today": unhandled,
-        "alerts": {"pending": pending, "failed": failed, "ok": ok},
-        "components": {"engine": {"state": if cams.iter().any(|c| c.status == "running") { "running" } else { "idle" }},
-            "go2rtc": {"ok": st.go2rtc.status()["running"].as_bool().unwrap_or(false)}},
-        "config_issues": {"fail": 0, "warn": 0, "source_issues": []},
-        "detect": detect,
-        "providers": providers,
-        "gpu_pref": gpu_pref,
-        "gpu_active": gpu_active,
-    }))
+        let detect = {
+            let dcfg = crate::detect::DetectCfg::load(s, std::path::Path::new(&st.data_dir));
+            let u = crate::detect::usage_today(s, &dcfg);
+            json!({"mode": dcfg.mode,
+                   "usage": {"count": u.count, "budget": u.budget,
+                             "exhausted": u.exhausted()}})
+        };
+        let (motion_total, motion_skipped) = st.workers.motion_stats();
+        let adapters = crate::gpu_enum::adapters();
+        let hardware_validation =
+            crate::detect::hardware_validation_status(s, &st.version, &adapters);
+        let slow_inference = st.workers.slow_inference_status();
+        Ok(Json(json!({
+            "version": st.version,
+            "schema_version": s.schema_version().unwrap_or(0),
+            "backend": "rust",
+            "perf": {"motion": {"total_frames": motion_total, "skipped_frames": motion_skipped,
+                     "skip_ratio": if motion_total > 0 { motion_skipped as f64 / motion_total as f64 } else { 0.0 }},
+                     "analysis": st.workers.performance_summary()},
+            "cameras": cams.iter().map(|c| {
+                let (age, last_frame, reconnects) = super::cameras::capture_health(&st, c.id);
+                json!({"id": c.id, "name": c.name, "status": c.status, "type": c.type_,
+                    "offline_since": outages.get(&c.id), "last_frame_at": last_frame,
+                    "frame_age_s": age, "reconnect_count": reconnects})
+            }).collect::<Vec<_>>(),
+            "today_counts": today_counts,
+            "unhandled_today": unhandled,
+            "alerts": {"pending": pending, "failed": failed, "ok": ok},
+            "components": {"engine": {"state": if cams.iter().any(|c| c.status == "running") { "running" } else { "idle" }},
+                "go2rtc": {"ok": st.go2rtc.status()["running"].as_bool().unwrap_or(false)}},
+            "config_issues": {"fail": 0, "warn": 0, "source_issues": []},
+            "detect": detect,
+            "providers": providers,
+            "gpu_pref": gpu_pref,
+            "gpu_active": gpu_active,
+            "hardware_validation": hardware_validation,
+            "slow_inference": slow_inference,
+        })))
+    })
 }
 
 /// LS-051：go2rtc 进程状态 / 一键开关。
@@ -198,47 +193,50 @@ pub(crate) async fn reports_schedule_put(
 
 /// POST /api/reports/send-now——立即汇总今日并推送（测试日报配置）。
 pub(crate) async fn reports_send_now(State(st): State<Shared>) -> Response {
-    let Ok(store) = ls_store::Store::open(&st.db_path) else {
-        return server_err();
-    };
-    let today = ls_core::time::local_today_iso();
-    let Ok(summary) =
-        store.report_summary(&format!("{today}T00:00:00"), &format!("{today}T23:59:59"))
-    else {
-        return server_err();
-    };
-    let names: std::collections::HashMap<i64, String> = store
-        .cameras()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| (c.id, c.name))
-        .collect();
-    let compliance = store
-        .compliance_counts(&today, &today, None, None)
-        .unwrap_or_default();
-    let text = ls_jobs::report_text(
-        "日报",
-        summary.total,
-        summary.violation,
-        summary.unhandled,
-        &summary.top,
-        &names,
-        &compliance,
-    );
-    let channels = st.jobs.alert_channels_snapshot();
-    let mut sent = 0;
-    let mut errors = Vec::new();
-    for (ch, cfg) in &channels {
-        let d = ls_dispatch::deliver_with_backoff(*ch, cfg, 2, &text, None, &[0, 0, 0]);
-        if d.ok {
-            sent += 1;
-        } else if let Some(e) = d.error {
-            errors.push(format!("{}: {e}", ch.name()));
+    tokio::task::spawn_blocking(move || {
+        let today = ls_core::time::local_today_iso();
+        let Ok((summary, names, compliance)) = st.pool.with_read(|store| {
+            let summary =
+                store.report_summary(&format!("{today}T00:00:00"), &format!("{today}T23:59:59"))?;
+            let names: std::collections::HashMap<i64, String> = store
+                .cameras()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.id, c.name))
+                .collect();
+            let compliance = store
+                .compliance_counts(&today, &today, None, None)
+                .unwrap_or_default();
+            Ok((summary, names, compliance))
+        }) else {
+            return server_err();
+        };
+        let text = ls_jobs::report_text(
+            "日报",
+            summary.total,
+            summary.violation,
+            summary.unhandled,
+            &summary.top,
+            &names,
+            &compliance,
+        );
+        let channels = st.jobs.alert_channels_snapshot();
+        let mut sent = 0;
+        let mut errors = Vec::new();
+        for (ch, cfg) in &channels {
+            let d = ls_dispatch::deliver_with_backoff(*ch, cfg, 2, &text, None, &[0, 0, 0]);
+            if d.ok {
+                sent += 1;
+            } else if let Some(e) = d.error {
+                errors.push(format!("{}: {e}", ch.name()));
+            }
         }
-    }
-    Json(json!({"ok": sent > 0 || channels.is_empty(), "sent": sent,
-                "channels": channels.len(), "errors": errors, "text": text}))
-    .into_response()
+        Json(json!({"ok": sent > 0 || channels.is_empty(), "sent": sent,
+                    "channels": channels.len(), "errors": errors, "text": text}))
+        .into_response()
+    })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
 pub(crate) async fn network_get(State(st): State<Shared>) -> Response {
@@ -250,9 +248,6 @@ pub(crate) async fn network_get(State(st): State<Shared>) -> Response {
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(8000);
     let trusted = get("LS_TRUSTED_HOSTS").unwrap_or_default();
-    let token_set = crate::envfile::get_key(&content, "LS_ADMIN_TOKEN")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(!st.admin_token.is_empty());
     #[cfg(windows)]
     let managed_by_scm = crate::service::active();
     #[cfg(not(windows))]
@@ -261,15 +256,14 @@ pub(crate) async fn network_get(State(st): State<Shared>) -> Response {
         "lan": !crate::is_loopback_host(&host),
         "host": host, "port": port,
         "trusted_hosts": trusted,
-        "read_protected": managed_by_scm || crate::envfile::get_key(&content, "LS_AUTH_READ_PROTECTED").map_or(st.read_protected, |v| v == "1" || v.eq_ignore_ascii_case("true")),
-        "read_protected_required": managed_by_scm,
-        "admin_token_set": token_set,
+        "managed_by_scm": managed_by_scm,
+        "remote_enabled": st.remote.is_enabled(),
         "env_path": path.to_string_lossy(),
     }))
     .into_response()
 }
 
-/// PUT /api/system/network——写 .env（保留旧键/注释），lan=true 强制要求非空令牌。
+/// PUT /api/system/network——写 .env（保留旧键/注释）；远程访问令牌由 /api/remote/config 轻量管理。
 pub(crate) async fn network_put(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
     static NET_CONFIG: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = NET_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
@@ -281,50 +275,6 @@ pub(crate) async fn network_put(State(st): State<Shared>, Json(body): Json<Value
         if !(1..=65535).contains(&p) {
             return detail_err(StatusCode::UNPROCESSABLE_ENTITY, "端口必须在 1~65535")
                 .into_response();
-        }
-    }
-    let mut token = body
-        .get("admin_token")
-        .and_then(|v| v.as_str())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
-    if body
-        .get("generate_token")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        token = Some(crate::envfile::random_token());
-    }
-    let existing_token = crate::envfile::get_key(&content, "LS_ADMIN_TOKEN")
-        .unwrap_or_else(|| st.admin_token.clone())
-        .trim()
-        .to_string();
-    let read_protected = body.get("read_protected").and_then(Value::as_bool);
-    #[cfg(windows)]
-    if crate::service::active() && read_protected == Some(false) {
-        return detail_err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Windows 服务始终开启读取保护",
-        )
-        .into_response();
-    }
-    if (lan == Some(true) || read_protected == Some(true))
-        && token.is_none()
-        && existing_token.is_empty()
-    {
-        return detail_err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "开启局域网访问前必须设置管理令牌（可点「生成强随机令牌」）",
-        )
-        .into_response();
-    }
-    if let Some(t) = &token {
-        if t.len() < 16 || t.contains(['\n', '\r']) {
-            return detail_err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "管理令牌至少 16 字符且不含换行",
-            )
-            .into_response();
         }
     }
     if let Some(l) = lan {
@@ -341,16 +291,6 @@ pub(crate) async fn network_put(State(st): State<Shared>, Json(body): Json<Value
         }
         content = crate::envfile::set_key(&content, "LS_TRUSTED_HOSTS", t.trim());
     }
-    if let Some(read) = read_protected.or_else(|| (lan == Some(true)).then_some(true)) {
-        content = crate::envfile::set_key(
-            &content,
-            "LS_AUTH_READ_PROTECTED",
-            if read { "1" } else { "0" },
-        );
-    }
-    if let Some(t) = &token {
-        content = crate::envfile::set_key(&content, "LS_ADMIN_TOKEN", t);
-    }
     if let Err(e) = crate::envfile::write_env(&path, &content) {
         return detail_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -358,7 +298,7 @@ pub(crate) async fn network_put(State(st): State<Shared>, Json(body): Json<Value
         )
         .into_response();
     }
-    Json(json!({"ok": true, "token": token, "env_path": path.to_string_lossy()})).into_response()
+    Json(json!({"ok": true, "env_path": path.to_string_lossy()})).into_response()
 }
 
 /// POST /api/system/restart——拉起新进程后优雅退出旧进程（.env 已落盘）。
@@ -458,7 +398,11 @@ pub(crate) async fn autostart_get() -> Response {
             return Json(json!({"supported": true, "enabled": true, "managed_by_scm": true}))
                 .into_response();
         }
-        let enabled = reg_run(&["query", AUTOSTART_KEY, "/v", AUTOSTART_NAME]).is_ok();
+        let enabled = tokio::task::spawn_blocking(|| {
+            reg_run(&["query", AUTOSTART_KEY, "/v", AUTOSTART_NAME]).is_ok()
+        })
+        .await
+        .unwrap_or(false);
         Json(json!({"supported": true, "enabled": enabled})).into_response()
     }
     #[cfg(not(windows))]
@@ -478,26 +422,30 @@ pub(crate) async fn autostart_put(Json(body): Json<Value>) -> Response {
     };
     #[cfg(windows)]
     {
-        let res = if enabled {
-            let exe = std::env::current_exe()
-                .unwrap_or_else(|_| std::path::PathBuf::from("labsentinel-server.exe"));
-            let val = format!("\"{}\" --launch --tray", exe.display());
-            reg_run(&[
-                "add",
-                AUTOSTART_KEY,
-                "/v",
-                AUTOSTART_NAME,
-                "/t",
-                "REG_SZ",
-                "/d",
-                &val,
-                "/f",
-            ])
-        } else if reg_run(&["query", AUTOSTART_KEY, "/v", AUTOSTART_NAME]).is_ok() {
-            reg_run(&["delete", AUTOSTART_KEY, "/v", AUTOSTART_NAME, "/f"])
-        } else {
-            Ok(String::new())
-        };
+        let res = tokio::task::spawn_blocking(move || {
+            if enabled {
+                let exe = std::env::current_exe()
+                    .unwrap_or_else(|_| std::path::PathBuf::from("labsentinel-server.exe"));
+                let val = format!("\"{}\" --launch --tray", exe.display());
+                reg_run(&[
+                    "add",
+                    AUTOSTART_KEY,
+                    "/v",
+                    AUTOSTART_NAME,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &val,
+                    "/f",
+                ])
+            } else if reg_run(&["query", AUTOSTART_KEY, "/v", AUTOSTART_NAME]).is_ok() {
+                reg_run(&["delete", AUTOSTART_KEY, "/v", AUTOSTART_NAME, "/f"])
+            } else {
+                Ok(String::new())
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err("任务异常".into()));
         match res {
             Ok(_) => Json(json!({"supported": true, "enabled": enabled})).into_response(),
             Err(e) => detail_err(StatusCode::INTERNAL_SERVER_ERROR, &e).into_response(),
@@ -507,6 +455,26 @@ pub(crate) async fn autostart_put(Json(body): Json<Value>) -> Response {
     {
         let _ = enabled;
         Json(json!({"supported": false, "enabled": false})).into_response()
+    }
+}
+
+pub(crate) static PPE_SWAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static PERSON_SWAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn prune_old_model_slots(slots_root: &std::path::Path, prefix: &str, keep_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(slots_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p != keep_dir
+            && p.is_dir()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix))
+        {
+            let _ = std::fs::remove_dir_all(&p);
+        }
     }
 }
 
@@ -528,8 +496,8 @@ fn run_ppe_benchmark(st: &Shared, body: &Value) -> Response {
     if candidate.is_empty() {
         return detail_err(StatusCode::UNPROCESSABLE_ENTITY, "candidate_path 必填").into_response();
     }
-    // 安全校验：禁止 UNC / 网络路径（防 Windows SMB NTLM 泄漏），并限制在受信任模型目录内
-    if candidate.starts_with("\\\\") || candidate.starts_with("//") {
+    // 安全校验：禁止 UNC / 网络路径（防 Windows SMB NTLM 泄漏），放行本地 \\?\C:\... 并限制在受信任模型目录内
+    if crate::util::is_unc_path(&candidate) {
         return detail_err(StatusCode::FORBIDDEN, "禁止网络/UNC 候选模型路径").into_response();
     }
     let Ok(cand_path) = std::path::Path::new(&candidate).canonicalize() else {
@@ -568,6 +536,25 @@ fn run_ppe_benchmark(st: &Shared, body: &Value) -> Response {
     let Ok(store) = ls_store::Store::open(&st.db_path) else {
         return server_err();
     };
+    let dev = match st.compute.resolve_device(
+        &store,
+        "model_validate:ppe_benchmark",
+        "PPE 模型对比测试",
+        "model_validate",
+    ) {
+        Ok(d) => d,
+        Err(reason) => {
+            return crate::compute::gpu_paused_error("model_validate:ppe_benchmark", &reason);
+        }
+    };
+    let use_gpu = dev.use_gpu();
+    let _inflight_cpu = (!use_gpu).then(|| st.compute.enter_inflight_cpu());
+    if !use_gpu && !st.compute.allow_cpu_for("model_validate:ppe_benchmark") {
+        return crate::compute::gpu_paused_error(
+            "model_validate:ppe_benchmark",
+            "PPE 模型对比测试受限 CPU 授权已撤销，已暂停测试",
+        );
+    }
     let current = std::env::var("LS_PPE_MODEL")
         .ok()
         .filter(|v| !v.is_empty())
@@ -607,14 +594,13 @@ fn run_ppe_benchmark(st: &Shared, body: &Value) -> Response {
         }
         images.push((bgr, 640, 360));
     }
-    let use_gpu = store.setting_get("infer.use_gpu").ok().flatten().as_deref() != Some("0")
-        && std::env::var("LS_GPU").as_deref() != Ok("0");
     use ls_infer::yolo::OutputFormat;
     let current_format = store
         .setting_get("ppe.output_format")
         .ok()
         .flatten()
         .and_then(|format| OutputFormat::parse(&format).ok().flatten());
+    drop(store);
     let candidate_format = match body.get("candidate_format") {
         None => None,
         Some(value) => match value
@@ -630,6 +616,9 @@ fn run_ppe_benchmark(st: &Shared, body: &Value) -> Response {
         let classes = ls_analyzer::ppe::load_class_names(path);
         if classes.is_empty() {
             return Err("模型缺少配套 .classes.txt 类名表".into());
+        }
+        if !ls_analyzer::ppe::PpeConfig::default().supports_labels(&classes) {
+            return Err("PPE 类名表缺少必需的实验服违规/穿戴类别（no lab coat / lab coat）".into());
         }
         let specs: Vec<_> = (0..classes.len()).map(|index| (index, 0.25, 0.0)).collect();
         let mut model = ls_infer::yolo::YoloModel::load(path, 640, 0.25, 0.5, 0.0, None, use_gpu)?;
@@ -659,25 +648,83 @@ fn run_ppe_benchmark(st: &Shared, body: &Value) -> Response {
     };
     let current_res = run(std::path::Path::new(&current), current_format);
     let cand_res = run(&cand_path, candidate_format);
+    drop(_inflight_cpu);
+    if use_gpu {
+        for err in [current_res.as_ref().err(), cand_res.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            if !crate::compute::is_model_format_or_contract_error(err) {
+                let reason =
+                    format!("GPU 不可用或 PPE 对比测试初始化失败（未自动切换 CPU）：{err}");
+                st.compute.mark_paused(
+                    "model_validate:ppe_benchmark",
+                    "PPE 模型对比测试",
+                    "model_validate",
+                    &reason,
+                    None,
+                );
+                return crate::compute::gpu_paused_error("model_validate:ppe_benchmark", &reason);
+            }
+        }
+    }
     if body.get("activate").and_then(Value::as_bool) == Some(true) && cand_res.is_ok() {
+        let _swap = PPE_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var("LS_PPE_MODEL").is_ok_and(|p| !p.trim().is_empty()) {
             return detail_err(StatusCode::CONFLICT, "LS_PPE_MODEL 正在覆盖网页选择")
                 .into_response();
         }
-        if store
-            .settings_set(&[
-                ("ppe_model", &cand_path.to_string_lossy()),
-                (
-                    "ppe.output_format",
-                    candidate_format.map_or("auto", OutputFormat::as_str),
-                ),
-                ("ppe.enabled", "1"),
-            ])
+        let slots_root = std::path::Path::new(&st.data_dir)
+            .join("models")
+            .join("slots");
+        let slot_dir = slots_root.join(format!("ppe-{}", crate::util::uuid_like()));
+        if let Err(e) = std::fs::create_dir_all(&slot_dir) {
+            return detail_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("创建不可变模型槽位失败: {e}"),
+            )
+            .into_response();
+        }
+        let slot_onnx = slot_dir.join("model.onnx");
+        let slot_cls = slot_dir.join("model.classes.txt");
+        let src_cls = cand_path.with_extension("classes.txt");
+        if let Err(e) = std::fs::copy(&cand_path, &slot_onnx).and_then(|_| {
+            if src_cls.is_file() {
+                std::fs::copy(&src_cls, &slot_cls).map(|_| ())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing classes file",
+                ))
+            }
+        }) {
+            let _ = std::fs::remove_dir_all(&slot_dir);
+            return detail_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("复制模型与类名至槽位失败（已保留现有模型）: {e}"),
+            )
+            .into_response();
+        }
+        let slot_onnx_str = crate::util::strip_windows_verbatim(&slot_onnx);
+        if st
+            .pool
+            .with_write(|s| {
+                s.settings_set(&[
+                    ("ppe_model", slot_onnx_str.as_str()),
+                    (
+                        "ppe.output_format",
+                        candidate_format.map_or("auto", OutputFormat::as_str),
+                    ),
+                    ("ppe.enabled", "1"),
+                ])
+            })
             .is_err()
         {
+            let _ = std::fs::remove_dir_all(&slot_dir);
             return server_err();
         }
-        crate::worker::restart_all_running(st, &store);
+        crate::worker::restart_all_running_unlocked(st);
+        prune_old_model_slots(&slots_root, "ppe-", &slot_dir);
     }
     Json(json!({
         "ok": current_res.is_ok() && cand_res.is_ok(),
@@ -688,192 +735,156 @@ fn run_ppe_benchmark(st: &Shared, body: &Value) -> Response {
     .into_response()
 }
 
-// ---- LS-054：只读值守分享链接 + 一键脱敏诊断包 ----
+// ---- 一键脱敏诊断包 ----
 
-pub(crate) async fn share_links_list(State(st): State<Shared>) -> Response {
-    with_store(&st, |s| {
-        let now = ls_core::time::local_now_iso();
-        let rows = s.share_links()?;
-        Ok(Json(json!({
-            "links": rows.iter().map(|l| json!({
-                "id": l.id, "name": l.name, "ttl_hours": l.ttl_hours,
-                "created_ts": l.created_ts, "expires_ts": l.expires_ts,
-                "revoked": l.revoked, "expired": l.expires_ts <= now,
-            })).collect::<Vec<_>>(),
-        }))
-        .into_response())
-    })
-}
-
-pub(crate) async fn share_link_create(
-    State(st): State<Shared>,
-    Json(body): Json<Value>,
-) -> Response {
-    if (st.admin_token.is_empty() || !st.read_protected) && !st.access.lan_protected() {
-        return detail_err(
-            StatusCode::CONFLICT,
-            "生成分享链接前，请启用局域网访问密码，或同时配置管理令牌与读取保护",
-        )
-        .into_response();
-    }
-    let name = body
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("值守分享")
-        .trim()
-        .to_string();
-    let ttl = body.get("ttl_hours").and_then(|v| v.as_i64()).unwrap_or(24);
-    if !matches!(ttl, 24 | 168 | 720) {
-        return detail_err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "ttl_hours 仅支持 24/168/720",
-        )
-        .into_response();
-    }
-    let token = crate::envfile::random_token();
-    let hash = sha256_hex(token.as_bytes());
-    let created = ls_core::time::local_now_iso();
-    let expires = ls_core::time::format_iso(ls_core::time::local_offset_secs(ttl * 3600));
-    let out = with_store(&st, |s| {
-        let id = s.add_share_link(&name, &hash, ttl, &created, &expires)?;
-        // 复用 devices 读令牌体系：同一 hash 登记为只读设备，读保护下即可访问
-        s.add_device(&format!("分享:{name}"), "share", &hash)?;
-        Ok(Json(json!({
-            "ok": true, "id": id, "token": token,
-            "expires_ts": expires,
-            "url": format!("/#/wall?readonly_token={token}"),
-        }))
-        .into_response())
-    });
-    out
-}
-
-pub(crate) async fn share_link_delete(
-    State(st): State<Shared>,
-    AxPath(id): AxPath<i64>,
-) -> Response {
-    with_store(&st, |s| {
-        // 先取 hash 以便同步吊销设备令牌
-        let hash: Option<String> = s
-            .conn()
-            .query_row("SELECT token_hash FROM share_links WHERE id=?", [id], |r| {
-                r.get(0)
-            })
-            .ok();
-        let n = s.revoke_share_link(id)?;
-        if let Some(h) = hash {
-            if let Ok(Some(dev)) = s.device_by_hash(&h) {
-                let _ = s.revoke_device(dev.id);
-            }
-        }
-        if n > 0 {
-            Ok(Json(json!({"ok": true})).into_response())
-        } else {
-            Ok(detail_err(StatusCode::NOT_FOUND, "link not found").into_response())
-        }
-    })
-}
-
-/// GET /api/share-links/verify?token=…——前端只读链接进入前校验有效性。
-pub(crate) async fn share_link_verify(
-    State(st): State<Shared>,
-    Query(q): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    let token = q.get("token").map(|s| s.trim()).unwrap_or("");
-    if token.is_empty() {
-        return Json(json!({"valid": false})).into_response();
-    }
-    let hash = sha256_hex(token.as_bytes());
-    let valid = ls_store::Store::open(&st.db_path)
-        .ok()
-        .and_then(|s| {
-            s.share_link_valid(&hash, &ls_core::time::local_now_iso())
-                .ok()
-        })
-        .unwrap_or(false);
-    Json(json!({"valid": valid})).into_response()
-}
-
-/// GET /api/diagnostics/bundle.zip——脱敏诊断包（版本/系统/GPU/工具探测/配置摘要/近2天日志）。
+/// GET /api/diagnostics/bundle.zip——LS-011 升级版脱敏诊断包：
+/// 版本/物理 GPU 枚举/角色级推理设备/算力暂停与 CPU 限额快照/硬件验证指纹/性能 P50-P95 与慢推理健康态/
+/// 脱敏配置/最近 50 条失败投递摘要/近 2 天主日志/受限 crash.log（最多尾部 256 KiB）。
 pub(crate) async fn diagnostics_bundle(State(st): State<Shared>) -> Response {
-    let mut zip = crate::handlers::events::ZipWriter::new();
-    zip.add_file(
-        "version.txt",
-        format!("LabSentinel {}\n", st.version).as_bytes(),
-    );
-    let (providers, gpu_active) = (
-        json!(["DmlExecutionProvider", "CPUExecutionProvider"]),
-        ls_infer::yolo::ep_used(),
-    );
-    let ffmpeg = ls_core::bin::find("ffmpeg");
-    let go2rtc =
-        crate::go2rtc::Go2rtcSupervisor::resolve_bin(&crate::deploy::default_install_root());
-    let system = json!({
-        "version": st.version,
-        "os": std::env::consts::OS,
-        "arch": std::env::consts::ARCH,
-        "data_dir_set": !st.data_dir.is_empty(),
-        "providers": providers,
-        "gpu_active": gpu_active,
-        "ffmpeg": {"path_found": ffmpeg.is_file(), "file": ffmpeg.file_name().map(|s| s.to_string_lossy().to_string())},
-        "go2rtc": {"found": go2rtc.is_some()},
-        "go2rtc_running": st.go2rtc.status()["running"],
-    });
-    zip.add_file(
-        "system.json",
-        serde_json::to_string_pretty(&system)
-            .unwrap_or_default()
-            .as_bytes(),
-    );
-    // 配置摘要：敏感键一律 ***
-    if let Ok(s) = ls_store::Store::open(&st.db_path) {
-        let settings = s.settings_by_prefix("").unwrap_or_default();
-        let mut redacted = serde_json::Map::new();
-        for (k, v) in settings {
-            let value = match k.as_str() {
-                "go2rtc.enabled"
-                | "report.daily_enabled"
-                | "report.weekly_enabled"
-                | "perf.motion_gate_enabled"
-                | "perf.motion_event_recording"
-                | "ppe.enabled" => Some(matches!(v.as_str(), "1" | "true" | "on")),
-                _ => None,
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let mut add = |name: &str, data: &[u8]| {
+                if zip.start_file(name, opts).is_ok() {
+                    let _ = zip.write_all(data);
+                }
             };
-            if let Some(value) = value {
-                redacted.insert(k, json!(value));
+            add("version.txt", format!("LabSentinel {}\n", st.version).as_bytes());
+            let adapters = crate::gpu_enum::adapters();
+            let inference_devices = st.workers.inference_devices();
+            let compute = st.compute.status(&adapters);
+            let performance = st.workers.performance_summary();
+            let slow_inference = st.workers.slow_inference_status();
+            let (hardware_validation, redacted_cfg, failed_deliveries) = st
+                .pool
+                .with_read(|s| {
+                    let hw = crate::detect::hardware_validation_status(s, &st.version, &adapters);
+                    let mut redacted = serde_json::Map::new();
+                    if let Ok(settings) = s.settings_by_prefix("") {
+                        for (k, v) in settings {
+                            let value = match k.as_str() {
+                                "go2rtc.enabled"
+                                | "report.daily_enabled"
+                                | "report.weekly_enabled"
+                                | "perf.motion_gate_enabled"
+                                | "perf.motion_event_recording"
+                                | "ppe.enabled"
+                                | "ppe.coat_confirm_enabled" => {
+                                    Some(json!(matches!(v.as_str(), "1" | "true" | "on")))
+                                }
+                                "runtime.backend" | "detect.mode" | "ppe.output_format" => {
+                                    Some(json!(v))
+                                }
+                                _ => None,
+                            };
+                            if let Some(value) = value {
+                                redacted.insert(k, value);
+                            }
+                        }
+                    }
+                    let failed: Vec<Value> = s
+                        .deliveries(None, 200)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|d| d.status != "ok")
+                        .take(50)
+                        .map(|d| {
+                            let clean_err = d
+                                .last_error
+                                .as_deref()
+                                .map(crate::logger::redact_crash_text);
+                            json!({
+                                "id": d.id,
+                                "event_id": d.event_id,
+                                "channel": d.channel,
+                                "status": d.status,
+                                "attempts": d.attempts,
+                                "receipt_code": d.receipt_code,
+                                "latency_ms": d.latency_ms,
+                                "last_error": clean_err,
+                                "updated_ts": d.updated_ts,
+                            })
+                        })
+                        .collect();
+                    Ok((hw, Value::Object(redacted), failed))
+                })
+                .unwrap_or_else(|_| (Value::Null, json!({}), Vec::new()));
+            let ffmpeg = ls_core::bin::find("ffmpeg");
+            let go2rtc =
+                crate::go2rtc::Go2rtcSupervisor::resolve_bin(&crate::deploy::default_install_root());
+            let system = json!({
+                "version": st.version,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "data_dir_set": !st.data_dir.is_empty(),
+                "gpu_adapters": adapters,
+                "inference_devices": inference_devices,
+                "compute": compute,
+                "hardware_validation": hardware_validation,
+                "slow_inference": slow_inference,
+                "performance": performance,
+                "ffmpeg": {"path_found": ffmpeg.is_file(), "file": ffmpeg.file_name().map(|s| s.to_string_lossy().to_string())},
+                "go2rtc": {"found": go2rtc.is_some()},
+                "go2rtc_running": st.go2rtc.status()["running"],
+            });
+            add(
+                "system.json",
+                serde_json::to_string_pretty(&system)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            add(
+                "config.redacted.json",
+                serde_json::to_string_pretty(&redacted_cfg)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            add(
+                "failed_deliveries.redacted.json",
+                serde_json::to_string_pretty(&failed_deliveries)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            let logs_dir = std::path::Path::new(&st.data_dir).join("logs");
+            for days in 0..2 {
+                let date = ls_core::time::local_days_ago_date(days).replace('-', "");
+                let name = format!("server-{date}.log");
+                if let Some(path) = rooted_file(&logs_dir, std::path::Path::new(&name)) {
+                    if let Ok(raw) = std::fs::read_to_string(path) {
+                        let clean = redact_diagnostic_log(&raw);
+                        add(&format!("logs/{name}"), clean.as_bytes());
+                    }
+                }
             }
-        }
-        zip.add_file(
-            "config.redacted.json",
-            serde_json::to_string_pretty(&Value::Object(redacted))
-                .unwrap_or_default()
-                .as_bytes(),
-        );
-    }
-    // 近 2 天日志（按文件名日期倒序取 2 个）
-    let logs_dir = std::path::Path::new(&st.data_dir).join("logs");
-    for days in 0..2 {
-        let date = ls_core::time::local_days_ago_date(days).replace('-', "");
-        let name = format!("server-{date}.log");
-        if let Some(path) = rooted_file(&logs_dir, std::path::Path::new(&name)) {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                let clean = redact_diagnostic_log(&raw);
-                zip.add_file(&format!("logs/{name}"), clean.as_bytes());
+            if let Some(crash_tail) =
+                crate::logger::read_crash_tail(std::path::Path::new(&st.data_dir), 256 * 1024)
+            {
+                let clean_crash: String = crash_tail
+                    .lines()
+                    .map(|l| format!("{}\n", crate::logger::redact_crash_text(l)))
+                    .collect();
+                add("logs/crash.log", clean_crash.as_bytes());
             }
+            let _ = zip.finish();
         }
-    }
-    let bytes = zip.finish();
-    (
-        [
-            (header::CONTENT_TYPE, "application/zip"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"labsentinel-diagnostics.zip\"",
-            ),
-        ],
-        bytes,
-    )
-        .into_response()
+        (
+            [
+                (header::CONTENT_TYPE, "application/zip"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"labsentinel-diagnostics.zip\"",
+                ),
+            ],
+            cursor.into_inner(),
+        )
+            .into_response()
+    })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
 fn redact_diagnostic_log(raw: &str) -> String {
@@ -929,28 +940,7 @@ pub(crate) async fn metrics(State(st): State<Shared>) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
-pub(crate) async fn diagnostics_summary(State(st): State<Shared>) -> Response {
-    with_store(&st, |s| {
-        let counts = json!({
-            "cameras": s.cameras().map(|c| c.len()).unwrap_or(0),
-            "zones": s.zones_all().map(|z| z.len()).unwrap_or(0),
-            "rules": s.rules_all().map(|r| r.len()).unwrap_or(0),
-            "events": s.count_events().unwrap_or(0),
-        });
-        Ok(Json(json!({
-            "version": st.version,
-            "backend": "rust",
-            "uptime_s": null,
-            "counts": counts,
-            "disk": {"data_dir": "(data)", "free_bytes": null, "total_bytes": null},
-            "logs": {"file": null, "size_bytes": 0, "rotated": []},
-            "recent_errors": [],
-        })))
-    })
-}
-
 pub(crate) async fn api_v1_meta() -> Json<Value> {
-    // /api/v1/meta：文案单一来源（与 Python constants.py 同口径；T-621）
     Json(json!({
         "types": {
             "enter": "进入区域", "exit": "离开区域",
@@ -960,109 +950,6 @@ pub(crate) async fn api_v1_meta() -> Json<Value> {
         "statuses": {"new": "未处置", "acked": "已确认",
                      "false_positive": "误报", "ignored": "忽略"}
     }))
-}
-
-// ==== R2-309 批次 2：配置导出/签名/状态端点/图片识别记录（契约 1:1 对齐 Python） ====
-
-/// T-108 对齐：HMAC(path|exp) 短期签名；密钥 = admin_token（未设时进程内随机）。
-pub(crate) fn media_secret(st: &Shared) -> String {
-    use std::sync::OnceLock;
-    static FALLBACK: OnceLock<String> = OnceLock::new();
-    if !st.admin_token.is_empty() {
-        st.admin_token.clone()
-    } else {
-        FALLBACK.get_or_init(random_token).clone()
-    }
-}
-
-pub(crate) async fn sign_media(
-    State(st): State<Shared>,
-    Query(q): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    let path = q.get("path").cloned().unwrap_or_default();
-    if !signed_media_path(&path) {
-        return detail_err(
-            StatusCode::BAD_REQUEST,
-            "path 只能是 /api/ 媒体路径（查询串自行拼接在签名后）",
-        )
-        .into_response();
-    }
-    let exp = unix_seconds() + 300;
-    Json(json!({"exp": exp.to_string(), "sig": media_signature(&st, &path, exp)})).into_response()
-}
-
-fn unix_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
-
-fn media_signature(st: &Shared, path: &str, exp: i64) -> String {
-    let msg = format!("{path}|{exp}");
-    use hmac::Mac; // trait 方法（update/finalize）需在作用域
-    type HmacSha256 = hmac::Hmac<sha2::Sha256>;
-    let mut mac = HmacSha256::new_from_slice(media_secret(st).as_bytes())
-        .expect("HMAC accepts any key length");
-    mac.update(msg.as_bytes());
-    let sig: String = mac
-        .finalize()
-        .into_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("sha256={sig}")
-}
-
-fn signed_media_path(path: &str) -> bool {
-    if matches!(
-        path,
-        "/api/folder-images/export.csv"
-            | "/api/export/events.csv"
-            | "/api/export/stats.csv"
-            | "/api/export/monthly.pdf"
-            | "/api/export/evidence.zip"
-    ) {
-        return true;
-    }
-    let Some((group, tail)) = path.strip_prefix("/api/").and_then(|p| p.split_once('/')) else {
-        return false;
-    };
-    let Some((id, media)) = tail.split_once('/') else {
-        return false;
-    };
-    id.parse::<i64>().is_ok()
-        && matches!(
-            (group, media),
-            ("cameras", "snapshot")
-                | ("events", "thumb" | "snapshot" | "video" | "evidence.zip")
-                | ("folder-images", "file" | "thumb")
-        )
-}
-
-pub(crate) fn valid_media_signature(st: &Shared, uri: &axum::http::Uri) -> bool {
-    if !signed_media_path(uri.path()) {
-        return false;
-    }
-    let Ok(Query(query)) = Query::<std::collections::HashMap<String, String>>::try_from_uri(uri)
-    else {
-        return false;
-    };
-    let Some(exp) = query.get("exp").and_then(|s| s.parse::<i64>().ok()) else {
-        return false;
-    };
-    let now = unix_seconds();
-    (now..=now + 300).contains(&exp)
-        && query
-            .get("sig")
-            .is_some_and(|sig| crate::middleware::ct_eq(sig, &media_signature(st, uri.path(), exp)))
-}
-
-fn env_num<T: std::str::FromStr>(key: &str, default: T) -> T {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
 }
 
 /// RA5（模型模块化）：本地可用模型清单——models/ 目录 + LS_MODEL_PATH/
@@ -1126,78 +1013,6 @@ pub(crate) async fn models_local(State(st): State<Shared>) -> Response {
     Json(json!({"models": items, "active_person_model": selected})).into_response()
 }
 
-pub(crate) async fn model_status(State(st): State<Shared>) -> Response {
-    // RA2-S9：形状对齐 Python api.model_status（只读上报，不加载 ONNX）。
-    let fp32 = std::env::var("LS_MODEL_FP32").unwrap_or_default();
-    let ppe = std::env::var("LS_PPE_MODEL").unwrap_or_default();
-    let active = if ppe.is_empty() { &fp32 } else { &ppe };
-    let backend_order = std::env::var("LS_BACKEND_ORDER").unwrap_or_default();
-    let backend = backend_order
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    // classes 文件：模型同目录 <stem>.classes.txt，回退 yolo11n_ppe.classes.txt
-    let classes_file: Option<String> = if active.is_empty() {
-        None
-    } else {
-        let p = std::path::Path::new(active);
-        let cand1 = p.with_extension("classes.txt");
-        let cand2 = p
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .join("yolo11n_ppe.classes.txt");
-        if cand1.is_file() {
-            Some(cand1.to_string_lossy().into_owned())
-        } else if cand2.is_file() {
-            Some(cand2.to_string_lossy().into_owned())
-        } else {
-            None
-        }
-    };
-    let (class_names, class_count) = match &classes_file {
-        Some(f) => {
-            let raw = std::fs::read_to_string(f).unwrap_or_default();
-            let all: Vec<String> = raw
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
-            (all.iter().take(50).cloned().collect::<Vec<_>>(), all.len())
-        }
-        None => (Vec::new(), 0),
-    };
-    let ppe_class_names: Vec<String> = std::env::var("LS_PPE_CLASS_NAMES")
-        .unwrap_or_else(|_| "lab coat".into())
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    Json(json!({
-        "backend": backend,
-        "imgsz": env_num("LS_IMGSZ", 640u32),
-        "conf": env_num("LS_CONF_THRES", 0.40f64),
-        "analysis_fps": env_num("LS_ANALYSIS_FPS", 5.0f64),
-        "models": {"ppe": file_info(std::path::Path::new(active)),
-                   "fp32": file_info(std::path::Path::new(&fp32))},
-        "classes": {"file": classes_file, "exists": classes_file.is_some(),
-                    "count": class_count, "names": class_names},
-        "ppe": {"class_names": ppe_class_names,
-                "violation_class": std::env::var("LS_PPE_VIOLATION_CLASS")
-                    .unwrap_or_else(|_| "no lab coat".into()),
-                "conf": env_num("LS_PPE_CONF", 0.30f64),
-                "wearing_conf": env_num("LS_PPE_WEARING_CONF", 0.20f64)},
-        "face_enabled": ls_store::Store::open(&st.db_path).ok()
-            .is_some_and(|store| crate::face::FaceSettings::load(&store, std::path::Path::new(&st.data_dir))
-                .active_profile().is_some()),
-        "backend_order": backend_order,
-        "engine": {"loaded": false, "backend": null,
-                   "note": "rust 控制面独立模式不加载 ONNX（worker 运行时按 LS_MODEL_PATH 加载）"},
-    }))
-    .into_response()
-}
-
 pub(crate) async fn mqtt_status(State(st): State<Shared>) -> Response {
     // RA2-S2：MQTT 事件桥接线（默认关零行为变化）。字段对齐 Python
     // mqtt_bridge.status()：queue_depth/error 为 Rust stats 未覆盖项，如实 0/null。
@@ -1226,16 +1041,6 @@ pub(crate) async fn mqtt_status(State(st): State<Shared>) -> Response {
     .into_response()
 }
 
-pub(crate) async fn genai_status(State(st): State<Shared>) -> Response {
-    // RA2-S5：真实九字段（默认 provider=none 时其余计数 0）
-    Json(st.genai.status()).into_response()
-}
-
-pub(crate) async fn plugins_list(State(st): State<Shared>) -> Response {
-    // RA2-S7：真实扫描 data/plugins（坏清单生成 error 项不崩）
-    Json(json!({"plugins": st.plugins.scan(&st)})).into_response()
-}
-
 /// 版本比较（只升不降，T-110 / LS-044 修复字典序：`"0.3.9" > "0.4.0"` 必须为 false）。
 fn version_gt(a: &str, b: &str) -> bool {
     let pa: Vec<u64> = a
@@ -1257,22 +1062,324 @@ fn version_gt(a: &str, b: &str) -> bool {
     false
 }
 
-fn url_allowed(url: &str, hosts_csv: &str) -> bool {
-    // T-110：https 前置 + 主机在白名单（逗号分隔，空=拒绝全部）
-    if !url.starts_with("https://") {
+const DEFAULT_UPDATE_MANIFEST_URL: &str =
+    "https://github.com/windyxyz/LabSentinel/releases/latest/download/latest.json";
+const DEFAULT_UPDATE_MIRROR_URL: &str =
+    "https://gh-proxy.com/https://github.com/windyxyz/LabSentinel/releases/latest/download/latest.json";
+const DEFAULT_UPDATE_URL_HOSTS: &str =
+    "github.com,objects.githubusercontent.com,release-assets.githubusercontent.com,gh-proxy.com,mirror.ghproxy.com";
+
+fn valid_update_source_url(raw: &str, allow_http: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = ::url::Url::parse(trimmed).map_err(|_| "更新清单 URL 格式无效".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && !(allow_http && scheme == "http") {
+        return Err("清单 URL 必须 https（LS_UPDATE_ALLOW_HTTP=1 可豁免内网测试）".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("更新清单 URL 禁止携带凭据".into());
+    }
+    if parsed.host_str().unwrap_or("").is_empty() {
+        return Err("更新清单 URL 缺少主机名".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn url_allowed(url: &str, hosts_csv: &str, allow_http: bool) -> bool {
+    let Ok(parsed) = ::url::Url::parse(url.trim()) else {
+        return false;
+    };
+    let scheme = parsed.scheme();
+    if scheme != "https" && !(allow_http && scheme == "http") {
         return false;
     }
-    let host = url
-        .strip_prefix("https://")
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
     hosts_csv
         .split(',')
         .map(|s| s.trim().to_ascii_lowercase())
         .any(|h| !h.is_empty() && h == host)
+}
+
+fn build_update_sources(testing: bool) -> Vec<String> {
+    let env_primary = std::env::var("LS_UPDATE_MANIFEST_URL")
+        .ok()
+        .map(|v| v.trim().to_string());
+    let mut sources = Vec::new();
+    match env_primary.as_deref() {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "off" | "0" | "disabled") => {
+            return Vec::new();
+        }
+        Some(v) if !v.is_empty() => {
+            sources.push(v.to_string());
+        }
+        _ => {
+            if testing {
+                return Vec::new();
+            }
+            sources.push(DEFAULT_UPDATE_MANIFEST_URL.to_string());
+            sources.push(DEFAULT_UPDATE_MIRROR_URL.to_string());
+        }
+    }
+    if let Ok(mirrors) = std::env::var("LS_UPDATE_MIRROR_URLS") {
+        for item in mirrors.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !sources.iter().any(|existing| existing == item) {
+                sources.push(item.to_string());
+            }
+        }
+    }
+    sources
+}
+
+/// LS-011 更新检查核心：顺序尝试主源与国内镜像，403/429/5xx/超时自动回退下一源；
+/// 当配置了 `pubkey` 时拉取伴生 `.minisig` 并执行真实 Ed25519/Blake2b-512 验签。
+pub(crate) fn check_update_from_sources(
+    current: &str,
+    sources: &[String],
+    pubkey: Option<&str>,
+    allow_http: bool,
+    allowed_hosts_csv: &str,
+) -> Value {
+    let mut result = json!({
+        "enabled": !sources.is_empty(),
+        "current": current,
+        "update_available": false,
+        "latest": null,
+        "url": null,
+        "sha256": null,
+        "notes": null,
+        "published_at": null,
+        "channel": null,
+        "mirrors": [],
+        "source_url": null,
+        "used_mirror": false,
+        "rate_limited": false,
+        "attempts": [],
+        "signature_verified": false,
+        "signature_status": if pubkey.is_some_and(|k| !k.trim().is_empty()) { "missing" } else { "unverified_no_pubkey" },
+        "hint": "",
+        "error": "",
+    });
+    if sources.is_empty() {
+        return result;
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(6)))
+        .http_status_as_error(false)
+        .max_redirects(3)
+        .build()
+        .into();
+
+    let mut attempts: Vec<Value> = Vec::new();
+    let mut rate_limited = false;
+    let mut last_error = String::new();
+    let pubkey_clean = pubkey.map(str::trim).filter(|k| !k.is_empty());
+
+    for (idx, raw_url) in sources.iter().enumerate() {
+        let valid_url = match valid_update_source_url(raw_url, allow_http) {
+            Ok(u) => u,
+            Err(err) => {
+                last_error = err.clone();
+                attempts.push(json!({"url": raw_url, "ok": false, "error": err}));
+                continue;
+            }
+        };
+        let mut resp = match agent.get(&valid_url).call() {
+            Ok(r) => r,
+            Err(e) => {
+                let err = format!("清单拉取失败: {e}");
+                last_error = err.clone();
+                attempts.push(json!({"url": valid_url, "ok": false, "error": err}));
+                continue;
+            }
+        };
+        let status = resp.status().as_u16();
+        if status == 403 || status == 429 {
+            rate_limited = true;
+            let err = format!("上游触发限流（HTTP {status}）");
+            last_error = err.clone();
+            attempts.push(json!({"url": valid_url, "ok": false, "status": status, "error": err}));
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            let err = format!("更新源返回 HTTP {status}");
+            last_error = err.clone();
+            attempts.push(json!({"url": valid_url, "ok": false, "status": status, "error": err}));
+            continue;
+        }
+        let body_bytes = match resp
+            .body_mut()
+            .with_config()
+            .limit(2 * 1024 * 1024)
+            .read_to_vec()
+        {
+            Ok(b) => b,
+            Err(e) => {
+                let err = format!("清单读取失败（或体积超 2 MiB）: {e}");
+                last_error = err.clone();
+                attempts
+                    .push(json!({"url": valid_url, "ok": false, "status": status, "error": err}));
+                continue;
+            }
+        };
+        let data: Value = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                let err = "清单非有效 JSON".to_string();
+                last_error = err.clone();
+                attempts
+                    .push(json!({"url": valid_url, "ok": false, "status": status, "error": err}));
+                continue;
+            }
+        };
+
+        // LS-011：若已配置公钥，拉取伴生 .minisig 并做真实 Ed25519/Blake2b-512 验签
+        let mut sig_verified = false;
+        let mut sig_status = "unverified_no_pubkey";
+        if let Some(pk) = pubkey_clean {
+            let sig_url = format!("{valid_url}.minisig");
+            match agent.get(&sig_url).call() {
+                Ok(mut sig_resp) if sig_resp.status().is_success() => {
+                    match sig_resp
+                        .body_mut()
+                        .with_config()
+                        .limit(16 * 1024)
+                        .read_to_string()
+                    {
+                        Ok(sig_text) => {
+                            match crate::minisig::verify_minisig(pk, &sig_text, &body_bytes) {
+                                Ok(_) => {
+                                    sig_verified = true;
+                                    sig_status = "verified";
+                                }
+                                Err(err) => {
+                                    sig_status = "invalid";
+                                    last_error = format!("更新清单 minisig 验签失败：{err}");
+                                    attempts.push(json!({"url": valid_url, "ok": false, "status": status, "error": last_error}));
+                                    result["attempts"] = json!(attempts);
+                                    result["rate_limited"] = json!(rate_limited);
+                                    result["source_url"] = json!(valid_url);
+                                    result["used_mirror"] = json!(idx > 0);
+                                    result["signature_verified"] = json!(false);
+                                    result["signature_status"] = json!(sig_status);
+                                    result["error"] = json!(last_error);
+                                    result["hint"] = json!("更新清单签名校验未通过（可能已被篡改），已拒绝采信，请勿安装来源不明的安装包");
+                                    return result;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let err = format!("读取 .minisig 签名文件失败: {e}");
+                            last_error = err.clone();
+                            attempts.push(json!({"url": valid_url, "ok": false, "status": status, "error": err}));
+                            continue;
+                        }
+                    }
+                }
+                Ok(sig_resp) => {
+                    let err = format!(
+                        "缺少伴生 .minisig 签名文件（HTTP {}）",
+                        sig_resp.status().as_u16()
+                    );
+                    last_error = err.clone();
+                    attempts.push(
+                        json!({"url": valid_url, "ok": false, "status": status, "error": err}),
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    let err = format!("拉取 .minisig 签名文件失败: {e}");
+                    last_error = err.clone();
+                    attempts.push(
+                        json!({"url": valid_url, "ok": false, "status": status, "error": err}),
+                    );
+                    continue;
+                }
+            }
+        }
+
+        attempts.push(json!({"url": valid_url, "ok": true, "status": status}));
+        result["latest"] = data.get("version").cloned().unwrap_or(Value::Null);
+        if let Some(l) = data.get("version").and_then(|v| v.as_str()) {
+            result["update_available"] = json!(version_gt(l, current));
+        }
+        let platform = data
+            .get("platforms")
+            .and_then(|p| p.get("windows-x64-setup").or_else(|| p.get("windows-x64")));
+        let dl_url = platform
+            .and_then(|p| p.get("url"))
+            .and_then(Value::as_str)
+            .or_else(|| data.get("url").and_then(Value::as_str));
+        let sha256 = platform
+            .and_then(|p| p.get("sha256"))
+            .and_then(Value::as_str)
+            .or_else(|| data.get("sha256").and_then(Value::as_str));
+        let notes = data
+            .get("notes")
+            .and_then(Value::as_str)
+            .or_else(|| data.get("notes_url").and_then(Value::as_str));
+        result["sha256"] = sha256.map_or(Value::Null, |s| json!(s));
+        result["notes"] = notes.map_or(Value::Null, |s| json!(s));
+        for k in ["published_at", "channel"] {
+            result[k] = data
+                .get(k)
+                .and_then(Value::as_str)
+                .map_or(Value::Null, |s| json!(s));
+        }
+        let mut effective_hosts = if allowed_hosts_csv.trim().is_empty() {
+            DEFAULT_UPDATE_URL_HOSTS.to_string()
+        } else {
+            allowed_hosts_csv.to_string()
+        };
+        if let Ok(parsed_src) = ::url::Url::parse(&valid_url) {
+            if let Some(h) = parsed_src.host_str() {
+                effective_hosts.push(',');
+                effective_hosts.push_str(h);
+            }
+        }
+        if let Some(u) = dl_url {
+            if url_allowed(u, &effective_hosts, allow_http) {
+                result["url"] = json!(u);
+            }
+        }
+        if let Some(mirrors_arr) = data.get("mirrors").and_then(Value::as_array) {
+            let clean_mirrors: Vec<Value> = mirrors_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|m| valid_update_source_url(m, allow_http).is_ok())
+                .map(|m| json!(m))
+                .collect();
+            result["mirrors"] = Value::Array(clean_mirrors);
+        }
+        result["source_url"] = json!(valid_url);
+        result["used_mirror"] = json!(idx > 0);
+        result["rate_limited"] = json!(rate_limited);
+        result["attempts"] = json!(attempts);
+        result["signature_verified"] = json!(sig_verified);
+        result["signature_status"] = json!(sig_status);
+        result["hint"] = json!(if idx > 0 {
+            "主更新源访问受限，已自动通过备用镜像源完成检查"
+        } else if sig_verified {
+            "已通过 Ed25519 minisig 签名校验"
+        } else {
+            ""
+        });
+        return result;
+    }
+
+    result["attempts"] = json!(attempts);
+    result["rate_limited"] = json!(rate_limited);
+    result["error"] = json!(last_error);
+    result["hint"] = json!(if rate_limited {
+        "检测到 GitHub 更新源 403/429 限流，建议配置 LS_UPDATE_MIRROR_URLS 国内镜像源或稍后重试"
+    } else {
+        "更新源暂时不可达，请检查网络或配置 LS_UPDATE_MIRROR_URLS 国内镜像源"
+    });
+    result
 }
 
 static UPDATE_CACHE: std::sync::Mutex<Option<(std::time::Instant, Value)>> =
@@ -1282,20 +1389,10 @@ pub(crate) async fn update_check_status(
     State(st): State<Shared>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    // RA2-S8：清单拉取真实现（1h 缓存 + https 强制 + url 白名单）。
-    // minisign 签名验证未实现（分水岭决策：不引新 crate）——error 字段如实标注。
-    let manifest = std::env::var("LS_UPDATE_MANIFEST_URL").unwrap_or_default();
-    // 2026-11-21 修复：此前 st_version() 兜底写死 "0.2.0"，网页「版本」卡恒显示
-    // 0.2.0（用户实测反馈）。改用启动时解析的 AppState.version（VERSION 文件）。
+    let sources = build_update_sources(st.testing);
     let current = st.version.clone();
-    let mut result = json!({
-        "enabled": !manifest.is_empty(), "current": current,
-        "update_available": false, "latest": null, "url": null,
-        "sha256": null, "notes": null, "published_at": null,
-        "channel": null, "error": "",
-    });
-    if manifest.is_empty() {
-        return Json(result).into_response();
+    if sources.is_empty() {
+        return Json(check_update_from_sources(&current, &[], None, false, "")).into_response();
     }
     let refresh = q.get("refresh").map(|v| v == "1").unwrap_or(false);
     if !refresh {
@@ -1310,50 +1407,26 @@ pub(crate) async fn update_check_status(
     let allow_http = std::env::var("LS_UPDATE_ALLOW_HTTP")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    if manifest.starts_with("http://") && !allow_http {
-        result["error"] = json!("清单 URL 必须 https（LS_UPDATE_ALLOW_HTTP=1 可豁免内网测试）");
-        return Json(result).into_response();
-    }
-    let fetched: Result<Value, String> = (|| {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(5)))
-            .build()
-            .into();
-        let mut resp = agent
-            .get(&manifest)
-            .call()
-            .map_err(|e| format!("清单拉取失败: {e}"))?;
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("清单读取失败: {e}"))?;
-        serde_json::from_str(&text).map_err(|_| "清单非 JSON".to_string())
-    })();
-    match fetched {
-        Err(e) => {
-            // 错误不缓存：下次调用可重试（网络瞬时失败不粘住 1h）
-            result["error"] = json!(e);
-        }
-        Ok(data) => {
-            result["latest"] = data.get("version").cloned().unwrap_or(Value::Null);
-            if let Some(l) = data.get("version").and_then(|v| v.as_str()) {
-                result["update_available"] = json!(version_gt(l, &current));
-            }
-            for k in ["url", "sha256", "notes", "published_at", "channel"] {
-                result[k] = match data.get(k) {
-                    Some(Value::String(s)) => json!(s.clone()),
-                    _ => Value::Null,
-                };
-            }
-            let hosts = std::env::var("LS_UPDATE_URL_HOSTS").unwrap_or_default();
-            if let Some(u) = result["url"].as_str().map(|s| s.to_string()) {
-                if !url_allowed(&u, &hosts) {
-                    result["url"] = Value::Null; // 前端只渲染白名单内 https 链接
-                }
-            }
-            if let Ok(mut g) = UPDATE_CACHE.lock() {
-                *g = Some((std::time::Instant::now(), result.clone()));
-            }
+    let pubkey = std::env::var("LS_UPDATE_PUBKEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let hosts = std::env::var("LS_UPDATE_URL_HOSTS").unwrap_or_default();
+    let result = tokio::task::spawn_blocking(move || {
+        check_update_from_sources(&current, &sources, pubkey.as_deref(), allow_http, &hosts)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        json!({
+            "enabled": true,
+            "current": st.version,
+            "update_available": false,
+            "error": "更新检查任务异常",
+            "hint": "请稍后重试",
+        })
+    });
+    if result["error"].as_str().unwrap_or("").is_empty() {
+        if let Ok(mut g) = UPDATE_CACHE.lock() {
+            *g = Some((std::time::Instant::now(), result.clone()));
         }
     }
     Json(result).into_response()
@@ -1368,44 +1441,18 @@ pub(crate) async fn logs_tail(
         .and_then(|v| v.parse().ok())
         .unwrap_or(200)
         .clamp(1, 2000);
-    // rust 控制面日志：UX3 起落盘 data/logs/server-YYYYMMDD.log（按天滚动），
-    // 回退旧 server.log（Python 时代历史文件）
-    let log_dir = std::path::Path::new(&st.data_dir).join("logs");
-    let today = ls_core::time::local_today_compact();
-    let candidates = [
-        log_dir.join(format!("server-{today}.log")),
-        log_dir.join("server.log"),
-    ];
-    let picked = candidates
-        .iter()
-        .find(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false));
-    let log_name = picked
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "logs/server.log".into());
-    // P2-3（安全审计）：尾部读取（2MB 上限防内存放大）+ 脱敏（对齐 Python redact：
-    // TOKEN/KEY/SECRET/PASSWORD/WEBHOOK 类值打码），file 字段不再回显绝对路径
-    let lines: Vec<String> = match picked {
-        Some(p) => {
-            let content = std::fs::read(p).unwrap_or_default();
-            let start = (content.len() as u64).saturating_sub(2 * 1024 * 1024) as usize;
-            let text = String::from_utf8_lossy(&content[start..]);
-            text.lines()
-                .rev()
-                .take(limit)
-                .map(redact_line)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect()
-        }
-        None => Vec::new(),
-    };
+    let (log_name, lines) = tokio::task::spawn_blocking(move || {
+        crate::logger::read_tail(std::path::Path::new(&st.data_dir), limit)
+    })
+    .await
+    .unwrap_or_default();
+    let lines: Vec<_> = lines.iter().map(|line| redact_line(line)).collect();
     Json(json!({"lines": lines, "file": format!("logs/{log_name}"),
                 "note": if lines.is_empty() { "暂无落盘日志（GUI 启动后写 data/logs/server-*.log）" } else { "" }}))
         .into_response()
 }
 
-/// 行内脱敏（对齐 Python redact.redact_line 口径）：键含敏感词时值打码。
+/// 行内脱敏：键含敏感词时值打码。
 fn redact_line(line: &str) -> String {
     let sensitive = ["token", "key", "secret", "password", "webhook"];
     let lower = line.to_ascii_lowercase();
@@ -1427,7 +1474,7 @@ fn redact_line(line: &str) -> String {
 }
 
 pub(crate) async fn ppe_status(State(st): State<Shared>) -> Response {
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let selection = crate::worker::resolve_ppe_model(s);
         let model_path = selection.path;
         let installed = model_path.is_some();
@@ -1449,9 +1496,15 @@ pub(crate) async fn ppe_status(State(st): State<Shared>) -> Response {
         } else {
             warning
         };
-        let coat_confirmation = model_path
-            .as_ref()
-            .is_some_and(|path| crate::worker::bundled_ppe_model(std::path::Path::new(path)));
+        let coat_confirm_enabled = s
+            .setting_get("ppe.coat_confirm_enabled")
+            .ok()
+            .flatten()
+            .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off" | "no"));
+        let coat_confirmation = coat_confirm_enabled
+            && model_path
+                .as_ref()
+                .is_some_and(|path| crate::worker::bundled_ppe_model(std::path::Path::new(path)));
         let (violation_conf, wearing_conf) = crate::worker::ppe_thresholds(s, coat_confirmation);
         Ok(Json(json!({
             "installed": installed,
@@ -1518,7 +1571,7 @@ pub(crate) async fn ppe_config(State(st): State<Shared>, Json(body): Json<Value>
     }
     let v_conf = body.get("violation_conf").and_then(|v| v.as_f64());
     let w_conf = body.get("wearing_conf").and_then(|v| v.as_f64());
-    let output_format = match body.get("output_format") {
+    let parsed_output_format = match body.get("output_format") {
         None => None,
         Some(value) => {
             let Some(value) = value.as_str() else {
@@ -1528,17 +1581,19 @@ pub(crate) async fn ppe_config(State(st): State<Shared>, Json(body): Json<Value>
                 )
                 .into_response();
             };
-            if let Err(err) = ls_infer::yolo::OutputFormat::parse(value) {
-                return detail_err(StatusCode::UNPROCESSABLE_ENTITY, &err).into_response();
+            match ls_infer::yolo::OutputFormat::parse(value) {
+                Ok(fmt_opt) => Some((value.to_string(), fmt_opt)),
+                Err(err) => {
+                    return detail_err(StatusCode::UNPROCESSABLE_ENTITY, &err).into_response()
+                }
             }
-            Some(value)
         }
     };
     if enabled.is_none()
         && close_mask.is_none()
         && v_conf.is_none()
         && w_conf.is_none()
-        && output_format.is_none()
+        && parsed_output_format.is_none()
     {
         return detail_err(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1564,35 +1619,96 @@ pub(crate) async fn ppe_config(State(st): State<Shared>, Json(body): Json<Value>
             .into_response();
         }
     }
-    with_store(&st, |s| {
-        let violation = v_conf.map(|v| format!("{v:.2}"));
-        let wearing = w_conf.map(|v| format!("{v:.2}"));
-        let mut writes = Vec::new();
-        if let Some(en) = enabled {
-            writes.push(("ppe.enabled", if en { "1" } else { "0" }));
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let _swap = PPE_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, fmt_opt)) = &parsed_output_format {
+            let active_path_use_gpu = st2.pool.with_read(|s| {
+                let sel = crate::worker::resolve_ppe_model(s);
+                let dev = st2.compute.resolve_device(
+                    s,
+                    "model_validate:ppe_config",
+                    "PPE 输出格式校验",
+                    "model_validate",
+                );
+                Ok((sel.path, dev))
+            });
+            let (active_path, dev_res) = match active_path_use_gpu {
+                Ok(v) => v,
+                Err(_) => return server_err(),
+            };
+            let use_gpu = match dev_res {
+                Ok(d) => d.use_gpu(),
+                Err(reason) => {
+                    return crate::compute::gpu_paused_error("model_validate:ppe_config", &reason);
+                }
+            };
+            if let Some(path) = active_path {
+                let _inflight_cpu = (!use_gpu).then(|| st2.compute.enter_inflight_cpu());
+                if !use_gpu && !st2.compute.allow_cpu_for("model_validate:ppe_config") {
+                    return crate::compute::gpu_paused_error(
+                        "model_validate:ppe_config",
+                        "PPE 输出格式校验受限 CPU 授权已撤销，已暂停校验",
+                    );
+                }
+                if let Err(err) = validate_onnx_candidate(&path, "ppe", *fmt_opt, use_gpu) {
+                    if use_gpu && !crate::compute::is_model_format_or_contract_error(&err) {
+                        st2.compute.mark_paused(
+                            "model_validate:ppe_config",
+                            "PPE 输出格式校验",
+                            "model_validate",
+                            &err,
+                            None,
+                        );
+                        return crate::compute::gpu_paused_error("model_validate:ppe_config", &err);
+                    }
+                    return detail_err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &format!("输出格式与当前 PPE 模型不兼容（已保留原配置）：{err}"),
+                    )
+                    .into_response();
+                }
+            }
         }
-        if let Some(en) = close_mask {
-            writes.push(("ppe.close_mask_enabled", if en { "1" } else { "0" }));
-        }
-        if let Some(v) = violation.as_deref() {
-            writes.push(("ppe.violation_conf", v));
-        }
-        if let Some(v) = wearing.as_deref() {
-            writes.push(("ppe.wearing_conf", v));
-        }
-        if let Some(format) = output_format {
-            writes.push(("ppe.output_format", format));
-        }
-        s.settings_set(&writes)?;
-        let restarted = crate::worker::restart_all_running(&st, s);
-        let cur_en = s
-            .setting_get("ppe.enabled")
-            .ok()
-            .flatten()
-            .map(|v| !matches!(v.trim(), "0" | "false" | "off" | "no"))
-            .unwrap_or(true);
-        Ok(Json(json!({"ok": true, "enabled": cur_en, "close_mask_enabled": crate::worker::close_mask_enabled(s), "restarted": restarted})).into_response())
+        let output_format = parsed_output_format.map(|(raw, _)| raw);
+        let saved = st2.pool.with_write(|s| {
+            let violation = v_conf.map(|v| format!("{v:.2}"));
+            let wearing = w_conf.map(|v| format!("{v:.2}"));
+            let mut writes = Vec::new();
+            if let Some(en) = enabled {
+                writes.push(("ppe.enabled", if en { "1" } else { "0" }));
+            }
+            if let Some(en) = close_mask {
+                writes.push(("ppe.close_mask_enabled", if en { "1" } else { "0" }));
+            }
+            if let Some(v) = violation.as_deref() {
+                writes.push(("ppe.violation_conf", v));
+            }
+            if let Some(v) = wearing.as_deref() {
+                writes.push(("ppe.wearing_conf", v));
+            }
+            if let Some(format) = output_format.as_deref() {
+                writes.push(("ppe.output_format", format));
+            }
+            s.settings_set(&writes)?;
+            let cur_en = s
+                .setting_get("ppe.enabled")
+                .ok()
+                .flatten()
+                .map(|v| !matches!(v.trim(), "0" | "false" | "off" | "no"))
+                .unwrap_or(true);
+            let cm_en = crate::worker::close_mask_enabled(s);
+            Ok((cur_en, cm_en))
+        });
+        let (cur_en, cm_en) = match saved {
+            Ok(v) => v,
+            Err(_) => return server_err(),
+        };
+        let restarted = crate::worker::restart_all_running_unlocked(&st2);
+        Json(json!({"ok": true, "enabled": cur_en, "close_mask_enabled": cm_en, "restarted": restarted})).into_response()
     })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
 /// 按 (path, len, mtime_ns) 缓存大文件 SHA256，避免 `/api/models/ppe/status` 轮询反复整文件读盘。
@@ -1623,8 +1739,9 @@ fn cached_file_sha256(path: &std::path::Path) -> Option<(i64, String)> {
     Some((len as i64, hash))
 }
 
-/// POST /api/models/ppe/upload——上传自定义实验服 ONNX（multipart 字段 file，可选 classes）。
-/// 落 `<data_dir>/models/ppe-custom.onnx`（并同步落盘 `ppe-custom.classes.txt`），写入 ppe_model 并启用。
+/// POST /api/models/ppe/upload——上传自定义实验服 ONNX（multipart 字段 file，可选 classes、output_format）。
+/// LS-002 原子槽位替换：写 `<data_dir>/models/slots/ppe-<uuid>/model.{onnx,classes.txt}` → 校验契约/必需标签/1 帧解码 →
+/// 单事务切指针并重启，旧模型零原地覆写；失败删槽位保留现役。
 pub(crate) async fn ppe_upload(
     State(st): State<Shared>,
     mut mp: axum::extract::Multipart,
@@ -1632,6 +1749,7 @@ pub(crate) async fn ppe_upload(
     const MAX: usize = 200 * 1024 * 1024;
     let mut data: Option<Vec<u8>> = None;
     let mut classes_raw: Option<String> = None;
+    let mut output_format_raw: Option<String> = None;
     let mut filename = String::new();
     loop {
         match mp.next_field().await {
@@ -1643,6 +1761,19 @@ pub(crate) async fn ppe_upload(
                             if let Ok(s) = String::from_utf8(b.to_vec()) {
                                 if !s.trim().is_empty() {
                                     classes_raw = Some(s);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if name == "output_format" {
+                    if let Ok(b) = field.bytes().await {
+                        if b.len() <= 1024 {
+                            if let Ok(s) = String::from_utf8(b.to_vec()) {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() {
+                                    output_format_raw = Some(trimmed.to_string());
                                 }
                             }
                         }
@@ -1689,121 +1820,288 @@ pub(crate) async fn ppe_upload(
         return detail_err(StatusCode::UNPROCESSABLE_ENTITY, "缺少 file 字段或文件为空")
             .into_response();
     };
+    let parsed_output_format = match output_format_raw.as_deref() {
+        None => None,
+        Some(raw) => match ls_infer::yolo::OutputFormat::parse(raw) {
+            Ok(opt) => opt,
+            Err(err) => return detail_err(StatusCode::UNPROCESSABLE_ENTITY, &err).into_response(),
+        },
+    };
     if !filename.is_empty() && !filename.to_ascii_lowercase().ends_with(".onnx") {
-        // 不强制拦截（浏览器/导出器命名差异），仅记录便于排障
         crate::logger::warn(&format!("[ppe] 上传文件扩展名非 .onnx: {filename}"));
     }
-    let dir = std::path::Path::new(&st.data_dir).join("models");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return detail_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("创建模型目录失败: {e}"),
-        )
-        .into_response();
-    }
-    let dest = dir.join("ppe-custom.onnx");
-    let tmp = dir.join("ppe-custom.onnx.tmp");
-    if let Err(e) = std::fs::write(&tmp, &bytes) {
-        return detail_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("写入模型失败: {e}"),
-        )
-        .into_response();
-    }
-    if std::fs::rename(&tmp, &dest).is_err() {
-        // Windows 下目标被占用时先删再改名
-        let _ = std::fs::remove_file(&dest);
-        if let Err(e) = std::fs::rename(&tmp, &dest) {
-            let _ = std::fs::remove_file(&tmp);
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let _swap = PPE_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let models_root = std::path::Path::new(&st2.data_dir).join("models");
+        let slots_root = models_root.join("slots");
+        let slot_dir = slots_root.join(format!("ppe-{}", crate::util::uuid_like()));
+        if let Err(e) = std::fs::create_dir_all(&slot_dir) {
             return detail_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("保存模型失败: {e}"),
+                &format!("创建模型槽位目录失败: {e}"),
             )
             .into_response();
         }
-    }
-    // LS-041：同步落盘 ppe-custom.classes.txt（优先用上传的 classes 字段；否则继承随包类表，
-    // 防止 make_ppe_runner 因找不到类表而静默退化为仅人员检测）
-    let classes_dest = dir.join("ppe-custom.classes.txt");
-    if let Some(txt) = classes_raw {
-        let _ = std::fs::write(&classes_dest, txt);
-    } else if !classes_dest.is_file() {
-        let bundled_cls =
-            crate::deploy::default_install_root().join("models/yolo11n_ppe.classes.txt");
-        if bundled_cls.is_file() {
-            let _ = std::fs::copy(&bundled_cls, &classes_dest);
-        } else {
-            let repo_cls = std::path::Path::new("models/yolo11n_ppe.classes.txt");
-            if repo_cls.is_file() {
-                let _ = std::fs::copy(repo_cls, &classes_dest);
-            }
+        let slot_onnx = slot_dir.join("model.onnx");
+        let slot_cls = slot_dir.join("model.classes.txt");
+        if let Err(e) = std::fs::write(&slot_onnx, &bytes) {
+            let _ = std::fs::remove_dir_all(&slot_dir);
+            return detail_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("写入槽位模型失败: {e}"),
+            )
+            .into_response();
         }
-    }
-    let loaded_classes = ls_analyzer::ppe::load_class_names(&dest);
-    let env_override = std::env::var("LS_PPE_MODEL")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-    let warning: Option<&str> = if env_override {
-        Some("已保存，但当前设置了 LS_PPE_MODEL 环境变量，需移除该环境变量后自定义模型才会生效")
-    } else if loaded_classes.is_empty() {
-        Some("模型已保存，但未找到类名文件 ppe-custom.classes.txt，请随模型补充类名表")
-    } else {
-        None
-    };
-    with_store(&st, |s| {
-        s.settings_set(&[
-            ("ppe_model", &dest.to_string_lossy()),
-            ("ppe.enabled", "1"),
-            ("ppe.output_format", "auto"),
-        ])?;
-        let restarted = crate::worker::restart_all_running(&st, s);
-        Ok(Json(json!({
+        let Ok(store) = ls_store::Store::open(&st2.db_path) else {
+            let _ = std::fs::remove_dir_all(&slot_dir);
+            return server_err();
+        };
+        let active_cls = store
+            .setting_get("ppe_model")
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty())
+            .map(|p| std::path::PathBuf::from(p).with_extension("classes.txt"))
+            .filter(|p| p.is_file());
+        let cls_res = if let Some(ref txt) = classes_raw {
+            std::fs::write(&slot_cls, txt)
+        } else if let Some(prev_cls) = active_cls {
+            std::fs::copy(prev_cls, &slot_cls).map(|_| ())
+        } else {
+            let bundled_cls =
+                crate::deploy::default_install_root().join("models/yolo11n_ppe.classes.txt");
+            let repo_cls = std::path::PathBuf::from("models/yolo11n_ppe.classes.txt");
+            if bundled_cls.is_file() {
+                std::fs::copy(bundled_cls, &slot_cls).map(|_| ())
+            } else if repo_cls.is_file() {
+                std::fs::copy(repo_cls, &slot_cls).map(|_| ())
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(e) = cls_res {
+            let _ = std::fs::remove_dir_all(&slot_dir);
+            return detail_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("写入模型类名表失败（已保留现有模型）: {e}"),
+            )
+            .into_response();
+        }
+        let dev = match st2.compute.resolve_device(
+            &store,
+            "model_validate:ppe_upload",
+            "PPE 模型上传校验",
+            "model_validate",
+        ) {
+            Ok(d) => d,
+            Err(reason) => {
+                let _ = std::fs::remove_dir_all(&slot_dir);
+                return crate::compute::gpu_paused_error("model_validate:ppe_upload", &reason);
+            }
+        };
+        drop(store);
+        let use_gpu = dev.use_gpu();
+        let _inflight_cpu = (!use_gpu).then(|| st2.compute.enter_inflight_cpu());
+        if !use_gpu && !st2.compute.allow_cpu_for("model_validate:ppe_upload") {
+            let _ = std::fs::remove_dir_all(&slot_dir);
+            return crate::compute::gpu_paused_error(
+                "model_validate:ppe_upload",
+                "PPE 模型上传校验受限 CPU 授权已撤销，已暂停校验",
+            );
+        }
+        let validation =
+            match validate_onnx_candidate(&slot_onnx, "ppe", parsed_output_format, use_gpu) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&slot_dir);
+                    if use_gpu && !crate::compute::is_model_format_or_contract_error(&err) {
+                        let reason = format!(
+                            "GPU 不可用或 PPE 上传校验初始化失败（未自动切换 CPU）：{err}"
+                        );
+                        st2.compute.mark_paused(
+                            "model_validate:ppe_upload",
+                            "PPE 模型上传校验",
+                            "model_validate",
+                            &reason,
+                            None,
+                        );
+                        return crate::compute::gpu_paused_error(
+                            "model_validate:ppe_upload",
+                            &reason,
+                        );
+                    }
+                    return detail_err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &format!("候选模型校验失败（已保留现有可用模型）：{err}"),
+                    )
+                    .into_response();
+                }
+            };
+        drop(_inflight_cpu);
+        let loaded_classes = ls_analyzer::ppe::load_class_names(&slot_onnx);
+        let env_override = std::env::var("LS_PPE_MODEL")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let warning: Option<&str> = if env_override {
+            Some("已保存并校验通过，但当前设置了 LS_PPE_MODEL 环境变量，需移除该环境变量后自定义模型才会生效")
+        } else {
+            None
+        };
+        let fmt_str = parsed_output_format
+            .map(ls_infer::yolo::OutputFormat::as_str)
+            .unwrap_or("auto");
+        let slot_onnx_str = crate::util::strip_windows_verbatim(&slot_onnx);
+        if let Err(e) = st2.pool.with_write(|s| {
+            s.settings_set(&[
+                ("ppe_model", slot_onnx_str.as_str()),
+                ("ppe.enabled", "1"),
+                ("ppe.output_format", fmt_str),
+            ])
+        }) {
+            let _ = std::fs::remove_dir_all(&slot_dir);
+            return detail_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("切换模型配置失败（已保留现有模型）: {e}"),
+            )
+            .into_response();
+        }
+        let restarted = crate::worker::restart_all_running_unlocked(&st2);
+        prune_old_model_slots(&slots_root, "ppe-", &slot_dir);
+        Json(json!({
             "ok": true,
+            "validated": true,
+            "validation": validation,
             "enabled": true,
             "size_bytes": bytes.len(),
             "restarted": restarted,
             "classes": loaded_classes,
             "warning": warning,
         }))
-        .into_response())
+        .into_response()
     })
+    .await
+    .unwrap_or_else(|_| server_err())
+}
+
+/// LS-109/LS-002 统一模型校验核心：加载 ONNX（尊重 GPU 门控）、核对必需类表及输入张量并跑 1 帧合成解码。
+pub(crate) fn validate_onnx_candidate(
+    path: &std::path::Path,
+    role: &str,
+    output_format: Option<ls_infer::yolo::OutputFormat>,
+    use_gpu: bool,
+) -> Result<Value, String> {
+    if role == "ppe" {
+        let classes = ls_analyzer::ppe::load_class_names(path);
+        if classes.is_empty() {
+            return Err("PPE 模型缺少配套 .classes.txt 类名表".into());
+        }
+        if !ls_analyzer::ppe::PpeConfig::default().supports_labels(&classes) {
+            return Err(
+                "PPE 类名表缺少必需的实验服违规/穿戴类别（如 no lab coat / lab coat）".into(),
+            );
+        }
+        let specs: Vec<_> = (0..classes.len()).map(|index| (index, 0.25, 0.0)).collect();
+        let mut model = ls_infer::yolo::YoloModel::load(path, 640, 0.25, 0.5, 0.0, None, use_gpu)?;
+        model.use_output_format(output_format);
+        let dummy = vec![114u8; 640 * 360 * 3];
+        let _ = model.detect_classes(&dummy, 640, 360, &specs)?;
+        return Ok(json!({
+            "role": role,
+            "format": "ONNX",
+            "output_format": model.output_format().as_str(),
+            "input": model.input_dimensions(),
+            "classes": classes.len(),
+        }));
+    }
+    let mut model = ls_infer::yolo::YoloModel::load(path, 640, 0.4, 0.5, 0.0, None, use_gpu)?;
+    model.use_output_format(output_format);
+    let dummy = vec![114u8; 640 * 360 * 3];
+    let _ = model.detect(&dummy, 640, 360)?;
+    Ok(json!({
+        "role": role,
+        "format": "ONNX",
+        "output_format": model.output_format().as_str(),
+        "input": model.input_dimensions(),
+    }))
 }
 
 /// POST /api/models/ppe/reset——恢复随包模型（清除自定义路径）并启用。
 pub(crate) async fn ppe_reset(State(st): State<Shared>) -> Response {
-    with_store(&st, |s| {
-        s.settings_set(&[
-            ("ppe_model", ""),
-            ("ppe.enabled", "1"),
-            ("ppe.output_format", "auto"),
-        ])?;
-        let restarted = crate::worker::restart_all_running(&st, s);
-        Ok(Json(json!({"ok": true, "enabled": true, "restarted": restarted})).into_response())
+    tokio::task::spawn_blocking(move || {
+        let _swap = PPE_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .pool
+            .with_write(|s| {
+                s.settings_set(&[
+                    ("ppe_model", ""),
+                    ("ppe.enabled", "1"),
+                    ("ppe.output_format", "auto"),
+                ])
+            })
+            .is_err()
+        {
+            return server_err();
+        }
+        let restarted = crate::worker::restart_all_running_unlocked(&st);
+        Json(json!({"ok": true, "enabled": true, "restarted": restarted})).into_response()
     })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
-pub(crate) async fn discovery_cameras(
-    State(_st): State<Shared>,
-    Query(q): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    let timeout: u64 = q
+/// GET /api/discovery/subnets——先返回本机可用私有网段列表，由用户确认目标网段后再扫描。
+pub(crate) async fn discovery_subnets() -> Response {
+    tokio::task::spawn_blocking(|| {
+        Json(json!({
+            "subnets": discovery::local_subnets(),
+            "lan": discovery::lan_addresses(),
+        }))
+        .into_response()
+    })
+    .await
+    .unwrap_or_else(|_| server_err())
+}
+
+/// POST /api/discovery/scan——按用户指定的目标网段（最大 /24）精准扫描 RTSP/ONVIF 相机。
+pub(crate) async fn discovery_scan(Json(body): Json<Value>) -> Response {
+    let subnet = body
+        .get("subnet")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let timeout = body
         .get("timeout")
-        .and_then(|v| v.parse::<f64>().ok())
+        .and_then(|v| v.as_f64())
         .map(|v| v.clamp(1.0, 5.0) as u64)
-        .unwrap_or(3);
-    let refresh = q.get("refresh").map(|v| v == "1").unwrap_or(false);
-    let devices = discovery::get_devices(timeout, refresh);
-    let hint = if devices.is_empty() {
-        "未发现设备：确认摄像头与主机同网段、摄像头已开启 ONVIF、UDP 3702 未被防火墙拦截；也可用品牌模板手输 RTSP 地址"
-    } else {
-        ""
-    };
-    Json(
-        json!({"devices": devices, "lan": discovery::lan_addresses(),
+        .unwrap_or(2);
+    if subnet.is_empty() {
+        return detail_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "请先指定要扫描的目标网段（例如 192.168.1.0/24）",
+        )
+        .into_response();
+    }
+    tokio::task::spawn_blocking(move || match discovery::scan_subnet(&subnet, timeout) {
+        Ok(devices) => {
+            let hint = if devices.is_empty() {
+                "指定网段未发现设备：请确认摄像头与主机网段一致、已开启 RTSP(554) 或 ONVIF(80/8000)，或手输 RTSP 地址"
+            } else {
+                ""
+            };
+            Json(json!({
+                "subnet": subnet,
+                "devices": devices,
+                "lan": discovery::lan_addresses(),
                 "error": hint,
-                "note": "ffprobe 增强探测在 rust 侧为可选（tools/ffprobe 存在时启用）"}),
-    )
-    .into_response()
+            }))
+            .into_response()
+        }
+        Err(msg) => detail_err(StatusCode::UNPROCESSABLE_ENTITY, &msg).into_response(),
+    })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
 pub(crate) async fn discovery_probe(
@@ -1823,23 +2121,28 @@ pub(crate) async fn discovery_probe(
     if !(1..=65535).contains(&port) {
         return detail_err(StatusCode::UNPROCESSABLE_ENTITY, "port 必须在 1-65535").into_response();
     }
-    let username = body.get("username").and_then(|v| v.as_str());
-    let password = body.get("password").and_then(|v| v.as_str());
-    // 凭证仅本次探测用（不写日志/不回传——probe_host 返回值已保证）
-    Json(discovery::probe_host(
-        &host,
-        port as u16,
-        username,
-        password,
-    ))
-    .into_response()
+    let username = body
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let password = body
+        .get("password")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    tokio::task::spawn_blocking(move || {
+        Json(discovery::probe_host(
+            &host,
+            port as u16,
+            username.as_deref(),
+            password.as_deref(),
+        ))
+        .into_response()
+    })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
-// ==== R2-309 批次 3b：图片记录详情/导出/模板预览与应用/关机/快照占位 ====
-
 pub(crate) async fn shutdown_server(State(st): State<Shared>) -> Response {
-    // Python _do_shutdown 同语义：先应答再退出（延迟给响应送达留窗口）。
-    // UX4：托盘退出与本 handler 共用 graceful_shutdown（停 workers → flush WAL → exit）
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         crate::graceful_shutdown(&st, "网页停止服务");
@@ -1847,249 +2150,202 @@ pub(crate) async fn shutdown_server(State(st): State<Shared>) -> Response {
     Json(json!({"ok": true, "message": "服务将在 300ms 内退出"})).into_response()
 }
 
-pub(crate) fn plugin_not_found() -> Response {
-    detail_err(StatusCode::NOT_FOUND, "plugin not found").into_response()
-}
+#[cfg(test)]
+mod ls011_tests {
+    use super::*;
+    use crate::tests::helpers::{req, seed_schema, test_state_cfg_dir};
+    use http_body_util::BodyExt;
+    use ring::rand::SystemRandom;
+    use ring::signature::Ed25519KeyPair;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
-pub(crate) async fn plugin_logs(
-    State(st): State<Shared>,
-    AxPath(pid): AxPath<String>,
-    Query(q): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    // RA2-S7：日志 tail（默认 200 行，与 Python plugins.logs 同口径）
-    if st.plugins.scan(&st).iter().all(|p| p["id"] != pid) {
-        return plugin_not_found();
-    }
-    let tail = q
-        .get("tail")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(200)
-        .clamp(1, 1000);
-    Json(json!({"id": pid, "logs": st.plugins.logs(&st, &pid, tail)})).into_response()
-}
-
-pub(crate) async fn plugin_action(
-    State(st): State<Shared>,
-    AxPath(pid): AxPath<String>,
-    req: axum::http::Request<axum::body::Body>,
-) -> Response {
-    // RA2-S7：enable/disable/start/stop 按 URI 尾段分发（与 Python 同契约：
-    // enable/disable → {id,enabled}；start/stop → {id,status,detail}）
-    let action = req
-        .uri()
-        .path()
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_string();
-    match action.as_str() {
-        "enable" | "disable" => {
-            let on = action == "enable";
-            if st.plugins.set_enabled(&st, &pid, on) {
-                Json(json!({"id": pid, "enabled": on})).into_response()
-            } else {
-                plugin_not_found()
-            }
-        }
-        "start" | "stop" => {
-            let (ok, detail) = if action == "start" {
-                st.plugins.start(&st, &pid)
-            } else {
-                st.plugins.stop(&pid)
-            };
-            let status = if ok { "ok" } else { "error" };
-            Json(json!({"id": pid, "status": status, "detail": detail})).into_response()
-        }
-        _ => detail_err(StatusCode::BAD_REQUEST, "未知插件动作").into_response(),
-    }
-}
-
-// ---- 告警自检（真实发送：复用 ls-dispatch，渠道 URL 读 env） ----
-
-pub(crate) fn asset_lock_path(st: &Shared) -> std::path::PathBuf {
-    // 查找顺序：数据目录祖先 → 安装根（发行包）→ 仓库相对（开发布局）
-    let install_root = crate::deploy::default_install_root();
-    std::path::Path::new(&st.data_dir)
-        .ancestors()
-        .map(std::path::Path::to_path_buf)
-        .chain(std::iter::once(install_root))
-        .find_map(|p| {
-            p.join("scripts/assets.lock.json")
-                .is_file()
-                .then(|| p.join("scripts/assets.lock.json"))
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from("scripts/assets.lock.json"))
-}
-
-pub(crate) async fn ppe_download(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
-    if !body
-        .get("confirm_license")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return detail_err(
-            StatusCode::BAD_REQUEST,
-            "必须先确认实验服模型的数据集许可说明",
-        )
-        .into_response();
-    }
-    let lock_path = asset_lock_path(&st);
-    let Ok(lock_raw) = std::fs::read_to_string(&lock_path) else {
-        return (
-            StatusCode::NOT_FOUND,
-            // P2-6（安全审计）：错误体不回显内部绝对路径
-            Json(json!({"detail": "未找到 assets.lock.json：本安装包可能未内置实验服模型，请更新到随包版本（0.3.1+）"})),
-        )
-            .into_response();
-    };
-    let Ok(lock) = serde_json::from_str::<Value>(&lock_raw) else {
-        return detail_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "assets.lock.json 解析失败",
-        )
-        .into_response();
-    };
-    let assets = match lock.get("assets").and_then(|v| v.as_object()) {
-        Some(a) => a,
-        None => {
-            return detail_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "assets.lock.json 缺 assets",
-            )
-            .into_response()
-        }
-    };
-    // SSRF 防护对齐 Python _allowed_hosts：白名单域名只来自锁文件 urls
-    let mut allowed_hosts: Vec<String> = Vec::new();
-    for spec in assets.values() {
-        if let Some(urls) = spec.get("urls").and_then(|v| v.as_array()) {
-            for u in urls {
-                if let Some(url) = u.as_str() {
-                    if let Some(host) = url::host_of(url) {
-                        if !allowed_hosts.contains(&host) {
-                            allowed_hosts.push(host);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let models_dir = std::path::Path::new(&st.data_dir).join("models");
-    std::fs::create_dir_all(&models_dir).ok();
-    let mut downloaded = Vec::new();
-    for name in ["yolo11n_ppe.onnx", "yolo11n_ppe.classes.txt"] {
-        let Some(spec) = assets.get(name) else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"detail": format!("锁文件缺资产: {name}")})),
-            )
-                .into_response();
-        };
-        let want_sha = spec.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
-        let want_size = spec.get("size").and_then(|v| v.as_i64()).unwrap_or(-1);
-        let out = models_dir.join(name);
-        // 已装且哈希正确 → 跳过重复下载
-        if let Ok(existing) = std::fs::read(&out) {
-            if existing.len() as i64 == want_size && sha256_hex(&existing) == want_sha {
-                downloaded.push(json!({"name": name, "cached": true}));
-                continue;
-            }
-        }
-        let mut ok = false;
-        let mut last_err = String::new();
-        let urls: Vec<String> = spec
-            .get("urls")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for url in &urls {
-            // 白名单 + https 校验（与 Python _check_url 同口径）
-            let Some(host) = url::host_of(url) else {
-                continue;
-            };
-            if !allowed_hosts.contains(&host) || !url.starts_with("https://") {
-                last_err = format!("url 不在白名单或非 https: {url}");
-                continue;
-            }
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .timeout_global(Some(std::time::Duration::from_secs(60)))
-                .build()
-                .into();
-            match agent.get(url).call() {
-                Ok(resp) => {
-                    // P2-8（安全审计）：流式下载 + want_size 提前截断——
-                    // 原 read_to_end 无上限，白名单源被攻陷时可内存耗尽
-                    let mut bytes: Vec<u8> = Vec::with_capacity(want_size.max(0) as usize);
-                    use std::io::Read;
-                    let mut reader = resp.into_body().into_reader();
-                    let mut overflow = false;
-                    let mut io_err = false;
-                    loop {
-                        let mut chunk = [0u8; 65536];
-                        match reader.read(&mut chunk) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                bytes.extend_from_slice(&chunk[..n]);
-                                if (bytes.len() as i64) > want_size {
-                                    overflow = true;
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                io_err = true;
-                                break;
-                            }
-                        }
-                    }
-                    if io_err {
-                        last_err = "下载中断".into();
-                        continue;
-                    }
-                    if overflow {
-                        last_err = "响应超过期望大小（已截断）".into();
-                        continue;
-                    }
-                    let got_sha = sha256_hex(&bytes);
-                    if got_sha != want_sha || bytes.len() as i64 != want_size {
-                        last_err = format!("SHA256/大小校验失败（got {got_sha}）");
-                        continue;
-                    }
-                    if std::fs::write(&out, &bytes).is_err() {
-                        last_err = "写盘失败".into();
-                        continue;
-                    }
-                    ok = true;
+    fn spawn_stub_http(
+        routes: Vec<(String, u16, String)>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected = routes.len();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected {
+                let Ok((mut stream, _)) = listener.accept() else {
                     break;
-                }
-                Err(e) => {
-                    last_err = format!("下载失败: {e}");
-                    continue;
-                }
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let path = req_text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (code, body) = routes
+                    .iter()
+                    .find(|(p, _, _)| p == path)
+                    .map(|(_, c, b)| (*c, b.as_str()))
+                    .unwrap_or((404, "not found"));
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
             }
-        }
-        if !ok {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"detail": format!("资产 {name} 下载/校验失败: {last_err}")})),
-            )
-                .into_response();
-        }
-        downloaded.push(json!({"name": name, "cached": false}));
+        });
+        (format!("http://{addr}"), handle)
     }
-    let model_path = models_dir.join("yolo11n_ppe.onnx");
-    with_store(&st, |s| {
-        s.settings_set(&[
-            ("ppe_model", &model_path.to_string_lossy()),
-            ("ppe.output_format", "auto"),
-        ])?;
-        Ok(Json(json!({"ok": true, "installed": true, "mode": "ppe",
-                       "downloaded": downloaded,
-                       "model_path": model_path.to_string_lossy(),
-                       "note": "已生效并写入 app_settings；env LS_PPE_MODEL 优先级更高"}))
-        .into_response())
-    })
+
+    #[test]
+    fn update_check_falls_back_on_403_and_verifies_minisig() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let manifest_body = json!({
+            "version": "1.2.0",
+            "channel": "stable",
+            "published_at": "2026-12-17T10:00:00",
+            "platforms": {
+                "windows-x64-setup": {
+                    "url": "https://github.com/windyxyz/LabSentinel/releases/download/v1.2.0/LabSentinel-setup-1.2.0.exe",
+                    "sha256": "abcd1234"
+                }
+            },
+            "mirrors": ["https://mirror.example.org/latest.json"]
+        })
+        .to_string();
+        let (pub_txt, sig_txt) = crate::minisig::sign_for_test(
+            &kp,
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            manifest_body.as_bytes(),
+            "file:latest.json",
+            true,
+        );
+        let (base, handle) = spawn_stub_http(vec![
+            ("/primary/latest.json".into(), 403, "rate limited".into()),
+            ("/mirror/latest.json".into(), 200, manifest_body.clone()),
+            ("/mirror/latest.json.minisig".into(), 200, sig_txt),
+        ]);
+        let sources = vec![
+            format!("{base}/primary/latest.json"),
+            format!("{base}/mirror/latest.json"),
+        ];
+        let res = check_update_from_sources("0.9.6", &sources, Some(&pub_txt), true, "");
+        handle.join().unwrap();
+        assert_eq!(res["update_available"], true);
+        assert_eq!(res["latest"], "1.2.0");
+        assert_eq!(res["used_mirror"], true);
+        assert_eq!(res["rate_limited"], true);
+        assert_eq!(res["signature_verified"], true);
+        assert_eq!(res["signature_status"], "verified");
+        assert_eq!(res["attempts"].as_array().unwrap().len(), 2);
+
+        // 篡改正文必被拒绝（update_available=false, signature_status="invalid"）
+        let tampered = manifest_body.replace("1.2.0", "9.9.9");
+        let (_, good_sig) = crate::minisig::sign_for_test(
+            &kp,
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            manifest_body.as_bytes(),
+            "file:latest.json",
+            true,
+        );
+        let (base2, handle2) = spawn_stub_http(vec![
+            ("/latest.json".into(), 200, tampered),
+            ("/latest.json.minisig".into(), 200, good_sig),
+        ]);
+        let bad_res = check_update_from_sources(
+            "0.9.6",
+            &[format!("{base2}/latest.json")],
+            Some(&pub_txt),
+            true,
+            "",
+        );
+        handle2.join().unwrap();
+        assert_eq!(bad_res["update_available"], false);
+        assert_eq!(bad_res["signature_verified"], false);
+        assert_eq!(bad_res["signature_status"], "invalid");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_bundle_includes_gpu_compute_failed_deliveries_and_redacted_crash_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("diag_ls011.db");
+        seed_schema(&db);
+        let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
+        let cid = store
+            .add_camera_full("cam-diag", "unused.mp4", "file", "")
+            .unwrap();
+        let eid = store
+            .add_event(&ls_store::NewEvent {
+                ts: "2026-12-17T10:00:00",
+                camera_id: cid,
+                type_: "enter_no_ppe",
+                level: 2,
+                track_id: 1,
+                detail: "test",
+                snapshot: None,
+            })
+            .unwrap();
+        let did = store.add_delivery(eid, "dingtalk").unwrap();
+        store
+            .update_delivery(
+                did,
+                "failed",
+                2,
+                Some("webhook failed https://user:topsecret@oapi.dingtalk.com/robot/send?token=abc123"),
+            )
+            .unwrap();
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        crate::logger::write_crash_record(
+            &logs_dir,
+            "main",
+            "src/main.rs:99",
+            "panic rtsp://admin:pass999@10.0.0.2/live",
+        )
+        .unwrap();
+
+        let st = test_state_cfg_dir(
+            db.to_str().unwrap(),
+            "",
+            false,
+            dir.path().to_str().unwrap(),
+        );
+        let app = crate::build_router(st);
+        let resp = req(&app, "GET", "/api/diagnostics/bundle.zip", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+
+        let mut sys_txt = String::new();
+        archive
+            .by_name("system.json")
+            .unwrap()
+            .read_to_string(&mut sys_txt)
+            .unwrap();
+        let sys_json: Value = serde_json::from_str(&sys_txt).unwrap();
+        assert!(sys_json.get("gpu_adapters").is_some());
+        assert!(sys_json.get("inference_devices").is_some());
+        assert!(sys_json.get("compute").is_some());
+        assert!(sys_json.get("hardware_validation").is_some());
+        assert!(sys_json.get("slow_inference").is_some());
+        assert!(sys_json.get("performance").is_some());
+
+        let mut fail_txt = String::new();
+        archive
+            .by_name("failed_deliveries.redacted.json")
+            .unwrap()
+            .read_to_string(&mut fail_txt)
+            .unwrap();
+        assert!(fail_txt.contains("dingtalk"));
+        assert!(!fail_txt.contains("topsecret"));
+        assert!(!fail_txt.contains("abc123"));
+
+        let mut crash_txt = String::new();
+        archive
+            .by_name("logs/crash.log")
+            .unwrap()
+            .read_to_string(&mut crash_txt)
+            .unwrap();
+        assert!(crash_txt.contains("[PANIC]"));
+        assert!(!crash_txt.contains("pass999"));
+    }
 }

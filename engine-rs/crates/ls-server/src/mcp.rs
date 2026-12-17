@@ -111,23 +111,27 @@ fn authorize(st: &Shared, request: &Request) -> Result<Principal, StatusCode> {
         .filter(|authority| !authority.as_str().contains('@'))
         .ok_or(StatusCode::FORBIDDEN)?;
     let host = authority.host().trim_matches(['[', ']']);
-    let client = st.access.request(request, host).client;
     let loopback = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .is_some_and(|peer| peer.0.ip().to_canonical().is_loopback());
+    let secure = request
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"));
     let local = loopback
         && crate::is_loopback_host(host)
         && !request.headers().contains_key("x-forwarded-for")
         && !request.headers().contains_key("forwarded");
     if !(local
         || policy.allow_lan
-            && client.secure
+            && secure
             && st
                 .trusted_hosts
                 .iter()
                 .any(|trusted| trusted.eq_ignore_ascii_case(host)))
-        || !origin_allowed(request, &authority, client.secure)
+        || !origin_allowed(request, &authority, secure)
     {
         return Err(StatusCode::FORBIDDEN);
     }

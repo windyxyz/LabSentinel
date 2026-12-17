@@ -33,7 +33,10 @@ const recordingStates = {
 const recordingReasons = {
   interrupted: '程序在保存前中断', source_ended: '输入流中断或结束', timestamp_discontinuity: '输入流的时间戳中断',
   timed_out: '等待录像片段超时', no_keyframe: '没有可用于回放的关键帧', buffer_limit: '超出短时缓存上限',
-  busy: '机位的并发录像已满', unsupported_codec: '源编码无法直接封装', invalid_stream: '未收到可用的原编码数据',
+  storage_quota: '达到存储配额，录像未保存', storage_space: '磁盘剩余空间不足，录像未保存',
+  storage_budget_unavailable: '无法确认磁盘空间，录像未保存',
+  storage_clip_limit: '转码片段超出可用空间或单片限额，未保存不完整录像',
+  busy: '并发录像已满', unsupported_codec: '源编码无法直接封装', invalid_stream: '未收到可用的原编码数据',
   write_failed: '无法写入录像文件', database_failed: '无法保存录像索引', encode_failed: '无法生成可回放的录像',
   worker_start_failed: '无法启动录像处理', unavailable: '原编码录像不可用', invalid_window: '录像范围超出缓存',
 }
@@ -99,7 +102,8 @@ async function load() {
         <dt>事件录像</dt>
         <dd>{{ recordingStates[recording.state] || '录像状态未知' }}<template v-if="recording.codec"> · {{ recording.codec.toUpperCase() }}</template></dd>
         <dd v-if="recording.start_ts && recording.end_ts">{{ recording.start_ts }} 至 {{ recording.end_ts }}</dd>
-        <dd v-if="recordingReasons[recording.reason]">{{ recordingReasons[recording.reason] }}</dd>
+        <dd v-if="recording.state === 'original' && recording.reason === 'no_keyframe'">关键帧缓存不足，仅保留了已捕获的片段</dd>
+        <dd v-else-if="recordingReasons[recording.reason]">{{ recordingReasons[recording.reason] }}</dd>
       </template>
       <dt>AI 复核</dt>
       <dd v-if="review?.verdict">{{ label(review.verdict) }} · {{ percent(review.confidence) }}<template v-if="value.review_model"> · {{ value.review_model }}</template></dd>
@@ -113,7 +117,7 @@ async function load() {
 </template>
 
 <style scoped>
-.explanation { border-top: 1px solid var(--border); padding-block: 8px; }
+.explanation { border-top: 1px solid var(--divider); padding-block: 8px; }
 summary { cursor: pointer; font-weight: 600; }
 dl { margin-block: 8px; }
 dt { font-weight: 600; margin-top: 10px; }

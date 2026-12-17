@@ -6,7 +6,7 @@
 //! - 所有 Windows 子进程加 `CREATE_NO_WINDOW`（0x0800_0000）——杜绝控制台黑框闪现；
 //! - Drop 时先 kill 再 wait 兜底。
 
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 
 /// 受守护的子进程。Drop 终止并回收子进程，然后关闭 Job 句柄。
 pub struct ChildGuard {
@@ -25,6 +25,21 @@ impl ChildGuard {
         cmd.stdout(stdout)
             .stderr(Stdio::null())
             .stdin(Stdio::null());
+        Self::spawn_configured(cmd)
+    }
+
+    pub fn spawn_piped(mut cmd: Command) -> Result<(Self, ChildStdin, ChildStdout), String> {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut guard = Self::spawn_configured(cmd)?;
+        let child = guard.child.as_mut().ok_or("child does not exist")?;
+        let stdin = child.stdin.take().ok_or("child stdin does not exist")?;
+        let stdout = child.stdout.take().ok_or("child stdout does not exist")?;
+        Ok((guard, stdin, stdout))
+    }
+
+    fn spawn_configured(mut cmd: Command) -> Result<Self, String> {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -64,6 +79,16 @@ impl ChildGuard {
             .try_wait()
     }
 
+    pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        let status = self
+            .child
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("child was stopped"))?
+            .wait()?;
+        self.child.take();
+        Ok(status)
+    }
+
     /// 终止并回收。
     pub fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
@@ -75,6 +100,11 @@ impl ChildGuard {
     /// 子进程 PID（供状态接口展示）。
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(|c| c.id())
+    }
+
+    /// 供外层把子进程显式附着到全局 CPU 限额 Job。
+    pub fn raw_child(&self) -> Option<&std::process::Child> {
+        self.child.as_ref()
     }
 }
 

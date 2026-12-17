@@ -26,19 +26,19 @@ defineEmits(['retry'])
 </template>
 
 <style scoped>
-.as-loading { color: var(--text-secondary, #6b7280); padding: 14px 0; }
+.as-loading { color: var(--text-secondary); padding: 14px 0; }
 .as-error {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-  color: #dc2626; background: rgba(220, 38, 38, 0.08);
-  border: 1px solid rgba(220, 38, 38, 0.35);
+  color: var(--sys-critical); background: var(--sys-critical-bg);
+  border: 1px solid var(--sys-critical);
   border-radius: var(--overlay-radius, 8px); padding: 10px 12px; margin: 8px 0;
   font-size: 13px;
 }
 .as-error-msg { word-break: break-all; }
-.as-empty { color: var(--text-secondary, #6b7280); padding: 14px 0; }
+.as-empty { color: var(--text-secondary); padding: 14px 0; }
 .as-notice {
-  color: var(--text-secondary, #6b7280); font-size: 12px;
-  background: rgba(180, 83, 9, 0.08); border-radius: var(--overlay-radius, 8px);
+  color: var(--sys-caution); font-size: 12px;
+  background: var(--sys-caution-bg); border-radius: var(--overlay-radius, 8px);
   padding: 6px 10px; margin-bottom: 8px;
 }
 </style>

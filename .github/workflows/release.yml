@@ -54,8 +54,9 @@ jobs:
     # 中文日志统一 UTF-8（GBK 控制台 charmap 会炸）
     env:
       PYTHONIOENCODING: "utf-8"
-      LS_RELEASE_VULKAN: ${{ inputs.publish_preview_096 }}
-      LS_RELEASE_ZIP: ${{ inputs.publish_preview_096 && 'labsentinel-vulkan-probe-*.zip' || 'labsentinel-rust-*.zip' }}
+      LS_RELEASE_VULKAN: "true"
+      LS_RELEASE_ZIP: "labsentinel-rust-*.zip"
+      LS_RELEASE_STAGING: "Resources/dist/rust/labsentinel-server"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # stable
@@ -81,15 +82,8 @@ jobs:
       - name: build_rust --strict --zip
         shell: pwsh
         run: |
-          $buildArgs = @('--strict', '--zip')
-          $stage = 'Resources/dist/rust/labsentinel-server'
-          if ($env:LS_RELEASE_VULKAN -eq 'true') {
-            $buildArgs += @('--vulkan-probe', 'scripts/assets/ncnn-windows-x64.zip')
-            $stage = 'Resources/dist/rust/labsentinel-vulkan-probe'
-          }
-          python scripts/build_rust.py @buildArgs
+          python scripts/build_rust.py --strict --zip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "LS_RELEASE_STAGING=$stage" >> $env:GITHUB_ENV
       - name: 安装 Inno Setup 7.1.1（setup.exe 为必发布资产；choco 仅有 6.x，故用官方安装器 + 哈希校验）
         shell: pwsh
         run: |
@@ -152,7 +146,7 @@ jobs:
               (Get-FileHash -LiteralPath $index).Hash -ne $freshHash) {
             throw "重新安装未恢复候选文件：rc=$($p.ExitCode)"
           }
-          foreach ($f in @("labsentinel-server.exe", "VERSION", "web\index.html", "models\yolo11n.onnx", "models\yolo11n_ppe.onnx", "models\yolo11n_ppe.classes.txt", "onnxruntime.dll", "tools\ffmpeg\ffmpeg.exe", "tools\go2rtc.exe", "tools\go2rtc-LICENSE.txt")) {
+          foreach ($f in @("labsentinel-server.exe", "VERSION", "web\index.html", "models\yolo11n.onnx", "models\yolo11n_ppe.onnx", "models\yolo11n_ppe.classes.txt", "onnxruntime.dll", "vulkan\ncnn.dll.xz", "tools\ffmpeg\ffmpeg.exe", "tools\go2rtc.exe", "tools\go2rtc-LICENSE.txt")) {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "安装缺文件：$f" }
           }
           $group = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\LabSentinel"
@@ -227,16 +221,26 @@ jobs:
             throw 'SCM 注册或运行状态异常'
           }
           Wait-Ready 8000
-          $protected = Invoke-WebRequest 'http://127.0.0.1:8000/api/events' -SkipHttpErrorCheck
-          if ($protected.StatusCode -ne 401) { throw '未认证请求可读取服务模式事件' }
+          $localEvents = Invoke-WebRequest 'http://127.0.0.1:8000/api/events' -SkipHttpErrorCheck
+          if ($localEvents.StatusCode -ne 200) { throw "本机回环读取服务模式事件失败：HTTP $($localEvents.StatusCode)" }
+          $remoteBlocked = Invoke-WebRequest 'http://127.0.0.1:8000/api/events' `
+            -Headers @{ 'X-Forwarded-For' = '192.0.2.10' } -SkipHttpErrorCheck
+          if ($remoteBlocked.StatusCode -ne 403) { throw "未授权非回环请求未被 403 拦截：HTTP $($remoteBlocked.StatusCode)" }
           $group = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'LabSentinel'
           $desktopLink = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'LabSentinel.lnk'
           if (!(Test-Path (Join-Path $group 'LabSentinel.lnk')) -or !(Test-Path $desktopLink)) {
             throw '服务安装未创建公共快捷方式'
           }
           $data = Join-Path $root 'service-data'
-          $tokenLine = Get-Content (Join-Path $data 'network.env') | Where-Object { $_ -like 'LS_ADMIN_TOKEN=*' }
-          $headers = @{ 'x-admin-token' = ($tokenLine -split '=', 2)[1] }
+          $headers = @{}
+          $netEnv = Join-Path $data 'network.env'
+          if (Test-Path $netEnv) {
+            $tokenLine = Get-Content $netEnv | Where-Object { $_ -like 'LS_ADMIN_TOKEN=*' } | Select-Object -First 1
+            if ($tokenLine) {
+              $tok = ($tokenLine -split '=', 2)[1].Trim()
+              if ($tok) { $headers['x-admin-token'] = $tok }
+            }
+          }
           $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
           $probe.Start()
           $port = $probe.LocalEndpoint.Port
@@ -382,7 +386,10 @@ jobs:
         working-directory: dist
         run: |
           sha256sum --check --strict SHA256SUMS-rust.txt
+          if gh release view v0.9.6 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete v0.9.6 --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
           gh release create v0.9.6 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
             --title 'LabSentinel v0.9.6 预览版' \
             --notes-file ../docs/releases/release-notes-v0.9.6.md \
-            labsentinel-vulkan-probe-0.9.6-*.zip LabSentinel-setup-0.9.6.exe SHA256SUMS-rust.txt
+            labsentinel-rust-0.9.6-*.zip LabSentinel-setup-0.9.6.exe SHA256SUMS-rust.txt

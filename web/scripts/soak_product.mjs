@@ -13,7 +13,7 @@ import { parseArgs, promisify } from 'node:util'
 import { chromium } from 'playwright'
 
 const { values } = parseArgs({ options: {
-  package: { type: 'string' }, out: { type: 'string' }, backend: { type: 'string', default: 'cpu' },
+  package: { type: 'string' }, out: { type: 'string' }, backend: { type: 'string', default: 'dml' },
   'gpu-id': { type: 'string' },
   cameras: { type: 'string', default: '1' }, seconds: { type: 'string' }, warmup: { type: 'string', default: '0' },
   sample: { type: 'string', default: '10' }, 'outage-every': { type: 'string', default: '0' },
@@ -25,7 +25,7 @@ const { values } = parseArgs({ options: {
   'latency-hud': { type: 'boolean', default: false },
 } })
 assert(values.package && values.out && values.seconds, 'Specify --package, --out and --seconds')
-assert(['cpu', 'dml', 'auto_vulkan'].includes(values.backend), 'Invalid backend')
+assert(['dml', 'auto_vulkan'].includes(values.backend), 'Invalid backend (use dml or auto_vulkan)')
 function seconds(key, minimum) {
   const value = Number(values[key])
   assert(Number.isSafeInteger(value) && value >= minimum, 'Invalid --' + key)
@@ -64,7 +64,6 @@ const go2rtc = join(pkg, 'tools', 'go2rtc.exe')
 const binary = join(pkg, 'labsentinel-server.exe')
 const dbPath = join(data, 'labsentinel.db')
 const reportPath = join(output, 'report.json')
-const admin = randomBytes(32).toString('hex')
 const ids = []
 const ownedMediaPids = new Set()
 const exec = promisify(execFile)
@@ -133,7 +132,7 @@ async function until(check, label, timeout = 45_000) {
 async function app(path, method = 'GET', json, timeout = 6000) {
   const reply = await fetch(origin + path, {
     method, signal: AbortSignal.timeout(timeout),
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': admin },
+    headers: { 'Content-Type': 'application/json' },
     body: json === undefined ? undefined : JSON.stringify(json),
   })
   assert(reply.ok, method + ' ' + path + ' returned ' + reply.status)
@@ -210,7 +209,7 @@ async function movingWall() {
   return (await frames()).some((count, index) => count > (before[index] ?? 0))
 }
 
-const target = { cpu: 'CPU', dml: 'DirectML(GPU)', auto_vulkan: 'Vulkan(GPU)' }[values.backend]
+const target = { dml: 'DirectML(GPU)', auto_vulkan: 'Vulkan(GPU)' }[values.backend]
 async function measuredCameras() {
   assert(server.exitCode === null && server.signalCode === null, 'product process exited')
   const system = await app('/api/system')
@@ -235,35 +234,66 @@ async function writeSample() {
   report.maxDecodedStreams = Math.max(report.maxDecodedStreams ?? 0, wall.decodedStreams)
 }
 
-async function checkEventClip() {
+async function readableEventClips(count) {
   const events = array(await app('/api/events?limit=100'), 'events')
+  const clips = new Map()
   for (const event of events) {
-    if (!ids.includes(event.camera_id) || event.has_video !== true) continue
+    if (!ids.includes(event.camera_id) || event.has_video !== true || clips.has(event.camera_id)) continue
     const part = await fetch(origin + '/api/events/' + event.id + '/video', {
-      headers: { 'X-Admin-Token': admin, Range: 'bytes=0-31' }, signal: AbortSignal.timeout(4000),
+      headers: { Range: 'bytes=0-31' }, signal: AbortSignal.timeout(4000),
     })
     const bytes = Buffer.from(await part.arrayBuffer())
     if (part.status === 206 && part.headers.get('content-range')?.startsWith('bytes 0-31/') &&
-      bytes.byteLength === 32 && bytes.toString('ascii', 4, 8) === 'ftyp') return event.id
+      bytes.byteLength === 32 && bytes.toString('ascii', 4, 8) === 'ftyp') {
+      clips.set(event.camera_id, event)
+      if (clips.size === count) break
+    }
   }
-  return null
+  return [...clips.values()]
 }
 
-async function checkClipPlayback(event) {
-  const context = await browser.newContext({ extraHTTPHeaders: { 'X-Admin-Token': admin } })
+async function checkClipPlayback(events) {
+  const context = await browser.newContext()
   try {
-    const playback = await context.newPage()
-    const testPage = origin + '/soak-clip'
-    await context.route(testPage, route => route.fulfill({
-      contentType: 'text/html',
-      body: `<video muted autoplay src="/api/events/${event}/video"></video>`,
+    await context.addInitScript(() => {
+      localStorage.setItem('ls-welcome-done', '1')
+    })
+    const players = await Promise.all(events.map(async event => {
+      const playback = await context.newPage()
+      await playback.goto(origin + '/#/events?event=' + event.id)
+      const player = playback.getByLabel('事件视频回放', { exact: true })
+      await player.waitFor({ state: 'visible', timeout: 12_000 })
+      assert(new URL(await player.getAttribute('src'), origin).pathname.endsWith('/' + event.id + '/video'),
+        'event detail opened a different clip')
+      return player
     }))
-    await playback.goto(testPage)
-    await playback.waitForFunction(() => {
-      const video = document.querySelector('video')
-      return video?.videoWidth > 0 && video.getVideoPlaybackQuality().totalVideoFrames > 1
-    }, null, { timeout: 12_000 })
-    assert(await movingWall(), 'wall stopped decoding during evidence playback')
+    await Promise.all(players.map(player => player.evaluate(async video => {
+      video.muted = true
+      await video.play()
+    }, undefined, { timeout: 12_000 })))
+    const times = () => Promise.all(players.map(player => player.evaluate(video => ({
+      time: video.currentTime, decoded: video.getVideoPlaybackQuality().totalVideoFrames, ended: video.ended,
+    }), undefined, { timeout: 2500 })))
+    const before = await measuredCameras()
+    const start = await times()
+    const wallMoving = await movingWall()
+    const end = await times()
+    const after = await measuredCameras()
+    report.parallelPlayback = {
+      clips: events.map((event, index) => ({
+        event: event.id, camera: event.camera_id, start: start[index], end: end[index],
+      })),
+      detection: ids.map((camera, index) => ({
+        camera, before: before[index]?.inferred, after: after[index]?.inferred,
+      })),
+      wallMoving,
+    }
+    assert(wallMoving, 'wall stopped decoding during evidence playback')
+    assert(report.parallelPlayback.clips.every(({ start, end }) =>
+      !start.ended && end.time > start.time && end.decoded > start.decoded),
+    'event players did not decode new frames in the same interval')
+    assert(report.parallelPlayback.detection.every(({ before, after }) =>
+      Number.isInteger(before) && after > before), 'analysis did not advance during evidence playback')
   } finally {
     await context.close()
   }
@@ -331,8 +361,8 @@ try {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(LS_|ORT_)/i.test(key)))
   Object.assign(env, {
     LS_HOST: '127.0.0.1', LS_PORT: String(appPort), LS_DATA_DIR: data, LS_DB_PATH: dbPath,
-    LS_INSTALL_DIR: install, LS_WEB_DIST: join(install, 'web'), LS_AUTH_READ_PROTECTED: '1',
-    LS_ADMIN_TOKEN: admin, LS_LAUNCHER_NO_BROWSER: '1', LS_ANALYSIS_FPS: '5', LS_FFMPEG: ffmpeg,
+    LS_INSTALL_DIR: install, LS_WEB_DIST: join(install, 'web'),
+    LS_LAUNCHER_NO_BROWSER: '1', LS_ANALYSIS_FPS: '5', LS_FFMPEG: ffmpeg,
     ORT_DYLIB_PATH: join(pkg, 'onnxruntime.dll'), LS_GO2RTC: go2rtc, LS_GO2RTC_PORT: String(mediaApi),
     LS_GO2RTC_RTSP_LISTEN: '127.0.0.1:' + mediaRtsp, LS_GO2RTC_WEBRTC_LISTEN: ':' + mediaRtc,
   })
@@ -362,10 +392,9 @@ try {
   page = await browser.newPage({ viewport: { width: 1600, height: 1000 } })
   page.on('crash', () => { wallFailure = 'page crashed' })
   browser.on('disconnected', () => { wallFailure = 'browser disconnected' })
-  await page.addInitScript(token => {
-    localStorage.setItem('admin_token', token)
+  await page.addInitScript(() => {
     localStorage.setItem('ls-welcome-done', '1')
-  }, admin)
+  })
   await page.goto(origin + '/#/wall')
   await page.getByLabel('宫格切换').selectOption(String(cameras))
   await until(async () => (await measuredCameras()).every(row => row?.inferred > 0), 'camera warmup')
@@ -439,9 +468,13 @@ try {
   }
   await writeSample()
   report.elapsedMs = Math.round(performance.now() - start)
-  report.eventClipId = await checkEventClip()
-  assert.notEqual(report.eventClipId, null, 'no readable event clip was produced')
-  await checkClipPlayback(report.eventClipId)
+  const clipCount = Math.min(2, cameras)
+  const clips = await until(async () => {
+    const available = await readableEventClips(clipCount)
+    return available.length === clipCount && available
+  }, 'readable clips on separate cameras', 12_000)
+  report.eventClipId = clips[0].id
+  await checkClipPlayback(clips)
   report.eventClipPlayback = true
   if (values['latency-hud']) {
     await page.bringToFront()

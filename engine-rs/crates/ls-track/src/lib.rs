@@ -121,7 +121,11 @@ impl STrack {
         let m = self.mean.take().unwrap();
         let c = self.covariance.take().unwrap();
         let tlwh64: [f64; 4] = tlbr_to_tlwh(det.box_).map(|v| v as f64);
-        if std::env::var("LS_DEBUG_STATE").is_ok() {
+        let debug_state = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var("LS_DEBUG_STATE").is_ok())
+        };
+        if debug_state {
             let diag: Vec<f64> = (0..8).map(|i| c.0[i][i]).collect();
             eprintln!(
                 "[kf] f={frame_id} pre_mean={:.4},{:.4},{:.6},{:.4} pre_cov_diag={diag:?} det_tlwh={tlwh64:?}",
@@ -129,7 +133,7 @@ impl STrack {
             );
         }
         let (nm, nc) = kalman::update(m, &c, tlwh_to_xyah_f64(tlwh64));
-        if std::env::var("LS_DEBUG_STATE").is_ok() {
+        if debug_state {
             let diag: Vec<f64> = (0..8).map(|i| nc.0[i][i]).collect();
             eprintln!(
                 "[kf] f={frame_id} post_mean={:.4},{:.4},{:.6},{:.4} post_cov_diag={diag:?}",
@@ -477,8 +481,6 @@ impl ByteTrack {
     pub fn update(&mut self, detections: &[Detection]) -> Vec<([f32; 4], i64)> {
         self.frame_id += 1;
         let frame_id = self.frame_id;
-        let mut activated: Vec<usize> = vec![];
-        let mut refind: Vec<usize> = vec![];
 
         // L1：输出=输入检测框原样 × 回配 tracker_id（见 update() 末段 match-back）
         let mut dets_high: Vec<(usize, Detection)> = vec![];
@@ -532,13 +534,26 @@ impl ByteTrack {
             .collect();
         let det_scores: Vec<f32> = dets_high.iter().map(|(_, d)| d.score).collect();
         let cost = fuse_score(iou_cost_matrix_f64(&pool_tlbrs, &det_tlbrs), &det_scores);
-        let cost_dbg: Vec<Vec<f32>> = cost
-            .iter()
-            .map(|r| r.iter().map(|v| (v * 1000.0).round() / 1000.0).collect())
-            .collect();
+        let debug_match = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var("LS_DEBUG_MATCH").is_ok())
+        };
+        let cost_dbg = if debug_match {
+            Some(
+                cost.iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|v| (v * 1000.0).round() / 1000.0)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
         let (matches, u_track, u_detection) =
             linear_assignment_thresh(cost, dets_high.len(), self.cfg.minimum_matching_threshold);
-        if std::env::var("LS_DEBUG_MATCH").is_ok() {
+        if let Some(cost_dbg) = cost_dbg {
             eprintln!(
                 "[match] frame={frame_id} pool={:?} dets={:?} matches={matches:?} u_track={u_track:?} u_det={u_detection:?} pool_tlbrs={pool_tlbrs:?} det_tlbrs={det_tlbrs:?} cost={:?}",
                 pool.iter().map(|(i, tr)| {
@@ -560,14 +575,8 @@ impl ByteTrack {
             };
             if t.state == TrackState::Tracked {
                 t.update(&dets_high[idet].1, frame_id, &mut self.external_counter);
-                if is_t {
-                    activated.push(i);
-                }
             } else {
                 t.re_activate(&dets_high[idet].1, frame_id);
-                if is_t {
-                    refind.push(i);
-                }
             }
         }
 
@@ -608,14 +617,8 @@ impl ByteTrack {
             };
             if t.state == TrackState::Tracked {
                 t.update(&dets_second[idet].1, frame_id, &mut self.external_counter);
-                if is_t {
-                    activated.push(i);
-                }
             } else {
                 t.re_activate(&dets_second[idet].1, frame_id);
-                if is_t {
-                    refind.push(i);
-                }
             }
         }
         for &k in u_track2.iter() {
@@ -643,7 +646,7 @@ impl ByteTrack {
             .collect();
         let rem_scores: Vec<f32> = remaining.iter().map(|(_, d)| d.score).collect();
         let cost3 = fuse_score(iou_cost_matrix_f64(&unconf_tlbrs, &rem_tlbrs), &rem_scores);
-        if std::env::var("LS_DEBUG_MATCH").is_ok() {
+        if debug_match {
             eprintln!(
                 "[round3] frame={frame_id} unconf={:?} rem={:?} cost3={:?}",
                 unconfirmed_idx
@@ -670,7 +673,6 @@ impl ByteTrack {
         for (itracked, idet) in matches3 {
             let i = unconfirmed_idx[itracked];
             self.tracked[i].update(&remaining[idet].1, frame_id, &mut self.external_counter);
-            activated.push(i);
         }
         for &k in u_unconf.iter() {
             self.tracked[unconfirmed_idx[k]].state = TrackState::Removed;
@@ -693,7 +695,7 @@ impl ByteTrack {
             );
             // supervision：activate 的新 track 首帧 is_activated=False（frame_id!=1），
             // 不进输出（下一帧 update 达标后才输出）——检测与 Python 语义一致
-            if std::env::var("LS_DEBUG_MATCH").is_ok() {
+            if debug_match {
                 eprintln!(
                     "[step4] frame={frame_id} new_track ext={} activated={} box={:?}",
                     track.external_track_id, track.is_activated, remaining[k].1.box_

@@ -297,6 +297,35 @@ pub(crate) fn reload_verifier(st: &Shared, store: &ls_store::Store, before: &Det
         .count()
 }
 
+pub(crate) fn reload_verifier_unlocked(st: &Shared, before: &DetectCfg) -> usize {
+    let cids: Vec<i64> = st
+        .pool
+        .with_read(|store| {
+            let after = DetectCfg::for_role(store, Path::new(&st.data_dir), "verifier");
+            if before == &after {
+                return Ok(Vec::new());
+            }
+            Ok(store
+                .cameras()?
+                .into_iter()
+                .filter(|camera| {
+                    matches!(
+                        camera.status.as_str(),
+                        "running" | "starting" | "reconnecting"
+                    )
+                })
+                .filter(|camera| {
+                    [before, &after]
+                        .iter()
+                        .any(|cfg| effective_mode(&camera.analyzer, &cfg.mode) != "local")
+                })
+                .map(|camera| camera.id)
+                .collect())
+        })
+        .unwrap_or_default();
+    crate::worker::restart_cameras_unlocked(st, &cids)
+}
+
 /// 相机级覆盖解析：`default`=跟随全局；`rust`/`python`（历史）=仅本地；
 /// `vlm`=仅 API；`cascade`=协作。未知值回退全局。
 pub fn effective_mode(analyzer: &str, global_mode: &str) -> String {
@@ -528,12 +557,8 @@ pub fn usage_today(s: &ls_store::Store, cfg: &DetectCfg) -> Usage {
 /// 调用计数 +1（跨天自动归零，进程级加锁防并发丢更新）。返回 {计后是否已达预算, 计后计数}。
 #[cfg(test)]
 pub fn usage_bump(s: &ls_store::Store, cfg: &DetectCfg) -> (bool, u64) {
-    let _g = USAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut u = usage_today(s, cfg);
-    u.count += 1;
-    let _ = s.setting_set("detect.usage.date", &u.date);
-    let _ = s.setting_set("detect.usage.count", &u.count.to_string());
-    (u.exhausted(), u.count)
+    let (_, count) = usage_try_consume(s, cfg, false);
+    (cfg.daily_budget > 0 && count >= cfg.daily_budget, count)
 }
 
 /// 原子扣减今日额度（LS-041 修复 off-by-one：先判超限再自增，预算 N 精确允许 N 次调用；
@@ -543,21 +568,29 @@ pub fn usage_try_consume(
     cfg: &DetectCfg,
     enforce_budget: bool,
 ) -> (bool, u64) {
+    usage_commit(s, cfg, enforce_budget, || Ok(()))
+        .unwrap_or_else(|_| (true, usage_today(s, cfg).count))
+}
+
+// The optional durable person marker and the debit either both commit or both roll back.
+pub(crate) fn usage_commit(
+    s: &ls_store::Store,
+    cfg: &DetectCfg,
+    enforce_budget: bool,
+    record: impl FnOnce() -> rusqlite::Result<()>,
+) -> rusqlite::Result<(bool, u64)> {
     let _g = USAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tx = s.conn().unchecked_transaction()?;
     let u = usage_today(s, cfg);
     if enforce_budget && u.exhausted() {
-        return (true, u.count);
+        return Ok((true, u.count));
     }
     let next = u.count.saturating_add(1);
-    if s.settings_set(&[
-        ("detect.usage.date", &u.date),
-        ("detect.usage.count", &next.to_string()),
-    ])
-    .is_err()
-    {
-        return (true, u.count);
-    }
-    (false, next)
+    s.setting_set("detect.usage.date", &u.date)?;
+    s.setting_set("detect.usage.count", &next.to_string())?;
+    record()?;
+    tx.commit()?;
+    Ok((false, next))
 }
 
 // ---- HTTP handlers（新增三条，不改既有契约）----
@@ -567,11 +600,128 @@ const PROVIDERS: [&str; 3] = ["openai_compat", "ollama", "gemini"];
 const TRIGGERS: [&str; 3] = ["persons", "rules", "both"];
 const ON_NEGATIVE: [&str; 2] = ["keep", "suppress"];
 
+const VALID_STEPS: [&str; 4] = ["person_detect", "ppe_local", "coat_confirm", "vlm_review"];
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PipelineStepConfig {
+    pub id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineConfig {
+    pub steps: Vec<PipelineStepConfig>,
+}
+
+pub fn recommended_pipeline(mode: &str) -> Vec<PipelineStepConfig> {
+    let vlm_on = matches!(mode, "api" | "cascade");
+    let cv_on = mode != "api";
+    vec![
+        PipelineStepConfig {
+            id: "person_detect".into(),
+            enabled: true,
+        },
+        PipelineStepConfig {
+            id: "ppe_local".into(),
+            enabled: cv_on,
+        },
+        PipelineStepConfig {
+            id: "coat_confirm".into(),
+            enabled: cv_on,
+        },
+        PipelineStepConfig {
+            id: "vlm_review".into(),
+            enabled: vlm_on,
+        },
+    ]
+}
+
+pub fn validate_pipeline_order(
+    mode: &str,
+    steps: &[PipelineStepConfig],
+) -> Result<Vec<PipelineStepConfig>, String> {
+    let mut normalized = Vec::with_capacity(VALID_STEPS.len());
+    let mut order_seen: Vec<usize> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for step in steps {
+        let id = step.id.trim().to_string();
+        let Some(expected_idx) = VALID_STEPS.iter().position(|&v| v == id) else {
+            return Err(format!("不支持的识别步骤: {id}"));
+        };
+        if !seen.insert(id.clone()) {
+            return Err(format!("识别步骤重复: {id}"));
+        }
+        if let Some(&last) = order_seen.last() {
+            if expected_idx < last {
+                return Err("识别流程为固定拓扑顺序（人员检测 → PPE/实验服 → 白大褂复核 → 多模态复核），不允许重排".into());
+            }
+        }
+        order_seen.push(expected_idx);
+        normalized.push(PipelineStepConfig {
+            id,
+            enabled: step.enabled,
+        });
+    }
+    let enabled_of = |id: &str| normalized.iter().any(|s| s.id == id && s.enabled);
+    if !enabled_of("person_detect") {
+        return Err("当前管线依赖「人员检测」作为输入基座，不可关闭".into());
+    }
+    if enabled_of("coat_confirm") && !enabled_of("ppe_local") {
+        return Err("「白大褂二次复核」依赖「PPE / 实验服识别」，须先启用 PPE".into());
+    }
+    if enabled_of("vlm_review") && mode == "local" {
+        return Err(
+            "「仅本地检测」模式下不能启用「多模态复核」；请切换为「本地+API 协作」或「仅多模态」"
+                .into(),
+        );
+    }
+    Ok(normalized)
+}
+
+pub fn load_pipeline_config(s: &ls_store::Store, mode: &str) -> PipelineConfig {
+    let ppe_on = s
+        .setting_get("ppe.enabled")
+        .ok()
+        .flatten()
+        .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off" | "no"));
+    let coat_confirm_on = s
+        .setting_get("ppe.coat_confirm_enabled")
+        .ok()
+        .flatten()
+        .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off" | "no"));
+    let vlm_on = matches!(mode, "api" | "cascade");
+    PipelineConfig {
+        steps: vec![
+            PipelineStepConfig {
+                id: "person_detect".into(),
+                enabled: true,
+            },
+            PipelineStepConfig {
+                id: "ppe_local".into(),
+                enabled: ppe_on && mode != "api",
+            },
+            PipelineStepConfig {
+                id: "coat_confirm".into(),
+                enabled: ppe_on && coat_confirm_on && mode != "api",
+            },
+            PipelineStepConfig {
+                id: "vlm_review".into(),
+                enabled: vlm_on,
+            },
+        ],
+    }
+}
+
 /// GET /api/detect/config——api_key 一律脱敏 ***（泄漏面控制）。
 pub(crate) async fn detect_config_get(State(st): State<Shared>) -> Response {
     with_store(&st, |s| {
         let cfg = DetectCfg::load(s, Path::new(&st.data_dir));
         let usage = usage_today(s, &cfg);
+        let adapters = crate::gpu_enum::adapters();
+        let pipeline = load_pipeline_config(s, &cfg.mode);
+        let compute = st.compute.status(&adapters);
+        let hardware_validation = hardware_validation_status(s, &st.version, &adapters);
+        let slow_inference = st.workers.slow_inference_status();
         Ok(Json(json!({
             "mode": cfg.mode,
             "vlm": {
@@ -597,6 +747,11 @@ pub(crate) async fn detect_config_get(State(st): State<Shared>) -> Response {
             "sensitivity": sensitivity_preset(s),
             "usage": {"date": usage.date, "count": usage.count,
                       "budget": usage.budget, "exhausted": usage.exhausted()},
+            "pipeline": {
+                "steps": pipeline.steps,
+                "recommended": recommended_pipeline(&cfg.mode),
+                "tracker_mode": "bytetrack",
+            },
             "runtime": {
                 "ep": runtime_ep_pref(s),
                 "backend": runtime_backend(s),
@@ -606,7 +761,10 @@ pub(crate) async fn detect_config_get(State(st): State<Shared>) -> Response {
                 "last_loaded_ep": ls_infer::yolo::ep_used(),
                 "adapter_index": legacy_runtime_adapter(s),
                 "effective_adapter_index": ls_infer::ort_session::directml_adapter(),
-                "adapters": crate::gpu_enum::adapters(),
+                "adapters": adapters,
+                "compute": compute,
+                "hardware_validation": hardware_validation,
+                "slow_inference": slow_inference,
             },
         }))
         .into_response())
@@ -640,40 +798,196 @@ pub fn perf_config(s: &ls_store::Store) -> Value {
         "motion_event_recording": motion_recording_enabled(s)})
 }
 
+/// LS-109：GPU 优先自动选路——不再把 `"cpu"` 作为持久启动后端（旧 `"cpu"` / `LS_GPU=0` 只触发暂停与显式确认）。
 pub(crate) fn runtime_backend(s: &ls_store::Store) -> String {
     s.setting_get("runtime.backend")
         .ok()
         .flatten()
-        .filter(|value| matches!(value.as_str(), "dml" | "cpu" | "auto_vulkan" | "vulkan"))
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|value| matches!(value.as_str(), "dml" | "auto" | "auto_vulkan" | "vulkan"))
         .unwrap_or_else(|| legacy_runtime_ep(s))
 }
 
 fn legacy_runtime_ep(s: &ls_store::Store) -> String {
-    s.setting_get("runtime.ep")
-        .ok()
-        .flatten()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| v == "dml" || v == "cpu")
-        .unwrap_or_else(|| {
-            if std::env::var("LS_GPU").as_deref() == Ok("0") {
-                "cpu"
-            } else {
-                "dml"
-            }
-            .into()
-        })
-}
-
-pub fn runtime_ep_pref(s: &ls_store::Store) -> &'static str {
-    if runtime_backend(s) == "cpu" {
-        "cpu"
+    let _ = s;
+    if vulkan_gray_available() {
+        "auto_vulkan".into()
     } else {
-        "dml"
+        "dml".into()
     }
 }
 
+/// 若历史上保留了 `"cpu"` 设置或启动环境设置了 `LS_GPU=0`，返回暂停原因而非静默跳过 GPU。
+pub(crate) fn legacy_cpu_blocked(s: &ls_store::Store) -> Option<String> {
+    if std::env::var("LS_GPU").as_deref() == Ok("0") {
+        return Some(
+            "当前环境设置了 LS_GPU=0（已禁用硬件 GPU）；未取得本次受限 CPU 确认前已暂停推理".into(),
+        );
+    }
+    let stored_backend = s
+        .setting_get("runtime.backend")
+        .ok()
+        .flatten()
+        .map(|v| v.trim().to_ascii_lowercase());
+    let stored_ep = s
+        .setting_get("runtime.ep")
+        .ok()
+        .flatten()
+        .map(|v| v.trim().to_ascii_lowercase());
+    if stored_backend.as_deref() == Some("cpu") || stored_ep.as_deref() == Some("cpu") {
+        return Some("检测到旧版仅 CPU 配置；按新规禁止静默启动无上限 CPU 推理，请选择重试 GPU 或确认受限 CPU 兜底".into());
+    }
+    None
+}
+
+pub fn runtime_ep_pref(s: &ls_store::Store) -> &'static str {
+    let _ = s;
+    "dml"
+}
+
+const GPU_VERIFIED_SIG_KEY: &str = "gpu.verified_signature";
+const GPU_VALIDATED_ENGINES_KEY: &str = "gpu.validated_engines";
+const GPU_LAST_FAILED_ENGINE_KEY: &str = "gpu.last_failed_engine";
+const GPU_LAST_VALIDATION_ERROR_KEY: &str = "gpu.last_validation_error";
+
+/// LS-012：读取持久化 GPU 硬件验证指纹与已验引擎列表；环境指纹变化时自动失效。
+pub(crate) fn hardware_validation_status(
+    s: &ls_store::Store,
+    app_version: &str,
+    adapters: &[crate::gpu_enum::Adapter],
+) -> Value {
+    let current_signature = crate::gpu_enum::compute_hardware_signature(app_version, adapters);
+    hardware_validation_status_for_sig(s, &current_signature)
+}
+
+fn hardware_validation_status_for_sig(s: &ls_store::Store, current_signature: &str) -> Value {
+    let verified_signature = s
+        .setting_get(GPU_VERIFIED_SIG_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let signature_matches =
+        !verified_signature.is_empty() && verified_signature == current_signature;
+    let validated_engines: Vec<String> = if signature_matches {
+        s.setting_get(GPU_VALIDATED_ENGINES_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let last_failed_engine = if signature_matches {
+        s.setting_get(GPU_LAST_FAILED_ENGINE_KEY)
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty())
+    } else {
+        None
+    };
+    let last_validation_error = if signature_matches {
+        s.setting_get(GPU_LAST_VALIDATION_ERROR_KEY)
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty())
+    } else {
+        None
+    };
+    json!({
+        "verified_signature": verified_signature,
+        "current_signature": current_signature,
+        "signature_matches": signature_matches,
+        "validated_engines": validated_engines,
+        "last_failed_engine": last_failed_engine,
+        "last_validation_error": last_validation_error,
+    })
+}
+
+pub(crate) fn record_gpu_engine_validated(s: &ls_store::Store, app_version: &str, engine: &str) {
+    let adapters = crate::gpu_enum::adapters();
+    let sig = crate::gpu_enum::compute_hardware_signature(app_version, &adapters);
+    record_gpu_engine_validated_for_sig(s, &sig, engine);
+}
+
+fn record_gpu_engine_validated_for_sig(s: &ls_store::Store, sig: &str, engine: &str) {
+    let prev_sig = s
+        .setting_get(GPU_VERIFIED_SIG_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut engines: Vec<String> = if prev_sig == sig {
+        s.setting_get(GPU_VALIDATED_ENGINES_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !engines.iter().any(|e| e == engine) {
+        engines.push(engine.to_string());
+    }
+    let engines_json = serde_json::to_string(&engines).unwrap_or_else(|_| "[]".into());
+    let prev_failed = s
+        .setting_get(GPU_LAST_FAILED_ENGINE_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if prev_sig != sig || prev_failed == engine {
+        let _ = s.settings_set(&[
+            (GPU_VERIFIED_SIG_KEY, sig),
+            (GPU_VALIDATED_ENGINES_KEY, engines_json.as_str()),
+            (GPU_LAST_FAILED_ENGINE_KEY, ""),
+            (GPU_LAST_VALIDATION_ERROR_KEY, ""),
+        ]);
+    } else {
+        let _ = s.settings_set(&[
+            (GPU_VERIFIED_SIG_KEY, sig),
+            (GPU_VALIDATED_ENGINES_KEY, engines_json.as_str()),
+        ]);
+    }
+}
+
+pub(crate) fn record_gpu_engine_failed(
+    s: &ls_store::Store,
+    app_version: &str,
+    engine: &str,
+    error: &str,
+) {
+    let adapters = crate::gpu_enum::adapters();
+    let sig = crate::gpu_enum::compute_hardware_signature(app_version, &adapters);
+    record_gpu_engine_failed_for_sig(s, &sig, engine, error);
+}
+
+fn record_gpu_engine_failed_for_sig(s: &ls_store::Store, sig: &str, engine: &str, error: &str) {
+    let prev_sig = s
+        .setting_get(GPU_VERIFIED_SIG_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut engines: Vec<String> = if prev_sig == sig {
+        s.setting_get(GPU_VALIDATED_ENGINES_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    engines.retain(|e| e != engine);
+    let engines_json = serde_json::to_string(&engines).unwrap_or_else(|_| "[]".into());
+    let clean = crate::logger::redact_crash_text(error);
+    let limit = clean.floor_char_boundary(240);
+    let _ = s.settings_set(&[
+        (GPU_VERIFIED_SIG_KEY, sig),
+        (GPU_VALIDATED_ENGINES_KEY, engines_json.as_str()),
+        (GPU_LAST_FAILED_ENGINE_KEY, engine),
+        (GPU_LAST_VALIDATION_ERROR_KEY, &clean[..limit]),
+    ]);
+}
+
 pub(crate) fn vulkan_requested(backend: &str) -> bool {
-    matches!(backend, "auto_vulkan" | "vulkan")
+    matches!(backend, "auto" | "auto_vulkan" | "vulkan")
 }
 
 fn vulkan_gray_available() -> bool {
@@ -710,15 +1024,25 @@ pub(crate) fn migrate_runtime_gpu_identity(store: &ls_store::Store) {
 }
 
 pub(crate) fn runtime_adapter(store: &ls_store::Store) -> Option<i32> {
-    use ls_infer::yolo::VulkanAdapter::{Luid, Uuid};
+    use ls_infer::yolo::VulkanAdapter::{Index, Luid, Uuid};
     if vulkan_requested(&runtime_backend(store)) {
-        if let selection @ (Luid(_) | Uuid(_)) = runtime_vulkan_adapter(store) {
-            if let Some(index) =
-                crate::gpu_enum::by_physical_id(&crate::gpu_enum::adapters(), selection)
+        let all = crate::gpu_enum::adapters();
+        match runtime_vulkan_adapter(store) {
+            selection @ (Luid(_) | Uuid(_)) => {
+                if let Some(index) = crate::gpu_enum::by_physical_id(&all, selection)
                     .and_then(|adapter| adapter.dxgi_index)
-            {
-                return Some(index);
+                {
+                    return Some(index);
+                }
             }
+            Index(v_idx) => {
+                if let Some(index) = crate::gpu_enum::by_physical_id(&all, Index(v_idx))
+                    .and_then(|adapter| adapter.dxgi_index)
+                {
+                    return Some(index);
+                }
+            }
+            ls_infer::yolo::VulkanAdapter::Auto => {}
         }
     }
     legacy_runtime_adapter(store)
@@ -833,7 +1157,22 @@ pub(crate) async fn detect_config_put(
         }
     }
 
-    let out = with_store(&st, |s| {
+    enum RestartScope {
+        All,
+        Verifier(Box<DetectCfg>),
+        FollowingGlobal,
+    }
+    struct SavePlan {
+        written: usize,
+        restart: RestartScope,
+        pipeline_steps: Vec<PipelineStepConfig>,
+        recommended: Vec<PipelineStepConfig>,
+        usage_count: u64,
+        usage_budget: u64,
+        usage_exhausted: bool,
+    }
+
+    let plan_res = st.pool.with_write(|s| {
         let data_dir = Path::new(&st.data_dir);
         let previous = DetectCfg::for_role(s, data_dir, "verifier");
         let mut writes: Vec<(String, String)> = Vec::new();
@@ -887,6 +1226,55 @@ pub(crate) async fn detect_config_put(
         let mut backend_changed = false;
         let mut gpu_changed = false;
         let mut adapter_changed = false;
+        let mut pipeline_changed = false;
+        let effective_next_mode = mode
+            .map(String::from)
+            .unwrap_or_else(|| DetectCfg::load(s, data_dir).mode);
+        if let Some(pipeline_val) = body.get("pipeline") {
+            let Some(steps_val) = pipeline_val.get("steps") else {
+                return Ok(Err(detail_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "pipeline.steps 必填",
+                )
+                .into_response()));
+            };
+            let Ok(steps) = serde_json::from_value::<Vec<PipelineStepConfig>>(steps_val.clone())
+            else {
+                return Ok(Err(detail_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "pipeline.steps 格式无效",
+                )
+                .into_response()));
+            };
+            match validate_pipeline_order(&effective_next_mode, &steps) {
+                Ok(validated) => {
+                    // LS-003：`api` 模式下前端固定展示 ppe_local=false，保存时不得覆写持久化的 ppe.enabled，
+                    // 确保切回 local/cascade 时仍保留用户原有 PPE 开关设置。
+                    if effective_next_mode != "api" {
+                        pipeline_changed = true;
+                        let ppe_on = validated
+                            .iter()
+                            .any(|st_cfg| st_cfg.id == "ppe_local" && st_cfg.enabled);
+                        let coat_confirm_on = validated
+                            .iter()
+                            .any(|st_cfg| st_cfg.id == "coat_confirm" && st_cfg.enabled);
+                        writes.push((
+                            "ppe.enabled".into(),
+                            if ppe_on { "1" } else { "0" }.into(),
+                        ));
+                        writes.push((
+                            "ppe.coat_confirm_enabled".into(),
+                            if coat_confirm_on { "1" } else { "0" }.into(),
+                        ));
+                    }
+                }
+                Err(msg) => {
+                    return Ok(Err(
+                        detail_err(StatusCode::UNPROCESSABLE_ENTITY, &msg).into_response()
+                    ));
+                }
+            }
+        }
         static RUNTIME_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _runtime_guard = body.get("runtime").map(|_| {
             RUNTIME_UPDATE
@@ -895,52 +1283,82 @@ pub(crate) async fn detect_config_put(
         });
         if let Some(rt) = body.get("runtime") {
             if !rt.is_object() {
-                return Ok(
-                    detail_err(StatusCode::UNPROCESSABLE_ENTITY, "runtime 必须是对象")
-                        .into_response(),
-                );
+                return Ok(Err(detail_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "runtime 必须是对象",
+                )
+                .into_response()));
             }
             let previous = runtime_backend(s);
+            if let Some(ep_val) = rt.get("ep") {
+                let ep_str = ep_val
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(ep_str.as_str(), "dml" | "auto" | "auto_vulkan" | "vulkan") {
+                    return Ok(Err(detail_err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        if ep_str == "cpu" {
+                            "CPU 仅作为 GPU 不可用时的当次手动兜底，不能设为默认启动后端；请在 GPU 不可用提示中确认并设置全局 CPU 上限"
+                        } else {
+                            "请选择支持的 GPU 推理策略（auto / auto_vulkan / vulkan / dml）"
+                        },
+                    )
+                    .into_response()));
+                }
+            }
             if let Some(request) = rt.get("backend").or_else(|| rt.get("ep")) {
                 let backend = request
                     .as_str()
                     .unwrap_or_default()
                     .trim()
                     .to_ascii_lowercase();
-                let legacy = if backend == "cpu" { "cpu" } else { "dml" };
-                let conflicting = rt.get("ep").is_some_and(|value| {
-                    !value
-                        .as_str()
-                        .is_some_and(|value| value.trim().eq_ignore_ascii_case(legacy))
-                });
-                if conflicting
-                    || !matches!(backend.as_str(), "dml" | "cpu" | "auto_vulkan" | "vulkan")
-                {
-                    return Ok(detail_err(
+                if backend == "cpu" {
+                    return Ok(Err(detail_err(
                         StatusCode::UNPROCESSABLE_ENTITY,
-                        "请选择支持的推理后端，旧版 runtime.ep 支持 dml 或 cpu",
+                        "CPU 仅作为 GPU 不可用时的当次手动兜底，不能设为默认启动后端；请在 GPU 不可用提示中确认并设置全局 CPU 上限",
                     )
-                    .into_response());
+                    .into_response()));
                 }
-                if vulkan_requested(&backend) && backend != previous && !vulkan_gray_available() {
-                    return Ok(detail_err(
+                let normalized = if backend == "auto" {
+                    if vulkan_gray_available() {
+                        "auto_vulkan".to_string()
+                    } else {
+                        "dml".to_string()
+                    }
+                } else {
+                    backend.clone()
+                };
+                if !matches!(normalized.as_str(), "dml" | "auto_vulkan" | "vulkan") {
+                    return Ok(Err(detail_err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "请选择支持的 GPU 推理策略（auto / auto_vulkan / vulkan / dml）",
+                    )
+                    .into_response()));
+                }
+                if vulkan_requested(&normalized)
+                    && normalized != previous
+                    && !vulkan_gray_available()
+                {
+                    return Ok(Err(detail_err(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "当前安装包未提供 Vulkan 灰度运行时",
                     )
-                    .into_response());
+                    .into_response()));
                 }
-                backend_changed = backend != previous;
-                writes.push(("runtime.backend".into(), backend));
-                writes.push(("runtime.ep".into(), legacy.into()));
+                backend_changed = normalized != previous;
+                writes.push(("runtime.backend".into(), normalized));
+                writes.push(("runtime.ep".into(), "dml".into()));
             }
             if let Some(value) = rt.get("gpu_id") {
                 use ls_infer::yolo::VulkanAdapter;
                 let Some(requested) = value.as_str().and_then(VulkanAdapter::parse) else {
-                    return Ok(detail_err(
+                    return Ok(Err(detail_err(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "请选择自动、列表中的物理显卡或有效的 Vulkan 设备编号",
                     )
-                    .into_response());
+                    .into_response()));
                 };
                 let selected = match requested {
                     VulkanAdapter::Luid(_) => {
@@ -965,11 +1383,11 @@ pub(crate) async fn detect_config_put(
                 {
                     Some(index)
                 } else {
-                    return Ok(detail_err(
+                    return Ok(Err(detail_err(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "请选择列表中可用的 GPU",
                     )
-                    .into_response());
+                    .into_response()));
                 };
                 adapter_changed = adapter != legacy_runtime_adapter(s);
                 writes.push((
@@ -988,11 +1406,11 @@ pub(crate) async fn detect_config_put(
                 || !(0.0..=1.0).contains(&next_hi)
                 || next_lo > next_hi
             {
-                return Ok(detail_err(
+                return Ok(Err(detail_err(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "conf_lo / conf_hi 必须在 0.0~1.0 且 conf_lo <= conf_hi",
                 )
-                .into_response());
+                .into_response()));
             }
             if let Some(t) = c.get("trigger").and_then(|x| x.as_str()) {
                 writes.push(("detect.cascade.trigger".into(), t.into()));
@@ -1019,11 +1437,11 @@ pub(crate) async fn detect_config_put(
         // LS-050：自定义 VLM 提示词（空字符串=清除恢复默认），限长 4000
         if let Some(p) = body.get("vlm_prompt").and_then(|x| x.as_str()) {
             if p.chars().count() > 4000 {
-                return Ok(detail_err(
+                return Ok(Err(detail_err(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "vlm_prompt 超过 4000 字符",
                 )
-                .into_response());
+                .into_response()));
             }
             writes.push(("detect.vlm_prompt".into(), p.trim().to_string()));
         }
@@ -1043,20 +1461,22 @@ pub(crate) async fn detect_config_put(
             }
             if let Some(t) = perf.get("motion_threshold").and_then(|x| x.as_f64()) {
                 if !t.is_finite() || t < 0.0 || t > 255.0 {
-                    return Ok(detail_err(
+                    return Ok(Err(detail_err(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "perf.motion_threshold 必须在 0~255",
                     )
-                    .into_response());
+                    .into_response()));
                 }
                 writes.push(("perf.motion_threshold".into(), t.to_string()));
             }
         }
         // 先检查错误再落库，避免 api_key 加密失败时出现半套配置写入
         if !errs.is_empty() {
-            return Ok(
-                detail_err(StatusCode::INTERNAL_SERVER_ERROR, &errs.join("；")).into_response(),
-            );
+            return Ok(Err(detail_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &errs.join("；"),
+            )
+            .into_response()));
         }
         // 若存在 detect.profiles 且本次修改了 vlm 字段，同步更新当前启用档案消除影子覆盖
         if let Some(v) = vlm {
@@ -1089,7 +1509,9 @@ pub(crate) async fn detect_config_put(
                     p.allow_remote = a;
                 }
                 if let Err(e) = profiles_store(s, data_dir, &list) {
-                    return Ok(detail_err(StatusCode::INTERNAL_SERVER_ERROR, &e).into_response());
+                    return Ok(Err(
+                        detail_err(StatusCode::INTERNAL_SERVER_ERROR, &e).into_response()
+                    ));
                 }
             }
         }
@@ -1100,33 +1522,259 @@ pub(crate) async fn detect_config_put(
         tx.commit()?;
         if backend_changed || gpu_changed || adapter_changed {
             ls_infer::ort_session::select_directml_adapter(runtime_adapter(s));
-        }
-        if backend_changed || gpu_changed || adapter_changed {
             st.faces.reset_model();
         }
-        // 即时生效：EP 变化时全部重启（避免先 restart_following_global 再 restart_all_running 双重重启）
-        let restarted =
-            if backend_changed || gpu_changed || adapter_changed || sensitivity.is_some() {
-                crate::worker::restart_all_running(&st, s)
-            } else if vlm.is_some()
-                || cascade.is_some()
-                || body.get("mode").is_some()
-                || body.get("vlm_prompt").is_some()
-            {
-                reload_verifier(&st, s, &previous)
-            } else {
-                crate::worker::restart_following_global(&st, s)
-            };
+        let restart = if backend_changed
+            || gpu_changed
+            || adapter_changed
+            || sensitivity.is_some()
+            || pipeline_changed
+        {
+            RestartScope::All
+        } else if vlm.is_some()
+            || cascade.is_some()
+            || body.get("mode").is_some()
+            || body.get("vlm_prompt").is_some()
+        {
+            RestartScope::Verifier(Box::new(previous))
+        } else {
+            RestartScope::FollowingGlobal
+        };
         let cfg = DetectCfg::load(s, data_dir);
         let usage = usage_today(s, &cfg);
+        let pipeline = load_pipeline_config(s, &cfg.mode);
+        Ok(Ok(SavePlan {
+            written: writes.len(),
+            restart,
+            pipeline_steps: pipeline.steps,
+            recommended: recommended_pipeline(&cfg.mode),
+            usage_count: usage.count,
+            usage_budget: usage.budget,
+            usage_exhausted: usage.exhausted(),
+        }))
+    });
+    let plan = match plan_res {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return server_err(),
+    };
+    let st2 = st.clone();
+    let restarted = tokio::task::spawn_blocking(move || match plan.restart {
+        RestartScope::All => crate::worker::restart_all_running_unlocked(&st2),
+        RestartScope::Verifier(previous) => reload_verifier_unlocked(&st2, &previous),
+        RestartScope::FollowingGlobal => crate::worker::restart_following_global_unlocked(&st2),
+    })
+    .await
+    .unwrap_or(0);
+    Json(json!({
+        "ok": true, "written": plan.written, "restarted": restarted,
+        "pipeline": {"steps": plan.pipeline_steps, "recommended": plan.recommended},
+        "usage": {"count": plan.usage_count, "budget": plan.usage_budget,
+                  "exhausted": plan.usage_exhausted},
+    }))
+    .into_response()
+}
+
+/// POST /api/detect/runtime/cpu-consent —— GPU 不可用后，经用户当次知情同意并应用全局 CPU 硬上限后恢复指定任务。
+pub(crate) async fn runtime_cpu_consent(
+    State(st): State<Shared>,
+    Json(body): Json<Value>,
+) -> Response {
+    let task_ids: Vec<String> = body
+        .get("task_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).map(String::from))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            st.compute
+                .paused_tasks()
+                .into_iter()
+                .map(|t| t.task_id)
+                .collect()
+        });
+    let Some(cap_percent) = body
+        .get("cap_percent")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    else {
+        return detail_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "cap_percent 必须为 10~90 的整数百分比",
+        )
+        .into_response();
+    };
+    if let Err(err) = st.compute.approve_cpu(&task_ids, cap_percent) {
+        return detail_err(StatusCode::CONFLICT, &err).into_response();
+    }
+    let restarted = with_store(&st, |s| {
+        let _ = crate::compute::save_preferred_cap(s, cap_percent);
+        let mut started = Vec::new();
+        for task in &task_ids {
+            if let Some(cid_str) = task.strip_prefix("camera:") {
+                if let Ok(cid) = cid_str.parse::<i64>() {
+                    if let Ok(Some(true)) =
+                        crate::handlers::cameras::start_camera_worker(&st, s, cid)
+                    {
+                        started.push(cid);
+                    }
+                }
+            }
+        }
         Ok(Json(json!({
-            "ok": true, "written": writes.len(), "restarted": restarted,
-            "usage": {"count": usage.count, "budget": usage.budget,
-                      "exhausted": usage.exhausted()},
+            "ok": true,
+            "restarted_cameras": started,
+            "compute": st.compute.status(&crate::gpu_enum::adapters()),
         }))
         .into_response())
     });
-    out
+    restarted
+}
+
+/// PUT /api/detect/runtime/cpu-cap —— 实时调整全局 CPU 总占用上限；若操作系统执行失败则立即重暂停全部降级任务。
+pub(crate) async fn runtime_cpu_cap(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
+    let Some(cap_percent) = body
+        .get("cap_percent")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    else {
+        return detail_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "cap_percent 必须为 10~90 的整数百分比",
+        )
+        .into_response();
+    };
+    tokio::task::spawn_blocking(move || match st.compute.update_cpu_cap(cap_percent) {
+        Ok(applied) => with_store(&st, |s| {
+            let _ = crate::compute::save_preferred_cap(s, applied);
+            Ok(Json(json!({
+                "ok": true,
+                "cap_percent": applied,
+                "compute": st.compute.status(&crate::gpu_enum::adapters()),
+            }))
+            .into_response())
+        }),
+        Err(cap_err) => {
+            // LS-000 严格两段撤销（锁外执行，消除 TOCTOU）：
+            // 1. 停止 local_vlm 与全部被撤销相机 worker 并强制等待线程退出；
+            // 2. 等待在途 semantic/local_face/model_validate CPU 任务结束；
+            // 3. 全部停稳后再解除操作系统级 CPU 硬上限；
+            // 4. 短事务回写暂停标签。
+            if cap_err.revoked_tasks.iter().any(|t| t == "local_vlm") {
+                st.local_vlm.stop();
+                st.compute.mark_paused(
+                    "local_vlm",
+                    "本地离线多模态",
+                    "local_vlm",
+                    &cap_err.detail,
+                    None,
+                );
+            }
+            let cids: Vec<i64> = cap_err
+                .revoked_tasks
+                .iter()
+                .filter_map(|t| t.strip_prefix("camera:")?.parse::<i64>().ok())
+                .collect();
+            if !cids.is_empty() {
+                crate::worker::stop_workers_without_clearing_cap(&st, &cids, "gpu_paused", true);
+            }
+            let _ = st
+                .compute
+                .wait_inflight_cpu_idle(std::time::Duration::from_secs(5));
+            st.compute.finish_clear_cap_if_idle();
+            if !cids.is_empty() {
+                let _ = st.pool.with_read(|s| {
+                    for &cid in &cids {
+                        let label = s
+                            .camera(cid)
+                            .ok()
+                            .flatten()
+                            .map(|c| c.name)
+                            .unwrap_or_else(|| format!("摄像头 #{cid}"));
+                        st.compute.mark_paused(
+                            format!("camera:{cid}"),
+                            label,
+                            "camera",
+                            &cap_err.detail,
+                            None,
+                        );
+                    }
+                    Ok(())
+                });
+            }
+            detail_err(StatusCode::CONFLICT, &cap_err.detail).into_response()
+        }
+    })
+    .await
+    .unwrap_or_else(|_| server_err())
+}
+
+/// POST /api/detect/runtime/retry-gpu —— 严格两段撤销临时 CPU 同意与全局 CPU 上限（先阻止并停妥所有降级任务与在途 CPU 推理，再解除限额），最后在 GPU 上重试。
+pub(crate) async fn runtime_retry_gpu(State(st): State<Shared>) -> Response {
+    tokio::task::spawn_blocking(move || {
+        let mut cids = std::collections::BTreeSet::new();
+        for task in st.compute.paused_tasks() {
+            if let Some(cid) = task
+                .task_id
+                .strip_prefix("camera:")
+                .and_then(|v| v.parse::<i64>().ok())
+            {
+                cids.insert(cid);
+            }
+        }
+        let mut revoked_cameras = std::collections::HashSet::new();
+        for task in st.compute.begin_revoke_all() {
+            if let Some(cid) = task
+                .strip_prefix("camera:")
+                .and_then(|v| v.parse::<i64>().ok())
+            {
+                cids.insert(cid);
+                revoked_cameras.insert(cid);
+            } else if task == "local_vlm" {
+                st.local_vlm.stop();
+            }
+        }
+        let cids_vec: Vec<i64> = cids.iter().copied().collect();
+        let revoked_cids: Vec<i64> = cids_vec
+            .iter()
+            .copied()
+            .filter(|cid| revoked_cameras.contains(cid))
+            .collect();
+        let other_cids: Vec<i64> = cids_vec
+            .iter()
+            .copied()
+            .filter(|cid| !revoked_cameras.contains(cid))
+            .collect();
+        if !revoked_cids.is_empty() {
+            crate::worker::stop_workers_without_clearing_cap(&st, &revoked_cids, "stopped", true);
+        }
+        if !other_cids.is_empty() {
+            crate::worker::stop_workers_without_clearing_cap(&st, &other_cids, "stopped", false);
+        }
+        let _ = st
+            .compute
+            .wait_inflight_cpu_idle(std::time::Duration::from_secs(5));
+        st.compute.finish_clear_cap_if_idle();
+        with_store(&st, |s| {
+            let mut restarted = Vec::new();
+            for cid in cids_vec {
+                if let Ok(Some(true)) = crate::handlers::cameras::start_camera_worker(&st, s, cid) {
+                    restarted.push(cid);
+                }
+            }
+            Ok(Json(json!({
+                "ok": true,
+                "retried_cameras": restarted,
+                "compute": st.compute.status(&crate::gpu_enum::adapters()),
+            }))
+            .into_response())
+        })
+    })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
 // ---- 多接入档案 handlers（0.4.0）----
@@ -1186,7 +1834,7 @@ pub(crate) async fn detect_profile_upsert(
                 .into_response();
         }
     }
-    with_store(&st, |s| {
+    let saved = st.pool.with_write(|s| {
         let data_dir = Path::new(&st.data_dir);
         let previous = DetectCfg::for_role(s, data_dir, "verifier");
         let mut list = profiles_load(s, data_dir);
@@ -1205,11 +1853,11 @@ pub(crate) async fn detect_profile_upsert(
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 {
-                    return Ok(detail_err(
+                    return Ok(Err(detail_err(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "档案 id 只能包含字母、数字、- 和 _",
                     )
-                    .into_response());
+                    .into_response()));
                 }
                 id
             }
@@ -1273,7 +1921,9 @@ pub(crate) async fn detect_profile_upsert(
             None => list.push(p.clone()),
         }
         if let Err(e) = profiles_store(s, data_dir, &list) {
-            return Ok(detail_err(StatusCode::INTERNAL_SERVER_ERROR, &e).into_response());
+            return Ok(Err(
+                detail_err(StatusCode::INTERNAL_SERVER_ERROR, &e).into_response()
+            ));
         }
         // 首个档案默认启用；显式 activate=true 也切到该档案
         let want_active = body
@@ -1285,15 +1935,24 @@ pub(crate) async fn detect_profile_upsert(
             s.setting_set("detect.active_profile", &p.id)?;
         }
         let active_now = active_profile_id(s).unwrap_or_default();
-        let restarted = reload_verifier(&st, s, &previous);
-        Ok(Json(json!({
-            "ok": true,
-            "profile": profile_json(&p),
-            "active": active_now,
-            "restarted": restarted,
-        }))
-        .into_response())
-    })
+        Ok(Ok((previous, profile_json(&p), active_now)))
+    });
+    let (previous, profile, active_now) = match saved {
+        Ok(Ok(v)) => v,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return server_err(),
+    };
+    let st2 = st.clone();
+    let restarted = tokio::task::spawn_blocking(move || reload_verifier_unlocked(&st2, &previous))
+        .await
+        .unwrap_or(0);
+    Json(json!({
+        "ok": true,
+        "profile": profile,
+        "active": active_now,
+        "restarted": restarted,
+    }))
+    .into_response()
 }
 
 /// POST /api/detect/profiles/{id}/activate——切换启用档案并软重启跟随全局的相机。
@@ -1301,21 +1960,32 @@ pub(crate) async fn detect_profile_activate(
     State(st): State<Shared>,
     AxPath(id): AxPath<String>,
 ) -> Response {
-    with_store(&st, |s| {
+    let saved = st.pool.with_write(|s| {
         let data_dir = Path::new(&st.data_dir);
         let previous = DetectCfg::for_role(s, data_dir, "verifier");
         let list = profiles_load(s, data_dir);
         let Some(p) = list.iter().find(|p| p.id == id) else {
-            return Ok(detail_err(StatusCode::NOT_FOUND, "档案不存在").into_response());
+            return Ok(Err(
+                detail_err(StatusCode::NOT_FOUND, "档案不存在").into_response()
+            ));
         };
         s.setting_set("detect.active_profile", &p.id)?;
-        let restarted = reload_verifier(&st, s, &previous);
-        Ok(Json(json!({
-            "ok": true, "active": p.id, "restarted": restarted,
-            "profile": profile_json(p),
-        }))
-        .into_response())
-    })
+        Ok(Ok((previous, p.id.clone(), profile_json(p))))
+    });
+    let (previous, active_id, profile) = match saved {
+        Ok(Ok(v)) => v,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return server_err(),
+    };
+    let st2 = st.clone();
+    let restarted = tokio::task::spawn_blocking(move || reload_verifier_unlocked(&st2, &previous))
+        .await
+        .unwrap_or(0);
+    Json(json!({
+        "ok": true, "active": active_id, "restarted": restarted,
+        "profile": profile,
+    }))
+    .into_response()
 }
 
 /// DELETE /api/detect/profiles/{id}——删除档案；删当前启用项则回退到第一个。
@@ -1323,30 +1993,47 @@ pub(crate) async fn detect_profile_delete(
     State(st): State<Shared>,
     AxPath(id): AxPath<String>,
 ) -> Response {
-    with_store(&st, |s| {
+    let saved = st.pool.with_write(|s| {
         let data_dir = Path::new(&st.data_dir);
         let previous = DetectCfg::for_role(s, data_dir, "verifier");
         let mut list = profiles_load(s, data_dir);
         let before = list.len();
         list.retain(|p| p.id != id);
         if list.len() == before {
-            return Ok(detail_err(StatusCode::NOT_FOUND, "档案不存在").into_response());
+            return Ok(Err(
+                detail_err(StatusCode::NOT_FOUND, "档案不存在").into_response()
+            ));
         }
         if let Err(e) = profiles_store(s, data_dir, &list) {
-            return Ok(detail_err(StatusCode::INTERNAL_SERVER_ERROR, &e).into_response());
+            return Ok(Err(
+                detail_err(StatusCode::INTERNAL_SERVER_ERROR, &e).into_response()
+            ));
         }
         let cur = active_profile_id(s).unwrap_or_default();
         if cur == id {
             let next = list.first().map(|p| p.id.clone()).unwrap_or_default();
             s.setting_set("detect.active_profile", &next)?;
         }
-        let restarted = reload_verifier(&st, s, &previous);
-        Ok(Json(json!({
-            "ok": true, "active": active_profile_id(s).unwrap_or_default(),
-            "count": list.len(), "restarted": restarted,
-        }))
-        .into_response())
-    })
+        Ok(Ok((
+            previous,
+            active_profile_id(s).unwrap_or_default(),
+            list.len(),
+        )))
+    });
+    let (previous, active_now, count) = match saved {
+        Ok(Ok(v)) => v,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return server_err(),
+    };
+    let st2 = st.clone();
+    let restarted = tokio::task::spawn_blocking(move || reload_verifier_unlocked(&st2, &previous))
+        .await
+        .unwrap_or(0);
+    Json(json!({
+        "ok": true, "active": active_now,
+        "count": count, "restarted": restarted,
+    }))
+    .into_response()
 }
 
 /// POST /api/detect/models——连通性检查 + 拉取上游模型清单（自动填充）。
@@ -1404,126 +2091,123 @@ pub(crate) async fn detect_models(State(st): State<Shared>, Json(body): Json<Val
         )
         .into_response();
     }
-    let started = std::time::Instant::now();
-    match crate::vlm::list_models(&provider, &url, &key, timeout_s) {
-        Ok(models) => Json(json!({
-            "ok": true,
-            "provider": provider,
-            "url": url.trim_end_matches('/'),
-            "elapsed_ms": started.elapsed().as_millis() as u64,
-            "models": models,
-            "count": models.len(),
-        }))
-        .into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "ok": false,
+    tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        match crate::vlm::list_models(&provider, &url, &key, timeout_s) {
+            Ok(models) => Json(json!({
+                "ok": true,
                 "provider": provider,
                 "url": url.trim_end_matches('/'),
                 "elapsed_ms": started.elapsed().as_millis() as u64,
-                "models": [],
-                "detail": e,
-            })),
-        )
+                "models": models,
+                "count": models.len(),
+            }))
             .into_response(),
-    }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "provider": provider,
+                    "url": url.trim_end_matches('/'),
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "models": [],
+                    "detail": e,
+                })),
+            )
+                .into_response(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
 /// POST /api/detect/test——「测试连接」：用当前配置对一张测试图发一次真实判定。
 /// body: {"camera_id": <可选>}；给了且 worker 在跑 → 取该路最新帧，否则内置样张。
 /// 返回判定 JSON / 耗时 / 错误（不落事件）。
 pub(crate) async fn detect_test(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
-    let Some(s) = ls_store::Store::open(&st.db_path).ok() else {
-        return server_err();
-    };
-    let cfg = DetectCfg::load(&s, Path::new(&st.data_dir));
-    if cfg.url.is_empty() {
-        return detail_err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "未配置 API 地址（detect.vlm.url）",
-        )
-        .into_response();
-    }
-    if !cfg.compliance_ok() {
-        return detail_err(
-            StatusCode::FORBIDDEN,
-            "外部服务未授权：URL 非回环时需勾选「允许将截图发送到该外部服务」",
-        )
-        .into_response();
-    }
-    // 测试图：优先取运行中相机的最新帧，否则内置纯色样张
-    let jpeg: Option<Vec<u8>> = body
-        .get("camera_id")
-        .and_then(|v| v.as_i64())
-        .and_then(|cid| st.workers.get(cid))
-        .and_then(|h| {
-            let g = h.latest_jpeg.lock().ok()?;
-            g.as_ref().map(|frame| frame.jpeg.to_vec())
-        });
-    let jpeg = match jpeg {
-        Some(j) if !j.is_empty() => j,
-        _ => built_in_sample_jpeg(),
-    };
-    if jpeg.is_empty() {
-        return detail_err(StatusCode::INTERNAL_SERVER_ERROR, "测试图编码失败").into_response();
-    }
-    // 用量计数：先判超限再自增（LS-041 修复 off-by-one；仅 cascade 模式硬阻断）
-    let (blocked, count) = usage_try_consume(&s, &cfg, cfg.mode == "cascade");
-    let exhausted = cfg.daily_budget > 0 && count >= cfg.daily_budget;
-    let usage_json = json!({"count": count, "exhausted": exhausted});
-    if blocked {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(
-                json!({"detail": "今日 API 复核预算已用尽（detect.cascade.daily_budget）",
-                        "usage": usage_json}),
-            ),
-        )
+    tokio::task::spawn_blocking(move || {
+        let Some(s) = ls_store::Store::open(&st.db_path).ok() else {
+            return server_err();
+        };
+        let cfg = DetectCfg::load(&s, Path::new(&st.data_dir));
+        if cfg.url.is_empty() {
+            return detail_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "未配置 API 地址（detect.vlm.url）",
+            )
             .into_response();
-    }
-    let vlm_cfg = cfg.to_vlm_cfg();
-    let started = std::time::Instant::now();
-    match crate::vlm::analyze_frames(
-        &vlm_cfg,
-        &cfg.effective_prompt(), // LS-050：自定义提示词（空=默认）
-        std::slice::from_ref(&jpeg),
-    ) {
-        Ok(v) => Json(json!({
-            "ok": true,
-            "elapsed_ms": started.elapsed().as_millis() as u64,
-            "verdict": v,
-            "usage": usage_json,
-        }))
-        .into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(
-                json!({"ok": false, "elapsed_ms": started.elapsed().as_millis() as u64,
-                        "detail": e, "usage": usage_json}),
-            ),
-        )
+        }
+        if !cfg.compliance_ok() {
+            return detail_err(
+                StatusCode::FORBIDDEN,
+                "外部服务未授权：URL 非回环时需勾选「允许将截图发送到该外部服务」",
+            )
+            .into_response();
+        }
+        // 测试图：优先取运行中相机的最新帧，否则内置纯色样张
+        let Some(slot) = crate::vlm::ReviewSlot::acquire() else {
+            return detail_err(StatusCode::SERVICE_UNAVAILABLE, crate::vlm::REVIEW_BUSY);
+        };
+        let jpeg: Option<Vec<u8>> = body
+            .get("camera_id")
+            .and_then(|v| v.as_i64())
+            .and_then(|cid| st.workers.get(cid))
+            .and_then(|h| {
+                let g = h.latest_jpeg.lock().ok()?;
+                g.as_ref().map(|frame| frame.jpeg.to_vec())
+            });
+        let jpeg = match jpeg {
+            Some(j) if !j.is_empty() => j,
+            _ => built_in_sample_jpeg(),
+        };
+        if jpeg.is_empty() {
+            return detail_err(StatusCode::INTERNAL_SERVER_ERROR, "测试图编码失败").into_response();
+        }
+        let started = std::time::Instant::now();
+        let vlm_cfg = cfg.to_vlm_cfg();
+        let prepared = crate::vlm::prepare_visual(
+            &slot,
+            &vlm_cfg,
+            &cfg.effective_prompt(),
+            std::slice::from_ref(&jpeg),
+        );
+        let (blocked, count) = if prepared.is_ok() {
+            usage_try_consume(&s, &cfg, cfg.mode == "cascade")
+        } else {
+            (false, usage_today(&s, &cfg).count)
+        };
+        let exhausted = cfg.daily_budget > 0 && count >= cfg.daily_budget;
+        let usage_json = json!({"count": count, "exhausted": exhausted});
+        if blocked {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(
+                    json!({"detail": "今日 API 复核预算已用尽（detect.cascade.daily_budget）",
+                            "usage": usage_json}),
+                ),
+            )
+                .into_response();
+        }
+        match prepared.and_then(crate::vlm::PreparedVisual::verdict) {
+            Ok(v) => Json(json!({
+                "ok": true,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "verdict": v,
+                "usage": usage_json,
+            }))
             .into_response(),
-    }
-}
-
-/// GET /api/detect/usage——今日调用数/预算余量（横幅 + 仪表盘共用）。
-pub(crate) async fn detect_usage(State(st): State<Shared>) -> Response {
-    with_store(&st, |s| {
-        let cfg = DetectCfg::load(s, Path::new(&st.data_dir));
-        let usage = usage_today(s, &cfg);
-        Ok(Json(json!({
-            "mode": cfg.mode,
-            "date": usage.date,
-            "count": usage.count,
-            "budget": usage.budget,
-            "left": if usage.budget > 0 { usage.budget.saturating_sub(usage.count) } else { 0 },
-            "unlimited": usage.budget == 0,
-            "exhausted": usage.exhausted(),
-            "degraded": usage.exhausted(),
-        }))
-        .into_response())
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(
+                    json!({"ok": false, "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "detail": e, "usage": usage_json}),
+                ),
+            )
+                .into_response(),
+        }
     })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
 /// 内置样张：640×360 纯色 BGR → JPEG（连通性测试；判定内容无关紧要）。
@@ -1698,6 +2382,52 @@ mod tests {
     }
 
     #[test]
+    fn usage_commit_rolls_back_if_person_marker_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("budget.db");
+        crate::tests::helpers::seed_schema(&db);
+        let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
+        let cfg = DetectCfg {
+            daily_budget: 1,
+            ..Default::default()
+        };
+        let failed = usage_commit(&store, &cfg, true, || {
+            store.setting_set("fixture.review.marker", "sent")?;
+            Err(rusqlite::Error::InvalidQuery)
+        });
+        assert!(failed.is_err());
+        assert_eq!(usage_today(&store, &cfg).count, 0);
+        assert!(store
+            .setting_get("fixture.review.marker")
+            .unwrap()
+            .is_none());
+
+        assert_eq!(
+            usage_commit(&store, &cfg, true, || {
+                store
+                    .setting_set("fixture.review.marker", "sent")
+                    .map(|_| ())
+            })
+            .unwrap(),
+            (false, 1)
+        );
+        assert_eq!(
+            store
+                .setting_get("fixture.review.marker")
+                .unwrap()
+                .as_deref(),
+            Some("sent")
+        );
+        assert_eq!(
+            usage_commit(&store, &cfg, true, || {
+                panic!("a budget rejection must not write a marker")
+            })
+            .unwrap(),
+            (true, 1)
+        );
+    }
+
+    #[test]
     fn usage_counts_and_budget_rollover() {
         let (_dir, s) = seed();
         let cfg = DetectCfg {
@@ -1732,5 +2462,93 @@ mod tests {
             let (ex, _) = usage_bump(&s, &cfg);
             assert!(!ex);
         }
+    }
+
+    #[tokio::test]
+    async fn api_mode_pipeline_save_does_not_overwrite_persisted_ppe_enabled() {
+        use crate::tests::helpers::{body_json, req, seed_schema, test_state_cfg_dir};
+        use axum::http::StatusCode;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("api_ppe_preserve.db");
+        seed_schema(&db);
+        let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
+        store.setting_set("ppe.enabled", "1").unwrap();
+        store.setting_set("ppe.coat_confirm_enabled", "1").unwrap();
+        let st = test_state_cfg_dir(
+            db.to_str().unwrap(),
+            "",
+            false,
+            dir.path().to_str().unwrap(),
+        );
+        let app = crate::build_router(st);
+
+        let resp = req(
+            &app,
+            "PUT",
+            "/api/detect/config",
+            Some(json!({
+                "mode": "api",
+                "pipeline": {
+                    "steps": [
+                        {"id": "person_detect", "enabled": true},
+                        {"id": "ppe_local", "enabled": false},
+                        {"id": "coat_confirm", "enabled": false},
+                        {"id": "vlm_review", "enabled": true}
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            store.setting_get("ppe.enabled").unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            store
+                .setting_get("ppe.coat_confirm_enabled")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        let back = req(
+            &app,
+            "PUT",
+            "/api/detect/config",
+            Some(json!({"mode": "local"})),
+        )
+        .await;
+        assert_eq!(back.status(), StatusCode::OK);
+        let cfg = body_json(req(&app, "GET", "/api/detect/config", None).await).await;
+        assert_eq!(cfg["pipeline"]["steps"][1]["enabled"], true);
+        assert_eq!(cfg["pipeline"]["steps"][2]["enabled"], true);
+    }
+
+    #[test]
+    fn hardware_validation_fingerprint_invalidates_on_env_change() {
+        let (_dir, s) = seed();
+        let sig_a = "sig-env-a-0001";
+        let sig_b = "sig-env-b-0002";
+
+        record_gpu_engine_validated_for_sig(&s, sig_a, "DirectML");
+        record_gpu_engine_validated_for_sig(&s, sig_a, "Vulkan");
+        let matched = hardware_validation_status_for_sig(&s, sig_a);
+        assert_eq!(matched["signature_matches"], true);
+        assert_eq!(matched["validated_engines"], json!(["DirectML", "Vulkan"]));
+        assert!(matched["last_failed_engine"].is_null());
+
+        // 记录失败会从已验列表移除并写入 last_failed_engine
+        record_gpu_engine_failed_for_sig(&s, sig_a, "Vulkan", "vulkan device lost");
+        let failed = hardware_validation_status_for_sig(&s, sig_a);
+        assert_eq!(failed["validated_engines"], json!(["DirectML"]));
+        assert_eq!(failed["last_failed_engine"], "Vulkan");
+        assert_eq!(failed["last_validation_error"], "vulkan device lost");
+
+        // 环境指纹变化（驱动/GPU/应用版本变化）自动失效重验
+        let invalidated = hardware_validation_status_for_sig(&s, sig_b);
+        assert_eq!(invalidated["signature_matches"], false);
+        assert_eq!(invalidated["validated_engines"], json!([]));
+        assert!(invalidated["last_failed_engine"].is_null());
+        assert!(invalidated["last_validation_error"].is_null());
     }
 }

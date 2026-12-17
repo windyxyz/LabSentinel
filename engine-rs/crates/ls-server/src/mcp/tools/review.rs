@@ -50,9 +50,8 @@ pub(super) fn review_event(
         return Err(unavailable("当前机位未授权使用视觉复核档案"));
     }
     if let Some(prior) = current
-        .ai_review
+        .vlm_verdict
         .as_deref()
-        .or(current.vlm_verdict.as_deref())
         .and_then(|value| serde_json::from_str::<Value>(value).ok())
         .filter(|value| {
             matches!(
@@ -63,6 +62,8 @@ pub(super) fn review_event(
     {
         return Ok(result(event.id, &prior, true));
     }
+    let slot =
+        crate::vlm::ReviewSlot::acquire().ok_or_else(|| unavailable(crate::vlm::REVIEW_BUSY))?;
     let (raw, _) =
         snapshot_bytes(st, store, &current).ok_or_else(|| unavailable("缺少可核验的事件截图"))?;
     let location: Option<String> = store
@@ -83,9 +84,6 @@ pub(super) fn review_event(
     if !cfg.still_authorized(store, root, current.camera_id, &mode) {
         return Err(unavailable("视觉复核档案或机位授权已变化"));
     }
-    if usage_try_consume(store, &cfg, true).0 {
-        return Err(unavailable("今日视觉复核额度已用完"));
-    }
     let label = ls_dispatch::type_text(&current.type_);
     let prompt = format!(
         "复核以下事件类别是否得到这一张截图的可见证据支持：{label}。\n\
@@ -94,19 +92,53 @@ pub(super) fn review_event(
     );
     let mut request = cfg.to_vlm_cfg();
     request.enabled = true;
-    let returned = crate::vlm::visual_response(&request, &prompt, &[photo])
-        .and_then(|text| crate::genai::parse_review(&text))
+    let prepared = crate::vlm::prepare_visual(&slot, &request, &prompt, &[photo])
+        .map_err(|_| unavailable("视觉复核请求准备失败"))?;
+    if usage_try_consume(store, &cfg, true).0 {
+        return Err(unavailable("今日视觉复核额度已用完"));
+    }
+    let returned = prepared
+        .send()
+        .and_then(|text| parse_review_json(&text))
         .map_err(|_| unavailable("视觉复核未返回可用结果"))?;
     if !cfg.still_authorized(store, root, current.camera_id, &mode) {
         return Err(unavailable("视觉复核返回前，档案或机位授权已变化"));
     }
+    let now = ls_core::time::local_now_iso();
     store
-        .set_ai_review(
-            event.id,
-            &returned.to_string(),
-            &ls_core::time::local_now_iso(),
-            &request.model,
-        )
+        .set_event_vlm(event.id, &returned.to_string(), &now)
         .map_err(|_| unavailable("无法保存视觉复核结果"))?;
+    let _ = store.set_event_vision_source(event.id, &request.model, "");
     Ok(result(event.id, &returned, false))
+}
+
+fn parse_review_json(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .unwrap_or(trimmed)
+        .trim();
+    let mut v: Value = serde_json::from_str(stripped).map_err(|e| e.to_string())?;
+    let verdict = v
+        .get("verdict")
+        .and_then(|x| x.as_str())
+        .filter(|s| matches!(*s, "likely_true" | "likely_false" | "uncertain"))
+        .ok_or("invalid verdict")?
+        .to_string();
+    let reason: String = v
+        .get("reason")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+    let conf = v
+        .get("confidence")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(0.5)
+        .clamp(0.0, 1.0);
+    v = json!({"verdict": verdict, "reason": reason, "confidence": conf});
+    Ok(v)
 }

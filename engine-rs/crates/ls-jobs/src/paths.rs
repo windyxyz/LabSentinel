@@ -41,7 +41,14 @@ pub fn norm_key(path: &Path) -> String {
 pub fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let meta = entry.metadata()?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                continue;
+            }
+        }
         if meta.is_dir() {
             walk_files(&entry.path(), out)?;
         } else if meta.is_file() {
@@ -51,16 +58,26 @@ pub fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-/// 目录递归大小（不可读项按 0 计，与 Python os.walk + getsize 忽略 OSError 同语义）。
+/// 目录递归大小（不跟随符号链接/Windows reparse point；不可读项按 0 计）。
 pub fn dir_bytes(dir: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            match entry.metadata() {
-                Ok(m) if m.is_dir() => total += dir_bytes(&p),
-                Ok(m) if m.is_file() => total += m.len(),
-                _ => {}
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if m.file_attributes() & 0x400 != 0 {
+                    continue;
+                }
+            }
+            if m.is_dir() {
+                total = total.saturating_add(dir_bytes(&p));
+            } else if m.is_file() {
+                total = total.saturating_add(m.len());
             }
         }
     }
@@ -69,9 +86,13 @@ pub fn dir_bytes(dir: &Path) -> u64 {
 
 /// 可用空间 GB（异常返回 +∞，与 Python `_disk_free_gb` 一致：宁可不紧急清理）。
 pub fn disk_free_gb(data_dir: &Path) -> f64 {
-    fs2::available_space(data_dir)
+    disk_free_bytes(data_dir)
         .map(|b| b as f64 / 1e9)
         .unwrap_or(f64::INFINITY)
+}
+
+pub fn disk_free_bytes(data_dir: &Path) -> io::Result<u64> {
+    fs2::available_space(data_dir)
 }
 
 /// 磁盘总容量 GB（异常返回 None）。

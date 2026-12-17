@@ -15,6 +15,7 @@ mod lab;
 mod mcp;
 mod operations;
 mod outbox;
+pub mod pool;
 mod recording;
 mod spatial;
 pub mod vec;
@@ -23,12 +24,39 @@ pub use faces::{FacePerson, FaceTemplate};
 pub use mcp::{McpToken, NewMcpToken};
 pub use operations::{ComplianceCounts, DeliveryWithHistory, EventNote};
 pub use outbox::{AlertDeliveryOutcome, AlertDispatchKind};
+pub use pool::StorePool;
 pub use recording::EventRecording;
 pub use spatial::{CameraMask, FalsePositiveSpot, MaskKind, SuppressionRecord};
 
-/// schema 权威编号（v16 = LS-054 dataset_samples + share_links，2026-11-22）；
-/// 文档/诊断常量，实际迁移执行见 ensure_schema/migrate。
-pub const SCHEMA_VERSION_LATEST: i64 = 32;
+/// Latest schema: v34 uses the canonical VLM verdict without legacy columns.
+pub const SCHEMA_VERSION_LATEST: i64 = 34;
+pub const DATASET_READ_TEXT_LIMIT: usize = 16 * 1024 * 1024;
+const CORE_AUXILIARY_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS folder_images(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, camera_id INTEGER NOT NULL, path TEXT NOT NULL,
+    name TEXT, mtime_ns INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL, processed_ts TEXT NOT NULL, width INTEGER, height INTEGER,
+    persons INTEGER DEFAULT 0, in_zone INTEGER DEFAULT 0, ppe_no INTEGER DEFAULT 0,
+    ppe_wearing INTEGER DEFAULT 0, zones TEXT, violations TEXT, key INTEGER DEFAULT 0,
+    violation INTEGER DEFAULT 0, event_id INTEGER, snapshot TEXT, error TEXT);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_folder_images_uniq
+    ON folder_images(camera_id, path, mtime_ns, size);
+    CREATE INDEX IF NOT EXISTS idx_folder_images_ts ON folder_images(ts DESC);
+CREATE TABLE IF NOT EXISTS calendar_exceptions(
+    date TEXT PRIMARY KEY, mode TEXT NOT NULL, note TEXT);
+    CREATE TABLE IF NOT EXISTS rule_templates(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
+    config_json TEXT NOT NULL, created_ts TEXT, updated_ts TEXT);
+CREATE TABLE IF NOT EXISTS alert_silences(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, target TEXT,
+    reason TEXT, created_ts TEXT NOT NULL, until_ts TEXT NOT NULL, created_by TEXT);
+    CREATE TABLE IF NOT EXISTS audit_log(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, request_id TEXT,
+    actor TEXT, action TEXT NOT NULL, target TEXT, status_code INTEGER, detail TEXT);
+    CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
+    CREATE TABLE IF NOT EXISTS app_settings(
+    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_ts TEXT NOT NULL);
+";
 const PROVENANCE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS provenance_snapshots(hash TEXT PRIMARY KEY, settings TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS event_provenance(event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
         hash TEXT NOT NULL REFERENCES provenance_snapshots(hash));
@@ -63,9 +91,6 @@ pub struct Event {
     pub status: String,
     pub handled_by: Option<String>,
     pub handled_ts: Option<String>,
-    pub ai_review: Option<String>,
-    pub ai_review_ts: Option<String>,
-    pub ai_review_model: Option<String>,
     pub detections_json: Option<String>,
     pub snapshot_sha256: Option<String>,
     pub episode_id: Option<i64>,
@@ -114,18 +139,16 @@ pub struct EventEvidence<'a> {
 
 const EVENT_COLUMNS: &str = "id,ts,camera_id,type,level,track_id,detail,snapshot,video,\
     COALESCE(status,'new'),vlm_verdict,vlm_ts,COALESCE(vlm_suppressed,0),handled_by,handled_ts,\
-    ai_review,ai_review_ts,ai_review_model,detections_json,snapshot_sha256,\
+    detections_json,snapshot_sha256,\
     episode_id,first_ts,last_ts,duration_s,hit_count,peak_conf,resolved_ts,alert_tier,\
     error_code,severity,confidence_stage,suggestion_tts,vlm_model,vlm_prompt_hash";
 
 pub const ALERT_EVENTS_SQL: &str =
     "type NOT IN ('photo_check','video_check','motion_recording','alert_resolved')";
+const CHECK_EVENTS_SQL: &str = "type IN ('photo_check','video_check','motion_recording')";
 pub const EVENT_ZONE_SQL: &str = "CASE WHEN json_valid(detections_json) THEN json_extract(detections_json,'$.zone_policy.id') END";
 
 pub const AI_VERDICT_SQL: &str = "COALESCE(
-    CASE WHEN json_valid(ai_review) THEN CASE json_extract(ai_review,'$.verdict')
-        WHEN 'likely_true' THEN 'likely_true' WHEN 'likely_false' THEN 'likely_false'
-        WHEN 'uncertain' THEN 'uncertain' END END,
     CASE WHEN json_valid(vlm_verdict) THEN CASE json_extract(vlm_verdict,'$.verdict')
         WHEN 'likely_true' THEN 'likely_true' WHEN 'likely_false' THEN 'likely_false'
         WHEN 'uncertain' THEN 'uncertain' END END,
@@ -182,6 +205,7 @@ impl Store {
         // 内存库 (:memory:) 不支持 WAL，忽略返回值不报错。
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Store { conn })
     }
 
@@ -211,7 +235,6 @@ impl Store {
         }
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY, applied_at TEXT);
-             INSERT OR IGNORE INTO schema_version VALUES(32, 'rust-bootstrap');
              CREATE TABLE IF NOT EXISTS cameras(\
                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, source TEXT, type TEXT, \
                status TEXT DEFAULT 'stopped', group_name TEXT DEFAULT '', \
@@ -227,16 +250,10 @@ impl Store {
                time_start TEXT, time_end TEXT, threshold INTEGER, enabled INTEGER, \
                days_of_week TEXT DEFAULT '1,2,3,4,5,6,7', holiday_only INTEGER DEFAULT 0, \
                grace_s INTEGER NOT NULL DEFAULT 0, warn_ratio REAL NOT NULL DEFAULT 0.70);
-             CREATE TABLE IF NOT EXISTS calendar_exceptions(\
-               date TEXT PRIMARY KEY, mode TEXT NOT NULL, note TEXT);
-             CREATE TABLE IF NOT EXISTS rule_templates(\
-               id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, \
-               config_json TEXT NOT NULL, created_ts TEXT, updated_ts TEXT);
              CREATE TABLE IF NOT EXISTS events(\
                id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, camera_id INTEGER, type TEXT, \
                level INTEGER, track_id INTEGER, detail TEXT, snapshot TEXT, video TEXT, \
                status TEXT DEFAULT 'new', handled_by TEXT, handled_ts TEXT, \
-               escalated_ts TEXT, ai_review TEXT, ai_review_ts TEXT, ai_review_model TEXT, \
                detections_json TEXT, snapshot_sha256 TEXT, \
                episode_id INTEGER, first_ts TEXT, last_ts TEXT, duration_s REAL NOT NULL DEFAULT 0, \
                hit_count INTEGER NOT NULL DEFAULT 1, peak_conf REAL, resolved_ts TEXT, \
@@ -246,35 +263,12 @@ impl Store {
                vlm_verdict TEXT, vlm_ts TEXT, vlm_suppressed INTEGER DEFAULT 0);
              CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
              CREATE INDEX IF NOT EXISTS idx_events_camera ON events(camera_id);
-             CREATE TABLE IF NOT EXISTS face_consents(subject TEXT PRIMARY KEY, ts TEXT);
+             CREATE INDEX IF NOT EXISTS idx_events_camera_id ON events(camera_id, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_events_status_id ON events(status, id DESC);
              CREATE TABLE IF NOT EXISTS alert_deliveries(\
                id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER, channel TEXT, \
                status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, \
                last_error TEXT, updated_ts TEXT);
-             CREATE TABLE IF NOT EXISTS alert_silences(\
-               id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, target TEXT, \
-               reason TEXT, created_ts TEXT NOT NULL, until_ts TEXT NOT NULL, created_by TEXT);
-             CREATE TABLE IF NOT EXISTS audit_log(\
-               id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, request_id TEXT, \
-               actor TEXT, action TEXT NOT NULL, target TEXT, status_code INTEGER, detail TEXT);
-             CREATE TABLE IF NOT EXISTS folder_images(\
-               id INTEGER PRIMARY KEY AUTOINCREMENT, camera_id INTEGER NOT NULL, path TEXT NOT NULL, \
-               name TEXT, mtime_ns INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, \
-               ts TEXT NOT NULL, processed_ts TEXT NOT NULL, width INTEGER, height INTEGER, \
-               persons INTEGER DEFAULT 0, in_zone INTEGER DEFAULT 0, ppe_no INTEGER DEFAULT 0, \
-               ppe_wearing INTEGER DEFAULT 0, zones TEXT, violations TEXT, key INTEGER DEFAULT 0, \
-               violation INTEGER DEFAULT 0, event_id INTEGER, snapshot TEXT, error TEXT);
-             CREATE UNIQUE INDEX IF NOT EXISTS idx_folder_images_uniq \
-               ON folder_images(camera_id, path, mtime_ns, size);
-             CREATE TABLE IF NOT EXISTS app_settings(\
-               key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_ts TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS devices(\
-               id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, \
-               platform TEXT DEFAULT '', token_hash TEXT NOT NULL UNIQUE, \
-               created_ts TEXT NOT NULL, last_seen_ts TEXT, revoked INTEGER DEFAULT 0);
-             CREATE TABLE IF NOT EXISTS device_access(\
-               device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, \
-               policy_json TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS dataset_samples(\
                id INTEGER PRIMARY KEY AUTOINCREMENT, source_type TEXT NOT NULL, \
                source_id TEXT NOT NULL, camera_id INTEGER, image_path TEXT NOT NULL, \
@@ -283,24 +277,29 @@ impl Store {
                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, \
                lighting TEXT NOT NULL DEFAULT 'unknown', is_hard_negative INTEGER NOT NULL DEFAULT 0, \
                source_fp_spot_id INTEGER);
-             CREATE TABLE IF NOT EXISTS share_links(\
-               id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, \
-               token_hash TEXT NOT NULL UNIQUE, ttl_hours INTEGER NOT NULL, \
-               created_ts TEXT NOT NULL, expires_ts TEXT NOT NULL, \
-               revoked INTEGER DEFAULT 0);",
+             CREATE INDEX IF NOT EXISTS idx_dataset_samples_status ON dataset_samples(status);
+             CREATE INDEX IF NOT EXISTS idx_dataset_samples_source ON dataset_samples(source_type, source_id);",
         )?;
+        self.conn.execute_batch(CORE_AUXILIARY_SCHEMA)?;
         self.conn.execute_batch(faces::SCHEMA)?;
         self.conn.execute_batch(operations::SCHEMA)?;
         self.conn.execute_batch(spatial::SCHEMA)?;
         self.conn.execute_batch(episodes::SCHEMA)?;
         self.conn.execute_batch(lab::SCHEMA)?;
         self.conn.execute_batch(assistant::SCHEMA)?;
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_ai_reports_arch_created ON ai_reports(archived_at, created_at DESC);",
+        )?;
         self.conn.execute_batch(PROVENANCE_SCHEMA)?;
         self.conn.execute_batch(SCENE_PACK_SCHEMA)?;
         self.conn.execute_batch(vec::SCHEMA)?;
         outbox::migrate(&self.conn)?;
         self.conn.execute_batch(recording::SCHEMA)?;
         self.conn.execute_batch(mcp::SCHEMA)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO schema_version VALUES(?1, 'rust-bootstrap')",
+            [SCHEMA_VERSION_LATEST],
+        )?;
         Ok(true)
     }
 
@@ -318,6 +317,19 @@ impl Store {
     /// 按 PRAGMA table_info 探列，已存在则跳过（多实例/重复启动安全）。
     /// 返回应用后的 schema 版本。
     pub fn migrate(&self) -> rusqlite::Result<i64> {
+        let current = self.schema_version().unwrap_or(0);
+        if current >= SCHEMA_VERSION_LATEST {
+            return Ok(current);
+        }
+        self.conn.pragma_update(None, "foreign_keys", "OFF")?;
+        let result = self.migrate_schema();
+        let enable_foreign_keys = self.conn.pragma_update(None, "foreign_keys", "ON");
+        let version = result?;
+        enable_foreign_keys?;
+        Ok(version)
+    }
+
+    fn migrate_schema(&self) -> rusqlite::Result<i64> {
         let has_vlm_verdict: bool = self
             .conn
             .prepare("PRAGMA table_info(events)")?
@@ -407,26 +419,16 @@ impl Store {
             .prepare("PRAGMA table_info(events)")?
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-        for column in [
-            "ai_review",
-            "ai_review_ts",
-            "ai_review_model",
-            "detections_json",
-            "snapshot_sha256",
-        ] {
+        for column in ["detections_json", "snapshot_sha256"] {
             if !event_columns.contains(column) {
                 tx.execute(&format!("ALTER TABLE events ADD COLUMN {column} TEXT"), [])?;
             }
         }
-        let has_folder_results: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='folder_images')",
-            [], |row| row.get(0),
-        )?;
+        tx.execute_batch(CORE_AUXILIARY_SCHEMA)?;
         if tx.execute(
             "INSERT OR IGNORE INTO schema_version VALUES(21, 'rust-ls071-file-checks')",
             [],
         )? > 0
-            && has_folder_results
         {
             tx.execute(
                     "INSERT INTO events(ts,camera_id,type,level,track_id,detail,status)
@@ -447,7 +449,6 @@ impl Store {
             "INSERT OR IGNORE INTO schema_version VALUES(22, 'rust-ls072-check-media')",
             [],
         )? > 0
-            && has_folder_results
         {
             tx.execute(
                 "INSERT OR IGNORE INTO photo_check_images(event_id,image_id)
@@ -583,6 +584,59 @@ impl Store {
             "INSERT OR IGNORE INTO schema_version VALUES(32, 'rust-ls098-mcp-tokens')",
             [],
         )?;
+        // v33: consolidate lab rules, remove obsolete tables and rebuild hot indexes.
+        lab::migrate_v33(&tx)?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS share_links;
+             DROP TABLE IF EXISTS device_access;
+             DROP TABLE IF EXISTS devices;
+             DROP TABLE IF EXISTS face_consents;
+             DELETE FROM event_provenance WHERE event_id NOT IN (SELECT id FROM events);
+             DELETE FROM ai_chat_messages WHERE session_id NOT IN (SELECT id FROM ai_chat_sessions);
+             DELETE FROM face_event_matches WHERE event_id NOT IN (SELECT id FROM events);
+             DELETE FROM folder_images WHERE camera_id NOT IN (SELECT id FROM cameras);
+             DELETE FROM compliance_daily WHERE camera_id NOT IN (SELECT id FROM cameras);
+             CREATE INDEX IF NOT EXISTS idx_events_camera_id ON events(camera_id, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_events_status_id ON events(status, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_dataset_samples_status ON dataset_samples(status);
+             CREATE INDEX IF NOT EXISTS idx_dataset_samples_source ON dataset_samples(source_type, source_id);
+             CREATE INDEX IF NOT EXISTS idx_ai_reports_arch_created ON ai_reports(archived_at, created_at DESC);",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_version VALUES(33, 'rust-ls105-first-principles')",
+            [],
+        )?;
+        // v34: use only the canonical verdict. Backfill and retire the old columns
+        // in the same transaction, so an interrupted migration cannot lose conclusions.
+        if event_columns.contains("ai_review") {
+            let old_ts = if event_columns.contains("ai_review_ts") {
+                "ai_review_ts"
+            } else {
+                "NULL"
+            };
+            let old_model = if event_columns.contains("ai_review_model") {
+                "ai_review_model"
+            } else {
+                "NULL"
+            };
+            tx.execute(
+                &format!(
+                    "UPDATE events SET vlm_verdict=ai_review,
+                       vlm_ts=COALESCE(vlm_ts,{old_ts}), vlm_model=COALESCE(vlm_model,{old_model})
+                     WHERE vlm_verdict IS NULL AND ai_review IS NOT NULL"
+                ),
+                [],
+            )?;
+        }
+        for column in ["ai_review", "ai_review_ts", "ai_review_model"] {
+            if event_columns.contains(column) {
+                tx.execute(&format!("ALTER TABLE events DROP COLUMN {column}"), [])?;
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_version VALUES(34, 'rust-vlm-verdict-only')",
+            [],
+        )?;
         tx.commit()?;
         self.schema_version()
     }
@@ -595,6 +649,44 @@ impl Store {
                 r.get::<_, i64>(0)
             })?;
         Ok(())
+    }
+
+    /// Ask the SQLite VFS (not OS environment guesses) where its native VACUUM
+    /// will write the transient database. The filename is generated, not opened.
+    #[allow(unsafe_code)]
+    pub fn sqlite_temporary_dir(&self) -> std::io::Result<std::path::PathBuf> {
+        use rusqlite::ffi;
+        use std::ffi::CStr;
+        use std::{
+            io,
+            path::{Path, PathBuf},
+        };
+
+        let mut name: *mut std::ffi::c_char = std::ptr::null_mut();
+        // SAFETY: the connection remains borrowed and its writer is exclusive;
+        // this opcode writes a SQLite-allocated NUL-terminated string to char**.
+        let status = unsafe {
+            ffi::sqlite3_file_control(
+                self.conn.handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_FCNTL_TEMPFILENAME,
+                (&mut name as *mut *mut std::ffi::c_char).cast(),
+            )
+        };
+        if name.is_null() {
+            return Err(io::Error::other("SQLite temporary path unavailable"));
+        }
+        // SAFETY: copy the string before releasing SQLite's allocation.
+        let path = unsafe {
+            let path = CStr::from_ptr(name).to_str().ok().map(PathBuf::from);
+            ffi::sqlite3_free(name.cast());
+            path
+        };
+        if status != ffi::SQLITE_OK {
+            return Err(io::Error::other("SQLite temporary path unavailable"));
+        }
+        path.and_then(|path| path.parent().map(Path::to_path_buf))
+            .ok_or_else(|| io::Error::other("invalid SQLite temporary path"))
     }
 
     pub fn integrity_check(&self) -> rusqlite::Result<String> {
@@ -927,79 +1019,6 @@ impl Store {
         )
     }
 
-    pub fn camera_uses_retina(&self, id: i64) -> rusqlite::Result<bool> {
-        Ok(self
-            .setting_get(&format!("capture.backend.{id}"))?
-            .as_deref()
-            == Some("retina"))
-    }
-
-    pub fn set_camera_retina(&self, id: i64, enabled: bool) -> rusqlite::Result<()> {
-        let key = format!("capture.backend.{id}");
-        if enabled {
-            self.setting_set(&key, "retina")?;
-        } else {
-            self.settings_delete(&[key])?;
-        }
-        Ok(())
-    }
-
-    /// RA2-S6：人脸同意记录（合规留痕，只存 subject/ts，不落人脸图片）。
-    pub fn add_face_consent(&self, subject: &str, ts: &str) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO face_consents(subject,ts) VALUES(?,?)",
-            params![subject, ts],
-        )?;
-        Ok(())
-    }
-
-    pub fn face_consents(&self) -> rusqlite::Result<Vec<(String, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT subject,ts FROM face_consents ORDER BY ts")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.collect()
-    }
-
-    pub fn face_consent_ts(&self, subject: &str) -> rusqlite::Result<Option<String>> {
-        match self.conn.query_row(
-            "SELECT ts FROM face_consents WHERE subject=?",
-            params![subject],
-            |r| r.get(0),
-        ) {
-            Ok(v) => Ok(Some(v)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub fn clear_face_consents(&self) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM face_consents", [])?;
-        Ok(())
-    }
-
-    pub fn delete_face_consent(&self, subject: &str) -> rusqlite::Result<()> {
-        self.conn
-            .execute("DELETE FROM face_consents WHERE subject=?", [subject])?;
-        Ok(())
-    }
-
-    /// RA2-S5：事件 AI 复核标记回写（对齐 Python store.set_ai_review：
-    /// 只写 ai_review/ai_review_ts/ai_review_model，绝不改 status）。
-    pub fn set_ai_review(
-        &self,
-        eid: i64,
-        review_json: &str,
-        ts: &str,
-        model: &str,
-    ) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "UPDATE events SET ai_review=?, ai_review_ts=?, ai_review_model=? WHERE id=?",
-            params![review_json, ts, model, eid],
-        )?;
-        Ok(())
-    }
-
     pub fn set_event_vision_source(
         &self,
         eid: i64,
@@ -1098,31 +1117,42 @@ impl Store {
     }
 }
 
-// ==== R2-309 批次 1：控制面（L3）补齐所需的 store 方法 ====
-// 与 Python `store.py` 同表同列同语义；ls-server 独立运行时读写的表。
+// ==== 控制面（L3）公共类型与 SQL 聚合结构 ====
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Device {
-    pub id: i64,
-    pub name: String,
-    pub platform: String,
-    pub created_ts: String,
-    pub last_seen_ts: Option<String>,
-    pub revoked: bool,
-    #[serde(skip)]
-    pub policy_json: Option<String>,
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StatsSummarySql {
+    pub total: i64,
+    pub unhandled: i64,
+    pub acked: i64,
+    pub resolved: i64,
+    pub false_positive: i64,
+    pub by_type: std::collections::BTreeMap<String, i64>,
+    pub by_level: std::collections::BTreeMap<String, i64>,
+    pub by_camera: std::collections::BTreeMap<String, i64>,
 }
 
-fn map_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
-    Ok(Device {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        platform: row.get(2)?,
-        created_ts: row.get(3)?,
-        last_seen_ts: row.get(4)?,
-        revoked: row.get::<_, i64>(5)? != 0,
-        policy_json: row.get(6)?,
-    })
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StatsQualitySql {
+    pub total: i64,
+    pub handled: i64,
+    pub unhandled: i64,
+    pub confirmed: i64,
+    pub false_positive: i64,
+    pub ai_true: i64,
+    pub ai_false: i64,
+    pub ai_uncertain: i64,
+    pub avg_handle_s: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AlertsStatusCounts {
+    pub total: i64,
+    pub ok: i64,
+    pub pending: i64,
+    pub retrying: i64,
+    pub failed: i64,
+    pub dead_letter: i64,
+    pub by_channel: std::collections::BTreeMap<String, (i64, i64)>,
 }
 
 fn append_camera_scope(
@@ -1219,17 +1249,6 @@ impl DatasetSample {
     }
 }
 
-/// LS-054：只读值守分享链接。
-#[derive(Debug, Clone, Serialize)]
-pub struct ShareLink {
-    pub id: i64,
-    pub name: String,
-    pub ttl_hours: i64,
-    pub created_ts: String,
-    pub expires_ts: String,
-    pub revoked: bool,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct Silence {
     pub id: i64,
@@ -1280,7 +1299,8 @@ impl EventsFilter<'_> {
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         match self.category {
             Some("check") => {
-                sql.push_str(" AND type IN ('photo_check','video_check','motion_recording')")
+                sql.push_str(" AND ");
+                sql.push_str(CHECK_EVENTS_SQL);
             }
             Some("recovery") => sql.push_str(" AND type='alert_resolved'"),
             Some("alert") => {
@@ -1341,6 +1361,50 @@ impl EventsFilter<'_> {
 }
 
 /// 统计聚合行（Python `_EMPTY` 同形：total/l1/l2/l3 + 按类型计数）
+/// Inclusive civil-day window shared by daily aggregates and CSV exports.
+#[derive(Clone, Copy)]
+pub struct DailyWindow {
+    first: ls_core::time::DateTime,
+    last: ls_core::time::DateTime,
+}
+
+impl DailyWindow {
+    pub const MAX_DAYS: i64 = 90;
+    const DAY_MS: i64 = 86_400_000;
+
+    pub fn recent(days: i64) -> Self {
+        let today = ls_core::time::local_now_civil().date().at(0, 0, 0, 0);
+        let first =
+            ls_core::time::add_millis(today, -(days.clamp(1, Self::MAX_DAYS) - 1) * Self::DAY_MS);
+        Self { first, last: today }
+    }
+
+    pub fn between(first: &str, last: &str) -> Option<Self> {
+        let parse = |text: &str| {
+            if text.len() != 10 {
+                return None;
+            }
+            ls_core::time::parse_local_datetime(&format!("{text}T00:00:00"))
+                .filter(|date| ls_core::time::format_date(*date) == text)
+        };
+        let first = parse(first)?;
+        let last = parse(last)?;
+        let elapsed_seconds = first.duration_until(last).as_secs();
+        let after_last = ls_core::time::add_millis(last, Self::DAY_MS);
+        (first <= last
+            && elapsed_seconds < Self::MAX_DAYS * (Self::DAY_MS / 1_000)
+            && after_last > last)
+            .then_some(Self { first, last })
+    }
+
+    pub fn dates(self) -> (String, String) {
+        (
+            ls_core::time::format_date(self.first),
+            ls_core::time::format_date(self.last),
+        )
+    }
+}
+
 pub type AggRow = std::collections::BTreeMap<String, i64>;
 
 fn agg_rows(rows: Vec<(String, i64, String, i64)>) -> std::collections::BTreeMap<String, AggRow> {
@@ -1364,18 +1428,24 @@ fn agg_rows(rows: Vec<(String, i64, String, i64)>) -> std::collections::BTreeMap
 impl Store {
     // ---- cameras（写扩展） ----
     pub fn delete_camera(&self, id: i64) -> rusqlite::Result<usize> {
-        // 与 Python delete_camera 同语义：级联清理区域/规则（外键未启用时手动删）
-        self.conn
-            .execute("DELETE FROM rules WHERE camera_id=?", params![id])?;
-        self.conn
-            .execute("DELETE FROM zones WHERE camera_id=?", params![id])?;
-        self.conn
-            .execute("DELETE FROM camera_masks WHERE camera_id=?", [id])?;
-        self.conn
-            .execute("DELETE FROM fp_spots WHERE camera_id=?", [id])?;
-        self.set_camera_retina(id, false)?;
-        self.conn
-            .execute("DELETE FROM cameras WHERE id=?", params![id])
+        // 级联清理摄像头附属规则/区域/遮罩/误报点/图片记录/合规日统计与遗留设置键
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        tx.execute("DELETE FROM rules WHERE camera_id=?", params![id])?;
+        tx.execute("DELETE FROM zones WHERE camera_id=?", params![id])?;
+        tx.execute("DELETE FROM camera_masks WHERE camera_id=?", [id])?;
+        tx.execute("DELETE FROM fp_spots WHERE camera_id=?", [id])?;
+        tx.execute("DELETE FROM folder_images WHERE camera_id=?", [id])?;
+        tx.execute("DELETE FROM compliance_daily WHERE camera_id=?", [id])?;
+        tx.execute(
+            "DELETE FROM app_settings WHERE key=?",
+            [format!("capture.backend.{id}")],
+        )?;
+        let deleted = tx.execute("DELETE FROM cameras WHERE id=?", params![id])?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn set_camera_group(&self, id: i64, group: &str) -> rusqlite::Result<usize> {
@@ -1702,92 +1772,165 @@ impl Store {
         self.conn.query_row(&sql, vals.as_slice(), |r| r.get(0))
     }
 
-    // ---- 设备配对（T-620） ----
-    pub fn add_device(
+    // ---- SQL 聚合统计与批量事务（零全表拉内存） ----
+    pub fn stats_summary_sql(
         &self,
-        name: &str,
-        platform: &str,
-        token_hash: &str,
-    ) -> rusqlite::Result<i64> {
-        self.conn.execute(
-            "INSERT INTO devices(name,platform,token_hash,created_ts) VALUES(?,?,?,?)",
-            params![name, platform, token_hash, chrono_now()],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        since_ts: Option<&str>,
+        camera_id: Option<i64>,
+    ) -> rusqlite::Result<StatsSummarySql> {
+        let mut out = StatsSummarySql::default();
+        let (total, unhandled, acked, resolved, false_positive): (i64, i64, i64, i64, i64) =
+            self.conn.query_row(
+                &format!(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(CASE WHEN COALESCE(status,'new')='new' THEN 1 ELSE 0 END),0),
+                            COALESCE(SUM(CASE WHEN status='acked' THEN 1 ELSE 0 END),0),
+                            COALESCE(SUM(CASE WHEN status='resolved' THEN 1 ELSE 0 END),0),
+                            COALESCE(SUM(CASE WHEN status='false_positive' THEN 1 ELSE 0 END),0)
+                     FROM events WHERE {ALERT_EVENTS_SQL}
+                       AND (?1 IS NULL OR ts>=?1) AND (?2 IS NULL OR camera_id=?2)"
+                ),
+                params![since_ts, camera_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+        out.total = total;
+        out.unhandled = unhandled;
+        out.acked = acked;
+        out.resolved = resolved;
+        out.false_positive = false_positive;
+        let mut st = self.conn.prepare(&format!(
+            "SELECT type, COUNT(*) FROM events WHERE {ALERT_EVENTS_SQL}
+               AND (?1 IS NULL OR ts>=?1) AND (?2 IS NULL OR camera_id=?2) GROUP BY type"
+        ))?;
+        for row in st.query_map(params![since_ts, camera_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (k, v) = row?;
+            out.by_type.insert(k, v);
+        }
+        let mut st = self.conn.prepare(&format!(
+            "SELECT CAST(level AS TEXT), COUNT(*) FROM events WHERE {ALERT_EVENTS_SQL}
+               AND (?1 IS NULL OR ts>=?1) AND (?2 IS NULL OR camera_id=?2) GROUP BY level"
+        ))?;
+        for row in st.query_map(params![since_ts, camera_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (k, v) = row?;
+            out.by_level.insert(k, v);
+        }
+        let mut st = self.conn.prepare(&format!(
+            "SELECT CAST(camera_id AS TEXT), COUNT(*) FROM events WHERE {ALERT_EVENTS_SQL}
+               AND (?1 IS NULL OR ts>=?1) AND (?2 IS NULL OR camera_id=?2) GROUP BY camera_id"
+        ))?;
+        for row in st.query_map(params![since_ts, camera_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (k, v) = row?;
+            out.by_camera.insert(k, v);
+        }
+        Ok(out)
     }
 
-    pub fn devices(&self) -> rusqlite::Result<Vec<Device>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT d.id,d.name,COALESCE(d.platform,''),d.created_ts,d.last_seen_ts,COALESCE(d.revoked,0),a.policy_json \
-             FROM devices d LEFT JOIN device_access a ON d.id=a.device_id ORDER BY d.id")?;
-        let rows = stmt.query_map([], map_device)?;
-        rows.collect()
-    }
-
-    pub fn device_by_hash(&self, token_hash: &str) -> rusqlite::Result<Option<Device>> {
-        use rusqlite::OptionalExtension;
+    pub fn stats_quality_sql(
+        &self,
+        since_ts: &str,
+        camera_id: Option<i64>,
+    ) -> rusqlite::Result<StatsQualitySql> {
         self.conn.query_row(
-            "SELECT d.id,d.name,COALESCE(d.platform,''),d.created_ts,d.last_seen_ts,COALESCE(d.revoked,0),a.policy_json \
-             FROM devices d LEFT JOIN device_access a ON d.id=a.device_id WHERE d.token_hash=?",
-            [token_hash], map_device,
-        ).optional()
-    }
-
-    pub fn add_browser_device(
-        &self,
-        name: &str,
-        token_hash: &str,
-        policy: &str,
-        previous: Option<i64>,
-    ) -> rusqlite::Result<i64> {
-        let transaction = self.conn.unchecked_transaction()?;
-        let id = self.add_device(name, "web", token_hash)?;
-        transaction.execute(
-            "INSERT INTO device_access(device_id,policy_json) VALUES(?,?)",
-            params![id, policy],
-        )?;
-        if let Some(previous) = previous {
-            self.revoke_device(previous)?;
-        }
-        transaction.commit()?;
-        Ok(id)
-    }
-
-    pub fn update_browser_device(
-        &self,
-        id: i64,
-        name: &str,
-        policy: &str,
-    ) -> rusqlite::Result<bool> {
-        let transaction = self.conn.unchecked_transaction()?;
-        let updated = transaction.execute(
-            "UPDATE devices SET name=? WHERE id=? AND COALESCE(revoked,0)=0 AND EXISTS(SELECT 1 FROM device_access WHERE device_id=?)",
-            params![name, id, id],
-        )?;
-        if updated == 0 {
-            return Ok(false);
-        }
-        transaction.execute(
-            "UPDATE device_access SET policy_json=? WHERE device_id=?",
-            params![policy, id],
-        )?;
-        transaction.commit()?;
-        Ok(true)
-    }
-
-    pub fn touch_device(&self, device_id: i64) -> rusqlite::Result<usize> {
-        self.conn.execute(
-            "UPDATE devices SET last_seen_ts=? WHERE id=?",
-            params![chrono_now(), device_id],
+            &format!(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN COALESCE(status,'new')<>'new' THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN COALESCE(status,'new')='new' THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN status IN ('acked','resolved') THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN status='false_positive' THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN ({AI_VERDICT_SQL})='likely_true' THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN ({AI_VERDICT_SQL})='likely_false' THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN ({AI_VERDICT_SQL})='uncertain' THEN 1 ELSE 0 END),0),
+                        AVG(CASE WHEN handled_ts IS NOT NULL AND ts IS NOT NULL
+                            THEN MAX(0.0, (julianday(handled_ts)-julianday(ts))*86400.0) END)
+                 FROM events WHERE {ALERT_EVENTS_SQL}
+                   AND ts>=?1 AND (?2 IS NULL OR camera_id=?2)"
+            ),
+            params![since_ts, camera_id],
+            |r| {
+                Ok(StatsQualitySql {
+                    total: r.get(0)?,
+                    handled: r.get(1)?,
+                    unhandled: r.get(2)?,
+                    confirmed: r.get(3)?,
+                    false_positive: r.get(4)?,
+                    ai_true: r.get(5)?,
+                    ai_false: r.get(6)?,
+                    ai_uncertain: r.get(7)?,
+                    avg_handle_s: r.get(8)?,
+                })
+            },
         )
     }
 
-    pub fn revoke_device(&self, device_id: i64) -> rusqlite::Result<bool> {
-        let n = self.conn.execute(
-            "UPDATE devices SET revoked=1 WHERE id=?",
-            params![device_id],
+    pub fn alerts_status_counts_sql(&self) -> rusqlite::Result<AlertsStatusCounts> {
+        let mut out = AlertsStatusCounts::default();
+        let mut st = self.conn.prepare(
+            "SELECT COALESCE(channel,''), COALESCE(status,'pending'), COUNT(*)
+             FROM alert_deliveries GROUP BY channel, status",
         )?;
-        Ok(n > 0)
+        for row in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })? {
+            let (ch, status, n) = row?;
+            out.total += n;
+            let entry = out.by_channel.entry(ch).or_insert((0, 0));
+            match status.as_str() {
+                "ok" | "sent" => {
+                    out.ok += n;
+                    entry.0 += n;
+                }
+                "pending" => out.pending += n,
+                "retry" | "retrying" => out.retrying += n,
+                "dead_letter" => {
+                    out.dead_letter += n;
+                    entry.1 += n;
+                }
+                _ => {
+                    out.failed += n;
+                    entry.1 += n;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_events_status_bulk(
+        &self,
+        ids: &[i64],
+        status: &str,
+        actor: &str,
+        ts: &str,
+    ) -> rusqlite::Result<(usize, usize)> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let mut updated = 0usize;
+        let mut missing = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE events SET status=?1, handled_by=?2, handled_ts=?3 WHERE id=?4",
+            )?;
+            for &id in ids {
+                if stmt.execute(params![status, actor, ts, id])? > 0 {
+                    updated += 1;
+                } else {
+                    missing += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((updated, missing))
     }
 
     // ---- 审计（任务87） ----
@@ -1983,27 +2126,34 @@ impl Store {
         }
     }
 
-    /// LS-053：日报汇总——指定时间窗内事件总数/违规数/未处置数/Top3 摄像头。
+    /// LS-053：日报汇总——指定时间窗内告警事件总数/违规数/未处置数/Top3 摄像头
+    /// （与 `stats_summary_sql` 同口径，排除 `photo_check`/`video_check`/`motion_recording`/`alert_resolved`）。
     pub fn report_summary(&self, start_ts: &str, end_ts: &str) -> rusqlite::Result<ReportSummary> {
         let total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE ts >= ? AND ts <= ?",
+            &format!(
+                "SELECT COUNT(*) FROM events WHERE {ALERT_EVENTS_SQL} AND ts >= ? AND ts <= ?"
+            ),
             params![start_ts, end_ts],
             |r| r.get(0),
         )?;
         let violation: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE ts >= ? AND ts <= ? AND level >= 2",
+            &format!(
+                "SELECT COUNT(*) FROM events WHERE {ALERT_EVENTS_SQL} AND ts >= ? AND ts <= ? AND level >= 2"
+            ),
             params![start_ts, end_ts],
             |r| r.get(0),
         )?;
         let unhandled: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE ts >= ? AND ts <= ? AND COALESCE(status,'new')='new'",
+            &format!(
+                "SELECT COUNT(*) FROM events WHERE {ALERT_EVENTS_SQL} AND ts >= ? AND ts <= ? AND COALESCE(status,'new')='new'"
+            ),
             params![start_ts, end_ts],
             |r| r.get(0),
         )?;
-        let mut stmt = self.conn.prepare(
-            "SELECT camera_id, COUNT(*) AS n FROM events WHERE ts >= ? AND ts <= ? \
-             AND level >= 2 GROUP BY camera_id ORDER BY n DESC LIMIT 3",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT camera_id, COUNT(*) AS n FROM events WHERE {ALERT_EVENTS_SQL} \
+             AND ts >= ? AND ts <= ? AND level >= 2 GROUP BY camera_id ORDER BY n DESC LIMIT 3"
+        ))?;
         let rows = stmt.query_map(params![start_ts, end_ts], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let top: Vec<(i64, i64)> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ReportSummary {
@@ -2041,6 +2191,16 @@ impl Store {
         status: Option<&str>,
         limit: i64,
     ) -> rusqlite::Result<Vec<DatasetSample>> {
+        self.dataset_samples_filtered(status, limit, |_, _| true)
+    }
+
+    /// Apply lightweight metadata filters before copying or charging row payloads.
+    pub fn dataset_samples_filtered(
+        &self,
+        status: Option<&str>,
+        limit: i64,
+        mut include: impl FnMut(i64, &str) -> bool,
+    ) -> rusqlite::Result<Vec<DatasetSample>> {
         let mut sql = format!(
             "SELECT {} FROM dataset_samples WHERE 1=1",
             DatasetSample::COLUMNS
@@ -2054,8 +2214,29 @@ impl Store {
         args.push(Box::new(limit));
         let vals: Vec<&dyn rusqlite::ToSql> = args.iter().map(|a| a.as_ref()).collect();
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(vals.as_slice(), DatasetSample::from_row)?;
-        rows.collect()
+        let columns = stmt.column_count();
+        let mut rows = stmt.query(vals.as_slice())?;
+        let mut samples = Vec::new();
+        let mut remaining = DATASET_READ_TEXT_LIMIT;
+        while let Some(row) = rows.next()? {
+            if !include(row.get(0)?, &row.get::<_, String>(11)?) {
+                continue;
+            }
+            for index in 0..columns {
+                if let rusqlite::types::ValueRef::Text(bytes)
+                | rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(index)?
+                {
+                    remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                        rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+                            Some("dataset metadata read limit".into()),
+                        )
+                    })?;
+                }
+            }
+            samples.push(DatasetSample::from_row(row)?);
+        }
+        Ok(samples)
     }
 
     pub fn dataset_sample_by_id(&self, id: i64) -> rusqlite::Result<Option<DatasetSample>> {
@@ -2100,88 +2281,16 @@ impl Store {
             .execute("DELETE FROM dataset_samples WHERE id=?", params![id])
     }
 
-    /// 各类别样本数（均衡度展示）：从 boxes_json 统计 class 名。
-    /// 返回 [(class_name, count)]，按数量降序。
+    /// 各类别样本数（纯 SQL json_each 聚合，绝不把 10 万行拉进 Rust 内存）。
     pub fn dataset_class_counts(&self) -> rusqlite::Result<Vec<(String, i64)>> {
-        let rows = self.dataset_samples(None, 100_000)?;
-        let mut m: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-        for s in rows {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s.boxes_json) {
-                if let Some(arr) = v.as_array() {
-                    for b in arr {
-                        let cls = b.get("class").and_then(|c| c.as_str()).unwrap_or("unknown");
-                        *m.entry(cls.to_string()).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-        let mut out: Vec<(String, i64)> = m.into_iter().collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.1));
-        Ok(out)
-    }
-
-    // ---- LS-054：只读值守分享链接 ----
-
-    pub fn add_share_link(
-        &self,
-        name: &str,
-        token_hash: &str,
-        ttl_hours: i64,
-        created_ts: &str,
-        expires_ts: &str,
-    ) -> rusqlite::Result<i64> {
-        self.conn.execute(
-            "INSERT INTO share_links(name,token_hash,ttl_hours,created_ts,expires_ts,revoked) \
-             VALUES(?,?,?,?,?,0)",
-            params![name, token_hash, ttl_hours, created_ts, expires_ts],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
-    pub fn share_links(&self) -> rusqlite::Result<Vec<ShareLink>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,ttl_hours,created_ts,expires_ts,COALESCE(revoked,0) \
-             FROM share_links ORDER BY id DESC",
+            "SELECT COALESCE(json_extract(j.value, '$.class'), 'unknown') AS cls, COUNT(*) AS cnt
+             FROM dataset_samples s, json_each(s.boxes_json) j
+             WHERE json_valid(s.boxes_json)
+             GROUP BY cls ORDER BY cnt DESC, cls ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ShareLink {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                ttl_hours: r.get(2)?,
-                created_ts: r.get(3)?,
-                expires_ts: r.get(4)?,
-                revoked: r.get::<_, i64>(5)? != 0,
-            })
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect()
-    }
-
-    pub fn revoke_share_link(&self, id: i64) -> rusqlite::Result<usize> {
-        self.conn
-            .execute("UPDATE share_links SET revoked=1 WHERE id=?", params![id])
-    }
-
-    /// 按 token hash 查有效链接（未吊销且未过期）。
-    pub fn share_link_valid(&self, token_hash: &str, now_ts: &str) -> rusqlite::Result<bool> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM share_links WHERE token_hash=? AND COALESCE(revoked,0)=0 AND expires_ts > ?",
-            params![token_hash, now_ts],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
-    }
-
-    /// 中间件用：若该 hash 属于分享链接则要求未吊销未过期；不属于则放行（普通设备令牌）。
-    pub fn share_link_allows(&self, token_hash: &str, now_ts: &str) -> rusqlite::Result<bool> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM share_links WHERE token_hash=?",
-            params![token_hash],
-            |r| r.get(0),
-        )?;
-        if n == 0 {
-            return Ok(true);
-        }
-        self.share_link_valid(token_hash, now_ts)
     }
 
     // ---- 告警静默（任务81） ----
@@ -2327,27 +2436,26 @@ impl Store {
         Ok(agg_rows(rows))
     }
 
-    /// GET /api/stats/daily：最近 N 天逐日（缺数据天补零，_EMPTY 同形）
+    /// GET /api/stats/daily：最近 N 天逐日（缺数据天补零）。
     pub fn stats_daily(
         &self,
         days: i64,
         camera_id: Option<i64>,
         status: Option<&str>,
     ) -> rusqlite::Result<Vec<(String, AggRow)>> {
-        self.stats_daily_scoped(days, camera_id, status, None)
+        self.stats_daily_window(DailyWindow::recent(days), camera_id, status, None)
     }
 
-    pub fn stats_daily_scoped(
+    pub fn stats_daily_window(
         &self,
-        days: i64,
+        window: DailyWindow,
         camera_id: Option<i64>,
         status: Option<&str>,
         allowed_cameras: Option<&[i64]>,
     ) -> rusqlite::Result<Vec<(String, AggRow)>> {
-        let days = days.clamp(1, 90);
-        let start = iso_days_ago(days - 1);
-        let mut where_sql = " AND ts>=?".to_string();
-        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(start)];
+        let (start, end) = window.dates();
+        let mut where_sql = " AND ts>=? AND ts<date(?,'+1 day')".to_string();
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(start), Box::new(end)];
         if let Some(c) = camera_id {
             where_sql.push_str(" AND camera_id=?");
             args.push(Box::new(c));
@@ -2358,19 +2466,22 @@ impl Store {
             args.push(Box::new(st.to_string()));
         }
         append_camera_scope(&mut where_sql, &mut args, allowed_cameras);
-        let agg = self._agg_sql("substr(ts,1,10)", &where_sql, &args)?;
+        let mut agg = self._agg_sql("substr(ts,1,10)", &where_sql, &args)?;
         let mut out = Vec::new();
-        for i in 0..days {
-            let d = iso_days_ago(days - 1 - i);
-            let empty = || {
-                let mut m = AggRow::new();
-                for k in ["total", "l1", "l2", "l3"] {
-                    m.insert(k.into(), 0);
-                }
-                m
-            };
-            let row = agg.get(&d).cloned().unwrap_or_else(empty);
-            out.push((d, row));
+        let mut day = window.first;
+        loop {
+            let date = ls_core::time::format_date(day);
+            let row = agg.remove(&date).unwrap_or_else(|| {
+                ["total", "l1", "l2", "l3"]
+                    .into_iter()
+                    .map(|key| (key.into(), 0))
+                    .collect()
+            });
+            out.push((date, row));
+            if day == window.last {
+                break;
+            }
+            day = ls_core::time::add_millis(day, DailyWindow::DAY_MS);
         }
         Ok(out)
     }
@@ -2658,15 +2769,19 @@ impl Store {
         rows.collect()
     }
 
-    /// app_settings 按键删除（R2-305：alerts/config/reset 真实语义——Python
-    /// delete_app_settings 同行为；置空串会残留"空 DB 覆盖"，这里彻底移除）
     pub fn settings_delete(&self, keys: &[String]) -> rusqlite::Result<usize> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let mut n = 0;
-        for k in keys {
-            n += self
-                .conn
-                .execute("DELETE FROM app_settings WHERE key=?", params![k])?;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM app_settings WHERE key=?")?;
+            for k in keys {
+                n += stmt.execute(params![k])?;
+            }
         }
+        tx.commit()?;
         Ok(n)
     }
 
@@ -2778,6 +2893,20 @@ impl Store {
             )?;
         }
         tx.commit()
+    }
+
+    /// LS-001：记录照片推理失败但保持 `width = NULL`，使恢复重扫时能重试未成功图片而不标记已完成。
+    pub fn set_folder_image_error(
+        &self,
+        iid: i64,
+        error: &str,
+        processed_ts: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE folder_images SET error=?, processed_ts=? WHERE id=? AND width IS NULL",
+            params![error, processed_ts, iid],
+        )?;
+        Ok(())
     }
 
     /// RA2-S3：folder 图片关联首个事件（Python set_folder_image_event 同口径）。
@@ -3020,25 +3149,22 @@ fn map_event(r: &Row<'_>) -> rusqlite::Result<Event> {
         vlm_suppressed: r.get(12)?,
         handled_by: r.get(13)?,
         handled_ts: r.get(14)?,
-        ai_review: r.get(15)?,
-        ai_review_ts: r.get(16)?,
-        ai_review_model: r.get(17)?,
-        detections_json: r.get(18)?,
-        snapshot_sha256: r.get(19)?,
-        episode_id: r.get(20)?,
-        first_ts: r.get(21)?,
-        last_ts: r.get(22)?,
-        duration_s: r.get(23)?,
-        hit_count: r.get(24)?,
-        peak_conf: r.get(25)?,
-        resolved_ts: r.get(26)?,
-        alert_tier: r.get(27)?,
-        error_code: r.get(28)?,
-        severity: r.get(29)?,
-        confidence_stage: r.get(30)?,
-        suggestion_tts: r.get(31)?,
-        vlm_model: r.get(32)?,
-        vlm_prompt_hash: r.get(33)?,
+        detections_json: r.get(15)?,
+        snapshot_sha256: r.get(16)?,
+        episode_id: r.get(17)?,
+        first_ts: r.get(18)?,
+        last_ts: r.get(19)?,
+        duration_s: r.get(20)?,
+        hit_count: r.get(21)?,
+        peak_conf: r.get(22)?,
+        resolved_ts: r.get(23)?,
+        alert_tier: r.get(24)?,
+        error_code: r.get(25)?,
+        severity: r.get(26)?,
+        confidence_stage: r.get(27)?,
+        suggestion_tts: r.get(28)?,
+        vlm_model: r.get(29)?,
+        vlm_prompt_hash: r.get(30)?,
     })
 }
 
@@ -3145,6 +3271,155 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v34_merges_legacy_review_without_reintroducing_its_columns() {
+        fn columns(store: &Store) -> Vec<String> {
+            store
+                .conn()
+                .prepare("PRAGMA table_info(events)")
+                .unwrap()
+                .query_map([], |row| row.get(1))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("before.db");
+        let path = dir.path().join("candidate.db");
+        let store = Store::open(original.to_str().unwrap()).unwrap();
+        assert!(store.ensure_schema().unwrap());
+        let current = columns(&store);
+        assert_eq!(store.schema_version().unwrap(), 34);
+        assert!(!current.iter().any(|name| name.starts_with("ai_review")));
+        let camera = store.conn_add_camera("fixture", "unused", "file").unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "DELETE FROM schema_version WHERE version > 33;
+             INSERT OR IGNORE INTO schema_version VALUES (33,'fixture');
+             ALTER TABLE events ADD COLUMN ai_review TEXT;
+             ALTER TABLE events ADD COLUMN ai_review_ts TEXT;
+             ALTER TABLE events ADD COLUMN ai_review_model TEXT;",
+            )
+            .unwrap();
+        let add = |label| {
+            store
+                .add_event(&NewEvent {
+                    ts: "2026-12-06T12:00:00",
+                    camera_id: camera,
+                    type_: "no_mask",
+                    level: 2,
+                    track_id: 1,
+                    detail: label,
+                    snapshot: None,
+                })
+                .unwrap()
+        };
+        let old = add("old");
+        let both = add("both");
+        let none = add("none");
+        store.conn().execute(
+            "UPDATE events SET ai_review=?1,ai_review_ts='old-time',ai_review_model='old-model' WHERE id IN (?2,?3)",
+            params![r#"{"verdict":"violation","reason":"historic evidence"}"#, old, both],
+        ).unwrap();
+        store.conn().execute(
+            "UPDATE events SET vlm_verdict=?1,vlm_ts='new-time',vlm_model='new-model',vlm_prompt_hash='new-prompt',vlm_suppressed=1 WHERE id=?2",
+            params![r#"{"verdict":"false_positive","reason":"manual check"}"#, both],
+        ).unwrap();
+        store.add_delivery(old, "fixture").unwrap();
+        store.checkpoint_wal().unwrap();
+        drop(store);
+        std::fs::copy(&original, &path).unwrap();
+
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER protect_review BEFORE UPDATE OF vlm_verdict ON events
+             WHEN OLD.detail='old' BEGIN SELECT RAISE(ABORT, 'blocked fixture'); END;",
+            )
+            .unwrap();
+        let result = store.migrate();
+        println!("migration with rejecting trigger: {result:?}");
+        assert!(result.unwrap_err().to_string().contains("blocked fixture"));
+        assert_eq!(store.schema_version().unwrap(), 33);
+        assert_eq!(
+            columns(&store)
+                .iter()
+                .filter(|s| s.starts_with("ai_review"))
+                .count(),
+            3
+        );
+        let fk_after_error: i64 = store
+            .conn()
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert_eq!(fk_after_error, 1);
+        assert!(store
+            .event_by_id(old)
+            .unwrap()
+            .unwrap()
+            .vlm_verdict
+            .is_none());
+
+        store
+            .conn()
+            .execute_batch("DROP TRIGGER protect_review")
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(store.migrate().unwrap(), 34);
+            assert_eq!(columns(&store), current);
+            let old = store.event_by_id(old).unwrap().unwrap();
+            assert_eq!(
+                old.vlm_verdict.as_deref(),
+                Some(r#"{"verdict":"violation","reason":"historic evidence"}"#)
+            );
+            assert_eq!(old.vlm_ts.as_deref(), Some("old-time"));
+            assert_eq!(old.vlm_model.as_deref(), Some("old-model"));
+            let both = store.event_by_id(both).unwrap().unwrap();
+            assert_eq!(
+                both.vlm_verdict.as_deref(),
+                Some(r#"{"verdict":"false_positive","reason":"manual check"}"#)
+            );
+            assert_eq!(both.vlm_ts.as_deref(), Some("new-time"));
+            assert_eq!(both.vlm_model.as_deref(), Some("new-model"));
+            assert_eq!(both.vlm_prompt_hash.as_deref(), Some("new-prompt"));
+            assert_eq!(both.vlm_suppressed, 1);
+            assert!(store
+                .event_by_id(none)
+                .unwrap()
+                .unwrap()
+                .vlm_verdict
+                .is_none());
+        }
+        let delivery_count: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM alert_deliveries WHERE event_id=?1",
+                [old],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delivery_count, 1);
+        assert_eq!(store.integrity_check().unwrap(), "ok");
+        assert!(!store
+            .conn()
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        let fresh = Store::open(original.to_str().unwrap()).unwrap();
+        assert_eq!(fresh.schema_version().unwrap(), 33);
+        assert!(columns(&fresh).iter().any(|s| s == "ai_review"));
+        assert!(fresh
+            .event_by_id(old)
+            .unwrap()
+            .unwrap()
+            .vlm_verdict
+            .is_none());
+    }
+
+    #[test]
     fn civil_from_days_known_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20454), (2026, 1, 1)); // 复核点
@@ -3201,21 +3476,6 @@ mod tests {
         let got = s.event_by_id(eid).unwrap().unwrap();
         assert_eq!(got.detail, "Rust 写入");
         assert_eq!(got.status, "new");
-        s.set_ai_review(
-            eid,
-            r#"{"verdict":"uncertain"}"#,
-            "2026-01-01T00:00:02",
-            "legacy-fixture",
-        )
-        .unwrap();
-        assert_eq!(
-            s.event_by_id(eid)
-                .unwrap()
-                .unwrap()
-                .ai_review_model
-                .as_deref(),
-            Some("legacy-fixture")
-        );
         s.set_event_status(eid, "acked", Some("rust"), Some("2026-01-01T00:00:02"))
             .unwrap();
         assert_eq!(s.event_by_id(eid).unwrap().unwrap().status, "acked");
@@ -3311,6 +3571,9 @@ mod tests {
         let p = dir.path().join("mig15.db");
         let s = Store::open(p.to_str().unwrap()).unwrap();
         s.ensure_schema().unwrap();
+        s.conn()
+            .execute("DELETE FROM schema_version WHERE version >= 15", [])
+            .unwrap();
         s.conn()
             .execute(
                 "INSERT INTO rules(camera_id,zone_id,behavior,level,cooldown_s,threshold,enabled,days_of_week,holiday_only) VALUES(1,NULL,'enter',2,10,0,1,'0',0)",
@@ -3418,29 +3681,153 @@ mod tests {
     }
 
     #[test]
-    fn share_link_ttl_and_revoke() {
+    fn migrate_short_circuits_at_latest_version_without_ddl_churn() {
         let dir = tempfile::tempdir().unwrap();
-        let s = Store::open(dir.path().join("t.db").to_str().unwrap()).unwrap();
+        let path = dir.path().join("v34.db");
+        let s = Store::open(path.to_str().unwrap()).unwrap();
         s.ensure_schema().unwrap();
-        s.migrate().unwrap();
-        let hash = "abc123";
-        let id = s
-            .add_share_link(
-                "值班",
-                hash,
-                24,
-                "2026-11-22T10:00:00",
-                "2026-11-23T10:00:00",
+        let before: i64 = s
+            .conn()
+            .pragma_query_value(None, "schema_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(s.migrate().unwrap(), SCHEMA_VERSION_LATEST);
+        let after: i64 = s
+            .conn()
+            .pragma_query_value(None, "schema_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, after, "v34 migrate must not run CREATE/DROP DDL");
+    }
+
+    #[test]
+    fn alerts_status_counts_recognizes_retry_and_retrying() {
+        let s = Store::open(":memory:").unwrap();
+        s.ensure_schema().unwrap();
+        let eid = s
+            .add_event(&NewEvent {
+                camera_id: 1,
+                type_: "enter_no_ppe",
+                level: 3,
+                track_id: 1,
+                detail: "d",
+                snapshot: None,
+                ts: "2026-12-07T10:00:00",
+            })
+            .unwrap();
+        for (ch, st) in [
+            ("wecom", "ok"),
+            ("wecom", "pending"),
+            ("wecom", "retry"),
+            ("webhook", "retrying"),
+            ("webhook", "failed"),
+            ("feishu", "dead_letter"),
+        ] {
+            let did = s.add_delivery(eid, ch).unwrap();
+            s.update_delivery(did, st, 1, None).unwrap();
+        }
+        let counts = s.alerts_status_counts_sql().unwrap();
+        assert_eq!(counts.total, 6);
+        assert_eq!(counts.ok, 1);
+        assert_eq!(counts.pending, 1);
+        assert_eq!(counts.retrying, 2);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.dead_letter, 1);
+    }
+
+    #[test]
+    fn report_summary_excludes_non_alert_check_and_recovery_events() {
+        let s = Store::open(":memory:").unwrap();
+        s.ensure_schema().unwrap();
+        let cid = s.conn_add_camera("cam1", "x.mp4", "file").unwrap();
+        let _ = s
+            .add_event(&NewEvent {
+                camera_id: cid,
+                type_: "enter_no_ppe",
+                level: 3,
+                track_id: 1,
+                detail: "未穿实验服",
+                snapshot: None,
+                ts: "2026-12-07T10:00:00",
+            })
+            .unwrap();
+        let _ = s
+            .add_check_event(cid, "photo_check", "ok", "2026-12-07T10:01:00", None)
+            .unwrap();
+        let _ = s
+            .add_check_event(cid, "video_check", "ok", "2026-12-07T10:02:00", None)
+            .unwrap();
+        let _ = s
+            .add_event(&NewEvent {
+                camera_id: cid,
+                type_: "alert_resolved",
+                level: 2,
+                track_id: 1,
+                detail: "已恢复",
+                snapshot: None,
+                ts: "2026-12-07T10:03:00",
+            })
+            .unwrap();
+        let summary = s
+            .report_summary("2026-12-07T00:00:00", "2026-12-07T23:59:59")
+            .unwrap();
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.violation, 1);
+        assert_eq!(summary.unhandled, 1);
+        assert_eq!(summary.top, vec![(cid, 1)]);
+    }
+
+    #[test]
+    fn delete_camera_cleans_folder_images_and_compliance_daily() {
+        let s = Store::open(":memory:").unwrap();
+        s.ensure_schema().unwrap();
+        let cid = s.conn_add_camera("cam1", "dir", "folder").unwrap();
+        let _ = s
+            .add_folder_image(
+                cid,
+                "a.jpg",
+                Some("a.jpg"),
+                1,
+                10,
+                "2026-12-07T10:00:00",
+                "2026-12-07T10:00:01",
+                Some(640),
+                Some(480),
+                1,
+                0,
+                0,
+                1,
+                "[]",
+                "[]",
+                false,
+                false,
+                None,
+                None,
             )
             .unwrap();
-        // 未过期 → 有效
-        assert!(s.share_link_valid(hash, "2026-11-22T12:00:00").unwrap());
-        // 已过期 → 无效
-        assert!(!s.share_link_valid(hash, "2026-11-24T00:00:00").unwrap());
-        // 吊销后 → 无效
-        assert_eq!(s.revoke_share_link(id).unwrap(), 1);
-        assert!(!s.share_link_valid(hash, "2026-11-22T12:00:00").unwrap());
-        // 非分享 hash 放行（普通设备令牌）
-        assert!(s.share_link_allows("other", "2026-11-22T12:00:00").unwrap());
+        s.add_compliance_sample(cid, "2026-12-07", 1, 0, 0).unwrap();
+        s.setting_set(&format!("capture.backend.{cid}"), "retina")
+            .unwrap();
+        assert_eq!(s.delete_camera(cid).unwrap(), 1);
+        let fi: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM folder_images WHERE camera_id=?",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let cd: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM compliance_daily WHERE camera_id=?",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fi, 0);
+        assert_eq!(cd, 0);
+        assert!(s
+            .setting_get(&format!("capture.backend.{cid}"))
+            .unwrap()
+            .is_none());
     }
 }

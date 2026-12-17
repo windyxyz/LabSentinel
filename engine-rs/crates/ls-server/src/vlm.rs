@@ -3,6 +3,42 @@
 use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const MAX_CONCURRENT_REVIEWS: usize = 4;
+static ACTIVE_REVIEWS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) const REVIEW_BUSY: &str = "视觉复核正在满载，请稍后再试";
+
+pub(crate) struct ReviewSlot(());
+
+impl ReviewSlot {
+    pub(crate) fn acquire() -> Option<Self> {
+        ACTIVE_REVIEWS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_CONCURRENT_REVIEWS).then_some(active + 1)
+            })
+            .ok()
+            .map(|_| Self(()))
+    }
+
+    // File inputs keep one pending review per worker. They can pause without losing
+    // subsequent frames; live inputs never block their capture path on this slot.
+    pub(crate) fn acquire_for_file(stop: &std::sync::atomic::AtomicBool) -> Option<Self> {
+        while !stop.load(Ordering::Acquire) {
+            if let Some(slot) = Self::acquire() {
+                return Some(slot);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        None
+    }
+}
+
+impl Drop for ReviewSlot {
+    fn drop(&mut self) {
+        ACTIVE_REVIEWS.fetch_sub(1, Ordering::Release);
+    }
+}
 
 pub const VLM_PROMPT: &str = "你是实验室安全监控分析员。逐张按顺序查看这些监控画面帧，回答：\
 先描述清楚可见的穿戴证据，再判断最多同时出现几个人、几人未穿实验服、是否清楚可见口鼻未被口罩遮住。\
@@ -207,39 +243,36 @@ fn gemini_endpoint(base: &str, suffix: &str) -> String {
     }
 }
 
-struct TempFileGuard(std::path::PathBuf);
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+fn gemini_inline_video(frames: &[impl AsRef<[u8]> + Sync]) -> Result<String, String> {
+    let mut base64 =
+        base64::write::EncoderWriter::new(Vec::new(), &base64::engine::general_purpose::STANDARD);
+    ls_analyzer::evidence::encode_mp4(frames, 5.0, 20_000_000, &mut base64)
+        .map_err(|error| format!("帧序列转视频失败: {error}"))?;
+    String::from_utf8(base64.finish().map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())
 }
 
-static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// 多帧判定：frames = JPEG 字节序列（按时间序）。返回判定 JSON（宽松）；
-/// HTTP/解析失败 → Err（调用方降级跳过，绝不阻塞主检测链）。
-pub fn analyze_frames(cfg: &VlmCfg, prompt: &str, frames: &[Vec<u8>]) -> Result<Value, String> {
-    parse_verdict(&visual_response(cfg, prompt, frames)?)
-}
-
-pub(crate) fn visual_response(
-    cfg: &VlmCfg,
+/// Prepares the complete request before allowing callers to account for a send.
+pub(crate) fn prepare_visual<'a>(
+    slot: &'a ReviewSlot,
+    cfg: &'a VlmCfg,
     prompt: &str,
-    frames: &[Vec<u8>],
-) -> Result<String, String> {
+    frames: &[impl AsRef<[u8]> + Sync],
+) -> Result<PreparedVisual<'a>, String> {
     if frames.is_empty() {
         return Err("无帧可分析".into());
     }
-    response(cfg, "", prompt, frames, 400, true)
+    prepare_response(slot, cfg, "", prompt, frames, 400, true)
 }
 
-pub(crate) fn assistant_response(
-    cfg: &VlmCfg,
+pub(crate) fn prepare_assistant<'a>(
+    slot: &'a ReviewSlot,
+    cfg: &'a VlmCfg,
     instructions: &str,
     prompt: &str,
     frames: &[Vec<u8>],
-) -> Result<String, String> {
-    response(cfg, instructions, prompt, frames, 1400, false)
+) -> Result<PreparedVisual<'a>, String> {
+    prepare_response(slot, cfg, instructions, prompt, frames, 1400, false)
 }
 
 fn mime(bytes: &[u8]) -> &'static str {
@@ -267,16 +300,97 @@ fn openai_image(bytes: &[u8], managed_local: bool) -> Result<Value, String> {
     )
 }
 
-fn response(
-    cfg: &VlmCfg,
+const VISUAL_RESPONSE_BYTES: u64 = 512 * 1024;
+const VISUAL_MEDIA_BYTES: usize = 12 * 1024 * 1024;
+const VISUAL_TEXT_BYTES: usize = 1024 * 1024;
+
+enum ResponseFormat {
+    OpenAi,
+    Ollama,
+    Gemini,
+}
+
+pub(crate) struct PreparedVisual<'a> {
+    _slot: &'a ReviewSlot,
+    agent: ureq::Agent,
+    request: ureq::http::Request<Vec<u8>>,
+    secret: &'a str,
+    format: ResponseFormat,
+}
+
+impl PreparedVisual<'_> {
+    /// Once dispatch begins, an ambiguous network failure is not safe to refund.
+    pub(crate) fn send(self) -> Result<String, String> {
+        let mut response = self
+            .agent
+            .run(self.request)
+            .map_err(|error| redact_secret(format!("VLM 请求失败: {error}"), self.secret))?;
+        let status = response.status().as_u16();
+        let text = response
+            .body_mut()
+            .with_config()
+            .limit(VISUAL_RESPONSE_BYTES)
+            .read_to_string()
+            .map_err(|error| match error {
+                ureq::Error::BodyExceedsLimit(_) => "模型响应超过 512 KiB，已停止读取".into(),
+                other => redact_secret(format!("响应读取失败: {other}"), self.secret),
+            })?;
+        if status >= 300 {
+            let brief: String = text.chars().take(240).collect();
+            return Err(redact_secret(
+                format!("VLM HTTP {status}: {brief}"),
+                self.secret,
+            ));
+        }
+        let data: Value = serde_json::from_str(&text).map_err(|_| "VLM 响应非 JSON")?;
+        let text = match self.format {
+            ResponseFormat::OpenAi => data["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+            ResponseFormat::Ollama => data["response"].as_str().unwrap_or("").to_owned(),
+            ResponseFormat::Gemini => data["candidates"][0]["content"]["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(""),
+        };
+        if text.trim().is_empty() {
+            return Err("模型没有返回可用内容".into());
+        }
+        Ok(text)
+    }
+
+    pub(crate) fn verdict(self) -> Result<Value, String> {
+        parse_verdict(&self.send()?)
+    }
+}
+
+fn prepare_response<'a>(
+    slot: &'a ReviewSlot,
+    cfg: &'a VlmCfg,
     instructions: &str,
     prompt: &str,
-    frames: &[Vec<u8>],
+    frames: &[impl AsRef<[u8]> + Sync],
     max_tokens: u32,
     structured: bool,
-) -> Result<String, String> {
+) -> Result<PreparedVisual<'a>, String> {
+    if frames.len() > 8
+        || frames.iter().fold(0usize, |sum, frame| {
+            sum.saturating_add(frame.as_ref().len())
+        }) > VISUAL_MEDIA_BYTES
+    {
+        return Err("视觉输入超过 8 帧或 12 MiB，未发送请求".into());
+    }
+    if instructions.len().saturating_add(prompt.len()) > VISUAL_TEXT_BYTES {
+        return Err("模型文本输入超过 1 MiB，未发送请求".into());
+    }
     let agent_config = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(cfg.timeout_s)))
+        .timeout_global(Some(std::time::Duration::from_secs(
+            cfg.timeout_s.clamp(1, 120),
+        )))
         .http_status_as_error(false)
         .max_redirects(0);
     let agent: ureq::Agent = if is_loopback(&cfg.url) {
@@ -287,13 +401,13 @@ fn response(
     .build()
     .into();
     let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-    let text = match cfg.provider.as_str() {
+    let (builder, payload, format) = match cfg.provider.as_str() {
         // 外部联网模型通用协议：content 数组逐帧 image_url（多图=时序序列）
         "openai_compat" => {
             let mut content = vec![json!({"type": "text", "text": prompt})];
             let managed_local = crate::local_vlm::owns_profile(&cfg.url, &cfg.model);
             for image in frames {
-                content.push(openai_image(image, managed_local)?);
+                content.push(openai_image(image.as_ref(), managed_local)?);
             }
             let ep = openai_endpoint(&cfg.url, "chat/completions");
             let user = json!({"role": "user", "content": content});
@@ -306,35 +420,15 @@ fn response(
             if url::Url::parse(&ep).is_ok_and(|url| url.host_str() == Some("api.deepseek.com")) {
                 payload["thinking"] = json!({"type":"disabled"});
             }
-            let mut req = agent.post(&ep).header("Content-Type", "application/json");
+            let mut req = ureq::http::Request::post(&ep).header("Content-Type", "application/json");
             if !cfg.api_key.trim().is_empty() {
                 req = req.header("Authorization", &format!("Bearer {}", cfg.api_key.trim()));
             }
-            let mut resp = req
-                .send(payload.to_string())
-                .map_err(|e| redact_secret(format!("VLM 请求失败: {e}"), &cfg.api_key))?;
-            let status = resp.status().as_u16();
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| format!("响应读取失败: {e}"))?;
-            if status >= 300 {
-                let brief: String = text.chars().take(240).collect();
-                return Err(redact_secret(
-                    format!("VLM HTTP {status}: {brief}"),
-                    &cfg.api_key,
-                ));
-            }
-            let data: Value =
-                serde_json::from_str(&text).map_err(|_| "VLM 响应非 JSON".to_string())?;
-            data["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap_or("")
-                .to_string()
+            (req, payload, ResponseFormat::OpenAi)
         }
         // ollama 本地：images 数组多元素
         "ollama" => {
-            let images: Vec<_> = frames.iter().map(|frame| encode(frame)).collect();
+            let images: Vec<_> = frames.iter().map(|frame| encode(frame.as_ref())).collect();
             let mut payload = json!({
                 "model": cfg.model, "prompt": prompt, "images": images, "stream": false,
                 "options": {"temperature": 0, "num_predict": max_tokens},
@@ -345,97 +439,57 @@ fn response(
             if !instructions.is_empty() {
                 payload["system"] = json!(instructions);
             }
-            let mut resp = agent
-                .post(&format!("{}/api/generate", cfg.url.trim_end_matches('/')))
-                .header("Content-Type", "application/json")
-                .send(payload.to_string())
-                .map_err(|e| redact_secret(format!("VLM 请求失败: {e}"), &cfg.api_key))?;
-            let status = resp.status().as_u16();
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| format!("响应读取失败: {e}"))?;
-            if status >= 300 {
-                let brief: String = text.chars().take(240).collect();
-                return Err(redact_secret(
-                    format!("VLM HTTP {status}: {brief}"),
-                    &cfg.api_key,
-                ));
-            }
-            let data: Value =
-                serde_json::from_str(&text).map_err(|_| "VLM 响应非 JSON".to_string())?;
-            data.get("response")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
+            let req = ureq::http::Request::post(format!(
+                "{}/api/generate",
+                cfg.url.trim_end_matches('/')
+            ))
+            .header("Content-Type", "application/json");
+            (req, payload, ResponseFormat::Ollama)
         }
-        // Gemini 原生视频输入（"连续观看视频"通路）：JPEG 帧序列 → ffmpeg 临时
-        // mp4 → inline_data base64 → generateContent。使用官方 `x-goog-api-key` 头，
+        // Gemini 原生视频输入：JPEG 帧序列 → 有字节限额的 fMP4 管道 → inline_data。
+        // 不在磁盘创建临时文件。使用官方 `x-goog-api-key` 头，
         // 严禁将密钥拼入 URL query 防止日志/报错明文泄漏。
         "gemini" => {
             let mut parts = vec![json!({"text": prompt})];
             if structured && frames.len() > 1 {
-                let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let tmp_guard = TempFileGuard(
-                    std::env::temp_dir().join(format!("ls-vlm-{}-{seq}.mp4", std::process::id())),
-                );
-                ls_analyzer::evidence::encode_mp4(frames, 5.0, &tmp_guard.0)
-                    .map_err(|e| format!("帧序列转视频失败: {e}"))?;
-                let video =
-                    std::fs::read(&tmp_guard.0).map_err(|e| format!("临时视频读取失败: {e}"))?;
-                if video.len() > 20_000_000 {
-                    return Err("视频超过 20MB（Gemini inline 限制）".into());
-                }
-                let data = base64::engine::general_purpose::STANDARD.encode(video);
+                let data = gemini_inline_video(frames)?;
                 parts.push(json!({"inline_data": {"mime_type": "video/mp4", "data": data}}));
             } else {
-                parts.extend(frames.iter().map(|image| json!({"inline_data": {"mime_type": mime(image), "data": encode(image)}})));
+                parts.extend(frames.iter().map(|image| {
+                    let image = image.as_ref();
+                    json!({"inline_data": {"mime_type": mime(image), "data": encode(image)}})
+                }));
             }
             let url = gemini_endpoint(&cfg.url, &format!("models/{}:generateContent", cfg.model));
             let mut payload = json!({"contents": [{"parts": parts}], "generationConfig": {"temperature": 0, "maxOutputTokens": max_tokens}});
             if !instructions.is_empty() {
                 payload["systemInstruction"] = json!({"parts":[{"text":instructions}]});
             }
-            let mut req = agent.post(&url).header("Content-Type", "application/json");
+            let mut req =
+                ureq::http::Request::post(&url).header("Content-Type", "application/json");
             if !cfg.api_key.trim().is_empty() {
                 req = req.header("x-goog-api-key", cfg.api_key.trim());
             }
-            let mut resp = req
-                .send(payload.to_string())
-                .map_err(|e| redact_secret(format!("VLM 请求失败: {e}"), &cfg.api_key))?;
-            let status = resp.status().as_u16();
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| format!("响应读取失败: {e}"))?;
-            if status >= 300 {
-                let brief: String = text.chars().take(240).collect();
-                return Err(redact_secret(
-                    format!("VLM HTTP {status}: {brief}"),
-                    &cfg.api_key,
-                ));
-            }
-            let data: Value =
-                serde_json::from_str(&text).map_err(|_| "VLM 响应非 JSON".to_string())?;
-            // candidates[0].content.parts[*].text 拼接（多 part 兼容）
-            let out: String = data["candidates"][0]["content"]["parts"]
-                .as_array()
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                        .collect::<Vec<_>>()
-                        .join("")
-                })
-                .unwrap_or_default();
-            out
+            (req, payload, ResponseFormat::Gemini)
         }
         p => return Err(format!("未知 provider: {p}")),
     };
-    if text.trim().is_empty() {
-        return Err("模型没有返回可用内容".into());
+    let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    let request = builder
+        .body(body)
+        .map_err(|error| redact_secret(format!("视觉请求准备失败: {error}"), &cfg.api_key))?;
+    if !matches!(request.uri().scheme_str(), Some("http" | "https"))
+        || request.uri().authority().is_none()
+    {
+        return Err("视觉 API 地址无效，未发送请求".into());
     }
-    Ok(text)
+    Ok(PreparedVisual {
+        _slot: slot,
+        agent,
+        request,
+        secret: &cfg.api_key,
+        format,
+    })
 }
 
 /// 上游模型清单（0.4.0：网页端「自动获取模型」）——仅 GET 元数据端点，
@@ -599,29 +653,26 @@ pub fn parse_verdict(text: &str) -> Result<Value, String> {
 }
 
 /// 均匀抽帧：n 帧序列 → 最多 max 帧（首尾保留，间隔均匀）。
-pub fn sample_frames(frames: &[Vec<u8>], max: usize) -> Vec<Vec<u8>> {
+pub fn sample_frames<T: AsRef<[u8]>>(frames: &[T], max: usize) -> Vec<&[u8]> {
     if frames.is_empty() || max == 0 {
         return Vec::new();
     }
     let mut seen = std::collections::HashSet::new();
     let distinct: Vec<_> = frames
         .iter()
+        .map(AsRef::as_ref)
         .filter(|frame| !frame.is_empty() && seen.insert(fingerprint(frame)))
         .collect();
     if max == 1 {
-        return distinct
-            .last()
-            .map(|last| (*last).clone())
-            .into_iter()
-            .collect();
+        return distinct.last().copied().into_iter().collect();
     }
     if distinct.len() <= max {
-        return distinct.into_iter().cloned().collect();
+        return distinct;
     }
     let last = distinct.len() - 1;
     let step = last as f64 / (max - 1) as f64;
     (0..max)
-        .map(|i| distinct[((i as f64 * step).round() as usize).min(last)].clone())
+        .map(|i| distinct[((i as f64 * step).round() as usize).min(last)])
         .collect()
 }
 
@@ -699,6 +750,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gemini_inline_video_is_fragmented_mp4_without_staging_a_file() {
+        if !ls_core::bin::available("ffmpeg") {
+            eprintln!("skip: ffmpeg 不可用");
+            return;
+        }
+        let frames = [65, 180, 75].map(|luma| {
+            ls_analyzer::evidence::encode_jpeg_bgr(&[luma; 32 * 24 * 3], 32, 24).unwrap()
+        });
+        let data = gemini_inline_video(&frames).unwrap();
+        let video = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        assert_eq!(&video[4..8], b"ftyp");
+        assert!(video.windows(4).any(|bytes| bytes == b"moof"));
+        assert!(video.len() < 20_000_000);
+        println!("inline video {} bytes", video.len());
+    }
+
+    #[test]
     fn managed_llama_accepts_event_webp_through_jpeg_transport() {
         use image::ImageEncoder;
 
@@ -750,6 +820,8 @@ mod tests {
         assert_eq!(s.len(), 4);
         assert_eq!(s[0], vec![0u8], "首帧保留");
         assert_eq!(s[3], vec![9u8], "尾帧保留");
+        assert_eq!(s[0].as_ptr(), f[0].as_ptr(), "首帧直接借用原数据");
+        assert_eq!(s[3].as_ptr(), f[9].as_ptr(), "尾帧直接借用原数据");
         let s2 = sample_frames(&f, 16);
         assert_eq!(s2.len(), 10, "不足 max 时全保留");
     }
@@ -776,5 +848,81 @@ mod tests {
         assert!(evidence_conflicts(&unclear, "no_mask", true));
         assert!(evidence_conflicts(&unclear, "no_mask", false));
         assert!(!evidence_conflicts(&unclear, "no_ppe", false));
+    }
+}
+
+#[cfg(test)]
+mod vision_transport_limits {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn request(provider: &str, text: String) -> Result<String, String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("Content-Length") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+            let mut request = vec![0; length];
+            reader.read_exact(&mut request).unwrap();
+            assert!(serde_json::from_slice::<Value>(&request).is_ok());
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", text.len()).unwrap();
+            let _ = stream.write_all(text.as_bytes());
+        });
+        let config = VlmCfg {
+            provider: provider.into(),
+            url,
+            model: "fixture".into(),
+            api_key: String::new(),
+            timeout_s: 5,
+            enabled: true,
+        };
+        let slot = ReviewSlot::acquire().unwrap();
+        let result = prepare_visual(&slot, &config, "fixture", &[&[255u8, 216][..]])
+            .and_then(PreparedVisual::send);
+        handle.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn three_providers_use_bounded_visual_response() {
+        for provider in ["openai_compat", "ollama", "gemini"] {
+            let json_for = |text| match provider {
+                "openai_compat" => json!({"choices":[{"message":{"content":text}}]}),
+                "ollama" => json!({"response":text}),
+                _ => json!({"candidates":[{"content":{"parts":[{"text":text}]}}]}),
+            };
+            assert_eq!(request(provider, json_for("ok").to_string()).unwrap(), "ok");
+            let cap = 512 * 1024;
+            let envelope = json_for("").to_string().len();
+            let padded = "x".repeat(cap - envelope);
+            let exact = json_for(&padded).to_string();
+            assert_eq!(exact.len(), cap);
+            assert_eq!(request(provider, exact).unwrap().len(), cap - envelope);
+            let padded = format!("{padded}x");
+            let result = request(provider, json_for(&padded).to_string());
+            assert_eq!(result.unwrap_err(), "模型响应超过 512 KiB，已停止读取");
+            println!(
+                "{provider}: small=accepted exact={cap} over={} rejected=true",
+                cap + 1
+            );
+        }
     }
 }

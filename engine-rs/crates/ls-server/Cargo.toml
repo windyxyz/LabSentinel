@@ -35,10 +35,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 http-body-util = "0.1"
 rusqlite = "0.41" # R2-309: stats/quality SQL 参数绑定（bundled 由 ls-store 统一启用）
-sha2 = "0.10"     # R2-309: pairing token hash (same as hashlib.sha256)
-hmac = "0.12"     # R2-309: media/sign HMAC-SHA256 (same as Python hmac.new)
-getrandom = "0.2" # system entropy for pairing tokens
-argon2 = "0.5.3"
+sha2 = "0.10"
+hmac = "0.12"
+ring = "0.17.14" # LS-011：复用 Cargo.lock 既有 ring 做 minisign Ed25519 真实验签（不引入新外部依赖）
+getrandom = "0.2"
 subtle = "2.6"
 ureq = "3"       # R2-309 批次 3：ppe/download 与 alert-test 真实 HTTP（rustls 0.23）
 url = "2.5.9"

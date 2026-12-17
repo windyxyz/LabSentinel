@@ -9,7 +9,8 @@ pub mod folder;
 
 // 2026-11-21（用户实测故障根治）：ffmpeg 孤儿治理——Job Object kill-on-close，
 // server 以任何方式死亡时内核自动杀掉全部 ffmpeg（不再残留占摄像头）。
-mod winjob;
+pub mod winjob;
+pub use winjob::GlobalCpuCap;
 
 pub mod capture;
 /// LS-051：Rust 托管的外部子进程守护（go2rtc 等）——绑 Windows Job Object
@@ -17,7 +18,6 @@ pub mod capture;
 /// 复用 winjob 内部已收口的 unsafe，本模块零新增 unsafe。
 pub mod child_guard;
 pub mod recording;
-mod rtsp;
 
 use std::io::Read;
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -70,9 +70,9 @@ pub struct Ingest {
     child: Option<ChildSlot>,
     stdout: Option<ChildStdout>,
     recording: Option<JoinHandle<()>>,
-    rtsp: Option<rtsp::Pump>,
     frame_index: u64,
     frame_bytes: usize,
+    recycle: Option<Vec<u8>>,
     /// 孤儿治理（2026-11-21）：所有 ffmpeg 子进程 assign 进此 job——server 进程
     /// 以任何方式死亡（崩溃/taskkill/任务管理器）时句柄关闭，内核杀掉 job 内
     /// 全部 ffmpeg。None = job 创建失败（降级为旧行为）。
@@ -87,14 +87,21 @@ impl Ingest {
             child: None,
             stdout: None,
             recording: None,
-            rtsp: None,
             frame_index: 0,
             frame_bytes,
+            recycle: None,
             job: crate::winjob::JobHandle::new(),
         }
     }
 
-    fn build_cmd(&self, recording: bool, retina: bool) -> Command {
+    /// Keep only the displaced frame for the next pipe read.
+    fn recycle_buffer(&mut self, buf: Vec<u8>) {
+        if buf.capacity() >= self.frame_bytes {
+            self.recycle = Some(buf);
+        }
+    }
+
+    fn build_cmd(&self, recording: bool) -> Command {
         // R2-301/N-22: portable layout keeps ffmpeg in tools/ (not on PATH).
         let mut c = Command::new(ls_core::bin::find("ffmpeg"));
         c.stdout(Stdio::piped()).stderr(Stdio::null());
@@ -110,16 +117,7 @@ impl Ingest {
             use std::os::windows::process::CommandExt;
             c.creation_flags(0x0800_0000);
         }
-        if retina {
-            c.stdin(Stdio::piped()).args([
-                "-f",
-                "matroska",
-                "-analyzeduration",
-                "1",
-                "-fpsprobesize",
-                "0",
-            ]);
-        } else if self.cfg.source.starts_with("rtsp") {
+        if self.cfg.source.starts_with("rtsp") {
             if self.cfg.rtsp_transport_tcp {
                 c.arg("-rtsp_transport").arg("tcp");
             }
@@ -131,14 +129,12 @@ impl Ingest {
         {
             c.arg("-stream_loop").arg("-1");
         }
-        // USB(dshow)：source 形如 `video=<设备名>`（list_usb_devices 产出的标准
-        // dshow 语法；前端手填由 usb_devices handler/前端归一化）。裸 `/dev/video*`
-        // (linux v4l2) 与 RTSP/文件路径不受影响。
+        // USB(dshow)：source 形如 `video=<设备名>`
         if self.cfg.source.starts_with("video=") {
             c.arg("-f").arg("dshow");
         }
         c.arg("-i")
-            .arg(if retina { "pipe:0" } else { &self.cfg.source })
+            .arg(&self.cfg.source)
             .args(["-an", "-sn", "-dn"]);
         if recording {
             c.args(["-map", "0:v:0"]);
@@ -175,44 +171,31 @@ impl Ingest {
 
     /// 用外部持有的 slot 启动：控制线程可 `Ingest::kill_slot(&slot)` 强杀。
     pub fn spawn_with_slot(&mut self, slot: ChildSlot) -> std::io::Result<()> {
-        self.spawn_session(slot, false, false).map(|_| ())
+        self.spawn_session(slot, None).map(|_| ())
     }
 
     fn spawn_session(
         &mut self,
         slot: ChildSlot,
-        recording: bool,
-        retina: bool,
+        recording: Option<recording::BufferBudget>,
     ) -> std::io::Result<Option<recording::Recorder>> {
         self.stop();
         Ingest::kill_slot(&slot); // 清理上次退出的进程
-        let mut c = self.build_cmd(recording, retina).spawn()?;
-        // 孤儿治理：子进程挂进 server 生命期的 job（kill-on-close）——assign
-        // 失败（进程秒退等）无害，正常 kill_slot 路径不受影响
+        let mut c = self.build_cmd(recording.is_some()).spawn()?;
         if let Some(job) = &self.job {
             let _ = job.assign_child(&c);
         }
-        let stdin = c.stdin.take();
         self.stdout = c.stdout.take();
-        let recorder = c.stderr.take().and_then(|pipe| {
-            let (recorder, thread) = recording::Recorder::start(pipe).ok()?;
-            self.recording = Some(thread);
-            Some(recorder)
-        });
+        let recorder = match (c.stderr.take(), recording) {
+            (Some(pipe), Some(budget)) => {
+                let (recorder, thread) = recording::Recorder::start_with_drain(pipe, budget);
+                self.recording = thread;
+                recorder
+            }
+            _ => None,
+        };
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
         self.child = Some(slot);
-        if retina {
-            let started = stdin
-                .ok_or_else(|| std::io::Error::other("Retina decoder pipe missing"))
-                .and_then(|pipe| rtsp::Pump::start(self.cfg.source.clone(), pipe));
-            match started {
-                Ok(pump) => self.rtsp = Some(pump),
-                Err(error) => {
-                    self.stop();
-                    return Err(error);
-                }
-            }
-        }
         self.frame_index = 0;
         Ok(recorder)
     }
@@ -231,7 +214,10 @@ impl Ingest {
             return Ok(None);
         }
         let n = self.frame_bytes;
-        let mut data = vec![0u8; n];
+        let mut data = self.recycle.take().unwrap_or_else(|| vec![0u8; n]);
+        if data.len() != n {
+            data.resize(n, 0);
+        }
         let mut got = 0usize;
         let handle = self.stdout.as_mut().unwrap();
         while got < n {
@@ -259,12 +245,10 @@ impl Ingest {
         if let Some(slot) = self.child.take() {
             Ingest::kill_slot(&slot);
         }
-        if let Some(pump) = self.rtsp.take() {
-            pump.stop();
-        }
         if let Some(thread) = self.recording.take() {
             let _ = thread.join();
         }
+        self.recycle = None;
     }
 
     fn file_exit_ok(&self) -> bool {
@@ -300,53 +284,53 @@ impl Drop for Ingest {
     }
 }
 
-/// RA2-S3：单图解码为 BGR 画布（folder worker 识别管线）。
-/// `ffmpeg -i <img> -frames:v 1 -vf scale=WxH -pix_fmt bgr24 -f rawvideo pipe:1`
-/// ——零新依赖、解码器与视频路完全一致、天然支持扫描器全部白名单扩展名；
-/// 中文路径安全（Command 参数不经过 shell）。返回 `(bgr, width, height)`；
-/// 解码失败/缺 ffmpeg/字节数不符 → Err（调用方落库 error 字段如实）。
+const MAX_DECODE_FILE_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_DECODE_IMAGE_DIM: u32 = 8192;
+const MAX_DECODE_ALLOC_BYTES: u64 = 96 * 1024 * 1024;
+
+/// 单图纯 Rust 内存解码为 BGR 画布（彻底告别每图起 ffmpeg 子进程）。
+/// 解码前限制文件大小、像素尺寸与内存分配上限，防止恶意/超大图片引发 OOM。
 pub fn decode_image(
     path: &std::path::Path,
     width: u32,
     height: u32,
 ) -> Result<(Vec<u8>, u32, u32), String> {
-    let mut c = Command::new(ls_core::bin::find("ffmpeg"));
-    c.args(["-loglevel", "error", "-i"])
-        .arg(path)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            &format!("scale={width}:{height}"),
-            "-pix_fmt",
-            "bgr24",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
+    if width == 0 || height == 0 || width > MAX_DECODE_IMAGE_DIM || height > MAX_DECODE_IMAGE_DIM {
+        return Err(format!("目标解码尺寸超出限制: {width}x{height}"));
     }
-    let mut child = c.spawn().map_err(|e| format!("ffmpeg 启动失败: {e}"))?;
-    let mut out = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        stdout
-            .read_to_end(&mut out)
-            .map_err(|e| format!("读帧失败: {e}"))?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("读取图片属性失败: {e}"))?;
+    if meta.len() > MAX_DECODE_FILE_BYTES {
+        return Err(format!(
+            "图片文件过大（{} 字节，上限 {} 字节）",
+            meta.len(),
+            MAX_DECODE_FILE_BYTES
+        ));
     }
-    let status = child.wait().map_err(|e| format!("ffmpeg 等待失败: {e}"))?;
-    if !status.success() {
-        return Err(format!("ffmpeg 退出码 {}", status));
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|e| format!("打开图片失败: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("识别图片格式失败: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("图片解码失败: {e}"))?;
+    let resized = if img.width() == width && img.height() == height {
+        img.to_rgb8()
+    } else {
+        img.resize_exact(width, height, image::imageops::FilterType::Triangle)
+            .to_rgb8()
+    };
+    let mut bgr = resized.into_raw();
+    for px in bgr.as_chunks_mut::<3>().0 {
+        px.swap(0, 2);
     }
     let expect = (width as usize) * (height as usize) * 3;
-    if out.len() != expect {
-        return Err(format!("帧字节数 {} != 期望 {expect}", out.len()));
+    if bgr.len() != expect {
+        return Err(format!("帧字节数 {} != 期望 {expect}", bgr.len()));
     }
-    Ok((out, width, height))
+    Ok((bgr, width, height))
 }
 
 /// USB(dshow) 摄像头（2026-11-21，用户实测反馈"手动填索引太麻烦"）：
@@ -531,5 +515,27 @@ mod tests {
             "2s@5fps 应抽 ~10 帧，实得 {frames}"
         );
         let _ = std::fs::remove_file(&v);
+    }
+
+    #[test]
+    fn decode_image_enforces_file_size_and_dimension_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("ok.png");
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+        img.save(&valid).unwrap();
+        let (bgr, w, h) = decode_image(&valid, 4, 4).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(&bgr[..3], &[30, 20, 10]);
+
+        // 目标尺寸超限应拒绝
+        let err = decode_image(&valid, MAX_DECODE_IMAGE_DIM + 1, 64).unwrap_err();
+        assert!(err.contains("目标解码尺寸超出限制"), "{err}");
+
+        // 文件字节超限应拒绝
+        let huge = dir.path().join("huge.png");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(MAX_DECODE_FILE_BYTES + 1).unwrap();
+        let err = decode_image(&huge, 64, 64).unwrap_err();
+        assert!(err.contains("图片文件过大"), "{err}");
     }
 }

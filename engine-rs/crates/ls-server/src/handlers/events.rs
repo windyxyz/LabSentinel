@@ -18,23 +18,23 @@ use tokio::sync::broadcast;
 mod audit_pack;
 pub(crate) use audit_pack::export as export_audit_pack;
 
-pub(crate) async fn events(
-    State(st): State<Shared>,
-    axum::Extension(browser): axum::Extension<crate::access::BrowserAccess>,
-    Query(q): Query<EventsQuery>,
-) -> Response {
-    let s = match ls_store::Store::open(&st.db_path) {
-        Ok(s) => s,
-        Err(_) => return server_err(),
-    };
-    match s.events_query(&q.filter(&browser, &ls_core::time::local_today_iso())) {
-        Ok(rows) => Json(rows.iter().map(event_json).collect::<Vec<_>>()).into_response(),
-        Err(_) => server_err(),
-    }
+pub(crate) async fn events(State(st): State<Shared>, Query(q): Query<EventsQuery>) -> Response {
+    let today = ls_core::time::local_today_iso();
+    let filter = q.filter(&today);
+    with_read_store(&st, |s| {
+        let rows = s.events_query(&filter)?;
+        let total = s.events_query_count(&filter)?;
+        let items: Vec<Value> = rows.iter().map(event_json).collect();
+        let mut resp = Json(items).into_response();
+        if let Ok(hv) = axum::http::HeaderValue::from_str(&total.to_string()) {
+            resp.headers_mut()
+                .insert(header::HeaderName::from_static("x-total-count"), hv);
+        }
+        Ok(resp)
+    })
 }
 
 #[derive(serde::Deserialize)]
-
 pub(crate) struct EventsQuery {
     limit: Option<i64>,
     offset: Option<i64>,
@@ -48,16 +48,13 @@ pub(crate) struct EventsQuery {
     start_ts: Option<String>,
     end_ts: Option<String>,
     today: Option<u8>,
+    pub(super) days: Option<i64>,
     q: Option<String>,
     ai_verdict: Option<String>,
 }
 
 impl EventsQuery {
-    pub(super) fn filter<'a>(
-        &'a self,
-        browser: &'a crate::access::BrowserAccess,
-        today: &'a str,
-    ) -> ls_store::EventsFilter<'a> {
+    pub(super) fn filter<'a>(&'a self, today: &'a str) -> ls_store::EventsFilter<'a> {
         let day = (self.today == Some(1)).then_some(today);
         ls_store::EventsFilter {
             camera_id: self.camera_id,
@@ -70,7 +67,7 @@ impl EventsQuery {
             end_ts: day.or(self.end_ts.as_deref()),
             search: self.q.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             ai_verdict: self.ai_verdict.as_deref(),
-            allowed_cameras: browser.device.as_ref().and_then(|d| d.cameras.as_deref()),
+            allowed_cameras: None,
             limit: self.limit.unwrap_or(50).clamp(0, 200),
             offset: self.offset.unwrap_or(0).max(0),
         }
@@ -82,18 +79,7 @@ pub(crate) fn event_json(e: &ls_store::Event) -> Value {
         .vlm_verdict
         .as_deref()
         .and_then(|v| serde_json::from_str::<Value>(v).ok());
-    let background_review = e
-        .ai_review
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .filter(|review| recognized_verdict(review).is_some());
-    let review = background_review.as_ref().or(vlm_verdict.as_ref());
-    let ai_verdict = review.and_then(recognized_verdict);
-    let (review_ts, review_model) = if background_review.is_some() {
-        (e.ai_review_ts.as_deref(), e.ai_review_model.as_deref())
-    } else {
-        (e.vlm_ts.as_deref(), None)
-    };
+    let ai_verdict = vlm_verdict.as_ref().and_then(recognized_verdict);
     json!({"id": e.id, "ts": e.ts, "camera_id": e.camera_id, "type": e.type_,
            "category": match e.type_.as_str() {
                "photo_check" | "video_check" | "motion_recording" => "check",
@@ -110,8 +96,7 @@ pub(crate) fn event_json(e: &ls_store::Event) -> Value {
            "confidence_stage": e.confidence_stage, "suggestion_tts": e.suggestion_tts,
            "vlm_model": e.vlm_model, "vlm_prompt_hash": e.vlm_prompt_hash,
            "status": e.status, "handled_by": e.handled_by, "handled_ts": e.handled_ts,
-           "ai_verdict": ai_verdict, "ai_review": review,
-           "ai_review_ts": review_ts, "ai_review_model": review_model,
+           "ai_verdict": ai_verdict,
            "vlm_suppressed": e.vlm_suppressed != 0,
            "vlm_ts": e.vlm_ts,
            "vlm_verdict": vlm_verdict})
@@ -122,18 +107,6 @@ fn recognized_verdict(review: &Value) -> Option<&str> {
         .get("verdict")?
         .as_str()
         .filter(|verdict| matches!(*verdict, "likely_true" | "likely_false" | "uncertain"))
-}
-
-pub(crate) async fn events_count(
-    State(st): State<Shared>,
-    Extension(browser): Extension<crate::access::BrowserAccess>,
-    Query(q): Query<EventsQuery>,
-) -> Response {
-    with_store(&st, |store| {
-        let count =
-            store.events_query_count(&q.filter(&browser, &ls_core::time::local_today_iso()))?;
-        Ok(Json(json!({"count": count})))
-    })
 }
 
 pub(crate) async fn event_notes(State(st): State<Shared>, AxPath(id): AxPath<i64>) -> Response {
@@ -276,8 +249,7 @@ pub(crate) async fn bulk_event_status(
     }
     tokio::task::spawn_blocking(move || {
         with_store(&st, |s| {
-            let n = s.bulk_status(&ids, &status, &actor)?;
-            let skipped = ids.len().saturating_sub(n);
+            let (n, skipped) = s.set_events_status_bulk(&ids, &status, &actor, &iso_now())?;
             let mut sample_saved = 0;
             let mut sample_missing = 0;
             if status == "false_positive" {
@@ -313,7 +285,7 @@ pub(crate) async fn events_timeline(
     let days: i64 = q.get("days").and_then(|v| v.parse().ok()).unwrap_or(7);
     let cid: Option<i64> = q.get("camera_id").and_then(|v| v.parse().ok());
     let level: Option<i64> = q.get("level").and_then(|v| v.parse().ok());
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let rows = s.events_timeline(days, cid, level)?;
         let days_list: Vec<Value> = rows
             .into_iter()
@@ -353,24 +325,23 @@ pub(crate) fn event_image_path(
 }
 
 pub(crate) async fn event_snapshot(State(st): State<Shared>, AxPath(eid): AxPath<i64>) -> Response {
-    with_store(&st, |store| {
-        let file = store
-            .event_by_id(eid)?
-            .and_then(|event| event_image_path(&st, store, &event));
-        let Some(bytes) = file.and_then(|path| std::fs::read(path).ok()) else {
-            return Ok(
-                detail_err(StatusCode::NOT_FOUND, "该事件的原图或截图不可用").into_response(),
-            );
-        };
-        let content_type = match image::guess_format(&bytes) {
-            Ok(image::ImageFormat::Png) => "image/png",
-            Ok(image::ImageFormat::WebP) => "image/webp",
-            Ok(image::ImageFormat::Bmp) => "image/bmp",
-            Ok(image::ImageFormat::Tiff) => "image/tiff",
-            _ => "image/jpeg",
-        };
-        Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
+    let file = tokio::task::spawn_blocking(move || {
+        st.pool.with_read(|store| {
+            Ok(store
+                .event_by_id(eid)?
+                .and_then(|event| event_image_path(&st, store, &event)))
+        })
     })
+    .await;
+    let missing = || detail_err(StatusCode::NOT_FOUND, "该事件的原图或截图不可用");
+    match file {
+        Ok(Ok(Some(path))) => stream_image(&path, false)
+            .await
+            .unwrap_or_else(|_| missing()),
+        Ok(Ok(None)) => missing(),
+        Ok(Err(error)) => read_store_err(error),
+        Err(_) => server_err(),
+    }
 }
 
 pub(crate) async fn event_video(
@@ -380,14 +351,11 @@ pub(crate) async fn event_video(
 ) -> Response {
     let path = {
         use std::path::Path;
-        let Ok(store) = ls_store::Store::open(&st.db_path) else {
-            return server_err();
-        };
-        match store.event_by_id(eid) {
+        match st.pool.with_read(|store| store.event_by_id(eid)) {
             Ok(event) => event.and_then(|event| {
                 rooted_file(Path::new(&st.data_dir), Path::new(event.video.as_deref()?))
             }),
-            Err(_) => return server_err(),
+            Err(error) => return read_store_err(error),
         }
     };
     let Some(path) = path else {
@@ -404,7 +372,7 @@ pub(crate) async fn event_video(
 }
 
 pub(crate) async fn event_overlay(State(st): State<Shared>, AxPath(eid): AxPath<i64>) -> Response {
-    with_store(&st, |store| {
+    with_read_store(&st, |store| {
         let metadata = store
             .event_by_id(eid)?
             .and_then(|event| event.detections_json)
@@ -414,7 +382,7 @@ pub(crate) async fn event_overlay(State(st): State<Shared>, AxPath(eid): AxPath<
 }
 
 pub(crate) async fn event_explain(State(st): State<Shared>, AxPath(eid): AxPath<i64>) -> Response {
-    with_store(&st, |store| {
+    with_read_store(&st, |store| {
         let Some(event) = store.event_by_id(eid)? else {
             return Ok(detail_err(StatusCode::NOT_FOUND, "事件不存在").into_response());
         };
@@ -457,9 +425,9 @@ pub(crate) async fn event_explain(State(st): State<Shared>, AxPath(eid): AxPath<
                 "peak_conf": event.peak_conf, "alert_tier": event.alert_tier,
                 "resolved_ts": event.resolved_ts, "context": section,
             })),
-            "review": row.get("ai_review"),
-            "review_ts": row.get("ai_review_ts"),
-            "review_model": row.get("ai_review_model"),
+            "review": row.get("vlm_verdict"),
+            "review_ts": event.vlm_ts,
+            "review_model": event.vlm_model,
             "vlm_model": event.vlm_model,
             "vlm_prompt_hash": event.vlm_prompt_hash,
             "delivery_suppressed": event.vlm_suppressed != 0,
@@ -479,80 +447,62 @@ pub(crate) async fn event_thumb(State(st): State<Shared>, AxPath(eid): AxPath<i6
 }
 
 fn load_event_thumb(st: &Shared, eid: i64) -> Option<Vec<u8>> {
-    let store = ls_store::Store::open(&st.db_path).ok()?;
-    let event = store.event_by_id(eid).ok().flatten()?;
-    let src = event_image_path(st, &store, &event)?;
-    let cacheable = event.episode_id.is_none() || event.resolved_ts.is_some();
-    let dir = std::path::Path::new(&st.data_dir).join("thumbs");
-    let cache = dir.join(format!("ev_{eid}.jpg"));
+    let (src, cacheable) = st
+        .pool
+        .with_read(|store| {
+            Ok(store.event_by_id(eid)?.and_then(|event| {
+                let src = event_image_path(st, store, &event)?;
+                Some((
+                    src,
+                    event.episode_id.is_none() || event.resolved_ts.is_some(),
+                ))
+            }))
+        })
+        .ok()
+        .flatten()?;
+    let root = std::path::Path::new(&st.data_dir);
+    let cache = root.join("thumbs").join(format!("ev_{eid}.jpg"));
     if cacheable {
-        if let Ok(bytes) = std::fs::read(&cache) {
+        if let Some(bytes) =
+            rooted_file(root, &cache).and_then(|path| ls_jobs::media::read_snapshot(&path))
+        {
             return Some(bytes);
         }
     }
     let raw = ls_jobs::media::read_snapshot(&src)?;
     let thumbnail = ls_jobs::media::decode_image(&raw)?.thumbnail(320, 180);
     let jpeg = ls_jobs::media::encode_jpeg(&thumbnail, 82)?;
-    if cacheable && std::fs::create_dir_all(&dir).is_ok() {
-        // 原子写：先写 .tmp 再改名，避免并发读到半截文件
-        let tmp = dir.join(format!("ev_{eid}_{}.jpg.tmp", uuid_like()));
-        if std::fs::write(&tmp, &jpeg)
-            .and_then(|()| std::fs::rename(&tmp, &cache))
-            .is_err()
-        {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    if cacheable {
+        // 缓存不够仍直接返回计算出的缩略图，不影响查看证据。
+        let _ = crate::storage::write_evidence_jpeg(st, &cache, &jpeg);
     }
     Some(jpeg)
 }
 
-/// P0-1 修复（安全审计）：WS 握手校验——此前零鉴权（CSWSH：恶意网页可
-/// drive-by 读取事件流并绕过读保护）。语义对齐 Python `_ws_origin_ok` +
-/// `_ws_auth_check`：
-/// - 存在 Origin 时必须与 Host 同源或在 allowed_origins 白名单（无 Origin =
-///   非浏览器客户端，放行）；
-/// - read_protected 时校验令牌（子协议 bearer.<token> 优先 → Authorization
-///   Bearer），admin/read/设备令牌均可（与 HTTP 读口径一致）。
+/// 纯内存远程会话吊销监测（零 SQLite 轮询）：若本机关闭远程访问或重置令牌，断开移动端 WS。
 pub(super) async fn socket_revoked(
     st: &Shared,
-    browser: &crate::access::BrowserAccess,
-    token: Option<&str>,
+    client: crate::remote_access::ClientAccess,
+    cookie_hash: Option<String>,
 ) {
-    if browser.device.is_none() && crate::middleware::is_api_reader(st, token) {
+    if !client.is_remote {
         return std::future::pending().await;
     }
     loop {
-        let valid = if let Some(device) = &browser.device {
-            let st = st.clone();
-            let expected = device.clone();
-            tokio::task::spawn_blocking(move || {
-                super::pairing::paired_device(&st, &expected.digest).as_ref() == Some(&expected)
-            })
-            .await
-            .unwrap_or_default()
-        } else if let Some(token) = token {
-            let st = st.clone();
-            let token = token.to_owned();
-            tokio::task::spawn_blocking(move || {
-                crate::middleware::check_device_token(&st, &token).is_some()
-            })
-            .await
-            .unwrap_or(false)
-        } else if let Some(digest) = &browser.session {
-            st.access.session_valid(digest, browser.client)
-        } else {
-            !st.access.required(browser.client)
-        };
-        if !valid {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if let Some(ref h) = cookie_hash {
+            if !st.remote.verify_cookie_hash(h) {
+                break;
+            }
+        } else if !st.remote.is_enabled() {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
 pub(crate) async fn ws_events(
     State(st): State<Shared>,
-    axum::Extension(browser): axum::Extension<crate::access::BrowserAccess>,
+    Extension(client): Extension<crate::remote_access::ClientAccess>,
     Query(query): Query<ReplayQuery>,
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
@@ -568,24 +518,37 @@ pub(crate) async fn ws_events(
             }
         },
     };
-    let token = crate::middleware::ws_token(&headers);
+    let cookie_hash =
+        crate::remote_access::cookie_value(&headers, crate::remote_access::COOKIE_NAME);
     let rx = st.events_tx.subscribe();
+    let replay = if let Some(since) = replay {
+        let pool = st.pool.clone();
+        match tokio::task::spawn_blocking(move || {
+            pool.with_read(|store| store.event_replay_state(since, None))
+        })
+        .await
+        {
+            Ok(Ok((latest, reset))) => {
+                Some((since.map_or(latest, |cursor| cursor.min(latest)), reset))
+            }
+            Ok(Err(error)) => return read_store_err(error),
+            Err(_) => return server_err(),
+        }
+    } else {
+        None
+    };
     ws.protocols(["labsentinel"])
         .on_upgrade(move |socket| async move {
             let stream = async {
-                if let Some(since) = replay {
-                    let cameras = browser
-                        .device
-                        .as_ref()
-                        .and_then(|device| device.cameras.clone());
-                    handle_replay(socket, rx, st.db_path.clone(), cameras, since).await;
+                if let Some(initial) = replay {
+                    handle_replay(socket, rx, st.pool.clone(), None, initial).await;
                 } else {
-                    handle_ws(socket, rx, browser.device.as_ref()).await;
+                    handle_ws(socket, rx).await;
                 }
             };
             tokio::select! {
                 _ = stream => {},
-                _ = socket_revoked(&st, &browser, token.as_deref()) => {},
+                _ = socket_revoked(&st, client, cookie_hash) => {},
             }
         })
 }
@@ -598,23 +561,13 @@ pub(crate) struct ReplayQuery {
 async fn handle_replay(
     mut socket: WebSocket,
     mut rx: broadcast::Receiver<String>,
-    db_path: String,
+    pool: ls_store::StorePool,
     cameras: Option<Vec<i64>>,
-    since: Option<i64>,
+    (mut after, history_reset): (i64, bool),
 ) {
-    use axum::extract::ws::Message;
+    use axum::extract::ws::{close_code, CloseFrame, Message};
 
     const PAGE: i64 = 64;
-    let db = db_path.clone();
-    let scope = cameras.clone();
-    let replay = tokio::task::spawn_blocking(move || {
-        ls_store::Store::open(&db)?.event_replay_state(since, scope.as_deref())
-    })
-    .await;
-    let Ok(Ok((latest, history_reset))) = replay else {
-        return;
-    };
-    let mut after = since.map_or(latest, |cursor| cursor.min(latest));
     if socket
         .send(Message::Text(
             json!({"stream_cursor": after, "stream_history_reset": history_reset}).to_string(),
@@ -624,20 +577,35 @@ async fn handle_replay(
     {
         return;
     }
-    let mut poll = tokio::time::interval(std::time::Duration::from_secs(2));
+    let period = std::time::Duration::from_secs(2);
+    let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut more = true;
     loop {
         // The broadcast is a wake-up. Reading committed IDs in order makes reconnection,
         // concurrent producers, and lagged receivers use the same cursor.
         if more {
-            let db = db_path.clone();
+            let pool = pool.clone();
             let scope = cameras.clone();
-            let batch = tokio::task::spawn_blocking(move || {
-                ls_store::Store::open(&db)?.events_after_id(after, scope.as_deref(), PAGE)
+            let batch = match tokio::task::spawn_blocking(move || {
+                pool.with_read(|store| store.events_after_id(after, scope.as_deref(), PAGE))
             })
-            .await;
-            let Ok(Ok(batch)) = batch else { return };
+            .await
+            {
+                Ok(Ok(batch)) => batch,
+                Ok(Err(error)) if ls_store::pool::is_read_pool_busy(&error) => {
+                    // The browser reconnects from the last event it received.
+                    // Don't report an empty page or advance past unsent events.
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: close_code::AGAIN,
+                            reason: "read pool busy; resume from cursor".into(),
+                        })))
+                        .await;
+                    return;
+                }
+                _ => return,
+            };
             more = batch.len() == PAGE as usize;
             for event in batch {
                 if socket
@@ -691,18 +659,19 @@ fn is_visible_event_update(text: &str, after: i64, cameras: Option<&[i64]>) -> b
 pub(crate) async fn ws_detections(
     State(st): State<Shared>,
     AxPath(cid): AxPath<i64>,
-    axum::Extension(browser): axum::Extension<crate::access::BrowserAccess>,
+    Extension(client): Extension<crate::remote_access::ClientAccess>,
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     let channel = st.detections.subscribe(cid);
     let rx = channel.subscribe();
-    let token = crate::middleware::ws_token(&headers);
+    let cookie_hash =
+        crate::remote_access::cookie_value(&headers, crate::remote_access::COOKIE_NAME);
     ws.protocols(["labsentinel"])
         .on_upgrade(move |socket| async move {
             tokio::select! {
                 _ = handle_detections_ws(socket, rx) => {},
-                _ = socket_revoked(&st, &browser, token.as_deref()) => {},
+                _ = socket_revoked(&st, client, cookie_hash) => {},
             }
             drop(channel);
         })
@@ -732,246 +701,86 @@ async fn handle_detections_ws(
     }
 }
 
-// ==== R2-309 批次 4：网页端告警渠道配置（任务140 复刻 + Fernet 互操作）+ 局域网发现 ====
-
-/// 标准 ZIP（stored 无压缩）写出器：本地文件头 + central directory + EOCD。
-/// CRC32（IEEE 802.3，表驱动）手写实现，零额外依赖——存证打包只有 jpeg/mp4，
-/// stored 已足够（压缩收益小，可靠优先）。
-pub(crate) struct ZipWriter {
-    out: Vec<u8>,
-    central: Vec<u8>,
-}
-
-impl ZipWriter {
-    pub(crate) fn new() -> Self {
-        Self {
-            out: Vec::new(),
-            central: Vec::new(),
-        }
-    }
-
-    fn crc32(data: &[u8]) -> u32 {
-        static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-        let table = TABLE.get_or_init(|| {
-            let mut t = [0u32; 256];
-            for (i, e) in t.iter_mut().enumerate() {
-                let mut c = i as u32;
-                for _ in 0..8 {
-                    c = if c & 1 != 0 {
-                        0xEDB8_8320 ^ (c >> 1)
-                    } else {
-                        c >> 1
-                    };
-                }
-                *e = c;
-            }
-            t
-        });
-        let mut c = 0xFFFF_FFFFu32;
-        for &b in data {
-            c = table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
-        }
-        !c
-    }
-
-    pub(crate) fn add_file(&mut self, name: &str, data: &[u8]) {
-        let crc = Self::crc32(data);
-        let offset = self.out.len() as u32;
-        // 本地文件头：sig, ver(20), flags(0), method(stored), time/date(0), crc,
-        // csize=size, usize=size, namelen, extralen(0)
-        self.out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        self.out.extend_from_slice(&20u16.to_le_bytes());
-        self.out.extend_from_slice(&0u16.to_le_bytes());
-        self.out.extend_from_slice(&0u16.to_le_bytes());
-        self.out.extend_from_slice(&0u16.to_le_bytes());
-        self.out.extend_from_slice(&0u16.to_le_bytes());
-        self.out.extend_from_slice(&crc.to_le_bytes());
-        self.out
-            .extend_from_slice(&(data.len() as u32).to_le_bytes());
-        self.out
-            .extend_from_slice(&(data.len() as u32).to_le_bytes());
-        self.out
-            .extend_from_slice(&(name.len() as u16).to_le_bytes());
-        self.out.extend_from_slice(&0u16.to_le_bytes());
-        self.out.extend_from_slice(name.as_bytes());
-        self.out.extend_from_slice(data);
-        // central directory 条目
-        self.central
-            .extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        self.central.extend_from_slice(&20u16.to_le_bytes());
-        self.central.extend_from_slice(&20u16.to_le_bytes());
-        self.central.extend_from_slice(&0u16.to_le_bytes());
-        self.central.extend_from_slice(&0u16.to_le_bytes());
-        self.central.extend_from_slice(&0u16.to_le_bytes());
-        self.central.extend_from_slice(&0u16.to_le_bytes());
-        self.central.extend_from_slice(&crc.to_le_bytes());
-        self.central
-            .extend_from_slice(&(data.len() as u32).to_le_bytes());
-        self.central
-            .extend_from_slice(&(data.len() as u32).to_le_bytes());
-        self.central
-            .extend_from_slice(&(name.len() as u16).to_le_bytes());
-        self.central.extend_from_slice(&0u16.to_le_bytes()); // extra
-        self.central.extend_from_slice(&0u16.to_le_bytes()); // comment
-        self.central.extend_from_slice(&0u16.to_le_bytes()); // disk
-        self.central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        self.central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        self.central.extend_from_slice(&offset.to_le_bytes());
-        self.central.extend_from_slice(name.as_bytes());
-    }
-
-    pub(crate) fn finish(mut self) -> Vec<u8> {
-        let cd_offset = self.out.len() as u32;
-        let cd_size = self.central.len() as u32;
-        let count = {
-            // 条目数 = central 里 0x02014b50 出现次数
-            self.central
-                .windows(4)
-                .filter(|w| *w == 0x0201_4b50u32.to_le_bytes())
-                .count() as u16
-        };
-        self.out.extend_from_slice(&self.central);
-        self.out.extend_from_slice(&0x0605_4b50u32.to_le_bytes()); // EOCD
-        self.out.extend_from_slice(&0u16.to_le_bytes());
-        self.out.extend_from_slice(&0u16.to_le_bytes());
-        self.out.extend_from_slice(&count.to_le_bytes());
-        self.out.extend_from_slice(&count.to_le_bytes());
-        self.out.extend_from_slice(&cd_size.to_le_bytes());
-        self.out.extend_from_slice(&cd_offset.to_le_bytes());
-        self.out.extend_from_slice(&0u16.to_le_bytes());
-        self.out
-    }
-}
-
-pub(crate) fn read_media_file(st: &Shared, rel: &str) -> Option<(String, Vec<u8>)> {
-    let p = std::path::Path::new(&st.data_dir).join(rel);
-    let data = std::fs::read(&p).ok()?;
-    let name = std::path::Path::new(rel)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".into());
-    Some((name, data))
-}
-
 pub(crate) async fn event_evidence_zip(
     State(st): State<Shared>,
     AxPath(eid): AxPath<i64>,
 ) -> Response {
-    with_store(&st, |s| {
-        let Some(ev) = s.event_by_id(eid)? else {
-            return Ok(detail_err(StatusCode::NOT_FOUND, "event not found").into_response());
-        };
-        let mut zip = ZipWriter::new();
-        let mut parts = 0usize;
-        if let Some(file) = event_image_path(&st, s, &ev) {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            if let Ok(data) = std::fs::read(&file) {
-                zip.add_file(&format!("event-{eid}/{name}"), &data);
-                parts += 1;
-            }
-        }
-        if let Some(video) = &ev.video {
-            if let Some((name, data)) = read_media_file(&st, video) {
-                zip.add_file(&format!("event-{eid}/{name}"), &data);
-                parts += 1;
-            }
-        }
-        let meta = json!({
-            "id": ev.id, "ts": ev.ts, "camera_id": ev.camera_id, "type": ev.type_,
-            "level": ev.level, "track_id": ev.track_id, "detail": ev.detail,
-            "status": ev.status,
-            "snapshot_sha256": ev.snapshot_sha256,
-            "detections": ev.detections_json.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()),
-        });
-        zip.add_file(
-            &format!("event-{eid}/evidence.json"),
-            meta.to_string().as_bytes(),
-        );
-        if parts == 0 {
-            return Ok(
-                detail_err(StatusCode::NOT_FOUND, "事件无存证文件（快照/视频不存在）")
-                    .into_response(),
-            );
-        }
-        Ok(([(header::CONTENT_TYPE, "application/zip")], zip.finish()).into_response())
-    })
+    let result = tokio::task::spawn_blocking(move || build_event_evidence(&st, eid)).await;
+    match result {
+        Ok(Ok(Some(archive))) => archive
+            .into_download(&format!("event-{eid}-evidence.zip"))
+            .unwrap_or_else(|error| crate::storage::archive_write_error(&error)),
+        Ok(Ok(None)) => detail_err(StatusCode::NOT_FOUND, "事件无存证文件（快照/视频不存在）"),
+        Ok(Err(error)) => crate::storage::archive_write_error(error.as_ref()),
+        Err(_) => server_err(),
+    }
 }
 
-pub(crate) async fn export_evidence_zip(
-    State(st): State<Shared>,
-    Query(q): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    let parse_i64 = |k: &str| q.get(k).and_then(|v| v.parse().ok());
-    let camera_id = parse_i64("camera_id");
-    let days: i64 = q
-        .get("days")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30)
-        .clamp(1, 365);
-    let start = iso_days_ago(days - 1) + "T00:00:00";
-    with_store(&st, |s| {
-        let rows = s.events_query(&ls_store::EventsFilter {
-            camera_id,
-            start_ts: Some(&start),
-            limit: 2000,
-            ..Default::default()
-        })?;
-        let with_media: Vec<_> = rows
-            .into_iter()
-            .filter(|e| e.snapshot.is_some() || e.video.is_some())
-            .collect();
-        if with_media.is_empty() {
-            return Ok(detail_err(StatusCode::NOT_FOUND, "范围内无带存证的事件").into_response());
+fn build_event_evidence(
+    st: &Shared,
+    eid: i64,
+) -> Result<Option<crate::storage::StagedArchive>, Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::{self, BufWriter, Write};
+    use std::path::Path;
+    use zip::write::SimpleFileOptions;
+
+    let Some((event, snapshot)) = st.pool.with_read(|store| {
+        Ok(store.event_by_id(eid)?.map(|event| {
+            let image = event_image_path(st, store, &event);
+            (event, image)
+        }))
+    })?
+    else {
+        return Ok(None);
+    };
+    let video = event
+        .video
+        .as_deref()
+        .and_then(|path| rooted_file(Path::new(&st.data_dir), Path::new(path)));
+    let mut files = Vec::with_capacity(2);
+    for path in [snapshot, video].into_iter().flatten() {
+        match std::fs::File::open(&path) {
+            Ok(file) => files.push((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        let mut zip = ZipWriter::new();
-        let mut index = Vec::new();
-        for e in &with_media {
-            let mut files = 0usize;
-            if let Some(snap) = &e.snapshot {
-                if let Some((name, data)) = read_media_file(&st, snap) {
-                    zip.add_file(&format!("event-{}/{}", e.id, name), &data);
-                    files += 1;
-                }
-            }
-            if let Some(video) = &e.video {
-                if let Some((name, data)) = read_media_file(&st, video) {
-                    zip.add_file(&format!("event-{}/{}", e.id, name), &data);
-                    files += 1;
-                }
-            }
-            index.push(json!({"id": e.id, "ts": e.ts, "camera_id": e.camera_id,
-                "type": e.type_, "level": e.level, "detail": e.detail, "files": files}));
-        }
-        zip.add_file(
-            "export-index.json",
-            json!({"exported": index.len(), "events": index})
-                .to_string()
-                .as_bytes(),
-        );
-        Ok(([(header::CONTENT_TYPE, "application/zip")], zip.finish()).into_response())
-    })
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+
+    let archive = crate::storage::StagedArchive::new(st, 256 * 1024 * 1024)?;
+    let mut zip = zip::ZipWriter::new(BufWriter::new(archive));
+    let format = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (path, mut file) in files {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        zip.start_file(format!("event-{eid}/{name}"), format)?;
+        io::copy(&mut file, &mut zip)?;
+    }
+    let metadata = json!({
+        "id": event.id, "ts": event.ts, "camera_id": event.camera_id, "type": event.type_,
+        "level": event.level, "track_id": event.track_id, "detail": event.detail,
+        "status": event.status,
+        "snapshot_sha256": event.snapshot_sha256,
+        "detections": event.detections_json.as_deref()
+            .and_then(|value| serde_json::from_str::<Value>(value).ok()),
+    });
+    zip.start_file(format!("event-{eid}/evidence.json"), format)?;
+    zip.write_all(&serde_json::to_vec(&metadata)?)?;
+    let archive = zip.finish()?.into_inner().map_err(|err| err.into_error())?;
+    Ok(Some(archive))
 }
 
-async fn handle_ws(
-    mut socket: WebSocket,
-    mut rx: broadcast::Receiver<String>,
-    device: Option<&super::pairing::PairedDevice>,
-) {
+async fn handle_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<String>) {
     use axum::extract::ws::Message;
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 match msg {
                     Ok(text) => {
-                        if let Some(device) = device {
-                            let visible = serde_json::from_str::<Value>(&text).ok()
-                                .and_then(|event| event.get("camera_id")?.as_i64())
-                                .is_some_and(|id| device.allows_camera(id));
-                            if !visible { continue; }
-                        }
                         if socket.send(Message::Text(text)).await.is_err() { break; }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue, // 慢客户端丢弃
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => break,
                 }
             }
@@ -983,5 +792,100 @@ async fn handle_ws(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod evidence_zip_tests {
+    use super::*;
+    use crate::tests::helpers::{req, seed_schema, test_state_cfg_dir};
+    use std::io::{Cursor, Read};
+
+    #[tokio::test]
+    async fn single_event_zip_shares_export_limit_and_releases_on_cancel() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let db = root.join("events.db");
+        seed_schema(&db);
+        let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
+        store.setting_set("storage.max_total_mb", "256").unwrap();
+        let camera = store
+            .conn_add_camera("test camera", "sample", "file")
+            .unwrap();
+        let insert = |snapshot| {
+            store
+                .add_event(&ls_store::NewEvent {
+                    ts: "2026-12-05T12:00:00",
+                    camera_id: camera,
+                    type_: "no_mask",
+                    level: 2,
+                    track_id: 7,
+                    detail: "retained",
+                    snapshot,
+                })
+                .unwrap()
+        };
+        let eid = insert(Some("fixture.jpg"));
+        let none = insert(None);
+        let snapshot = b"\xff\xd8fixture";
+        let video = vec![0x52; 192 * 1024];
+        std::fs::write(root.join("fixture.jpg"), snapshot).unwrap();
+        std::fs::write(root.join("event.mp4"), &video).unwrap();
+        store.set_event_video(eid, "event.mp4").unwrap();
+
+        let st = test_state_cfg_dir(db.to_str().unwrap(), "", false, root.to_str().unwrap());
+        let app = crate::router::build_router(st.clone());
+        let path = format!("/api/events/{eid}/evidence.zip");
+        let audit = req(&app, "GET", "/api/export/audit-pack.zip", None).await;
+        assert_eq!(audit.status(), StatusCode::OK);
+        let single = req(&app, "GET", &path, None).await;
+        assert_eq!(single.status(), StatusCode::OK);
+        assert_eq!(single.headers()[header::CONTENT_TYPE], "application/zip");
+        let blocked = req(&app, "GET", &path, None).await;
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(audit);
+
+        let missing = req(
+            &app,
+            "GET",
+            &format!("/api/events/{none}/evidence.zip"),
+            None,
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let bytes = http_body_util::BodyExt::collect(single.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(zip.len(), 3);
+        let entry = |zip: &mut zip::ZipArchive<Cursor<axum::body::Bytes>>, name: &str| {
+            let mut out = Vec::new();
+            zip.by_name(&format!("event-{eid}/{name}"))
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            out
+        };
+        assert_eq!(entry(&mut zip, "fixture.jpg"), snapshot);
+        assert_eq!(entry(&mut zip, "event.mp4"), video);
+        let meta: Value = serde_json::from_slice(&entry(&mut zip, "evidence.json")).unwrap();
+        assert_eq!(meta["id"], eid);
+        assert_eq!(meta["track_id"], 7);
+        let budget = st.jobs.write_budget();
+        assert_eq!(budget.stats().reserved, 0);
+
+        let limit = 256 * 1024 * 1024;
+        let reservation = budget
+            .reserve(root, limit, 4096..=limit, |_| Ok(limit * 2))
+            .unwrap();
+        let rejected = req(&app, "GET", &path, None).await;
+        assert_eq!(rejected.status(), StatusCode::INSUFFICIENT_STORAGE);
+        drop(reservation);
+        let retry = req(&app, "GET", &path, None).await;
+        assert_eq!(retry.status(), StatusCode::OK);
+        drop(retry);
+        assert_eq!(budget.stats().reserved, 0);
     }
 }

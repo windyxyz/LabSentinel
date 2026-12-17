@@ -1,14 +1,14 @@
 # Rust 工作区 CI——双平台 Clippy、格式与构建门禁
 # + cargo-deny（许可证/公告/来源）+ cargo-audit + 路由覆盖率。
 # 契约/向量/单元测试全部离线（ffmpeg 相关测试在缺 ffmpeg 时自动 skip）。
-# 交叉编译矩阵已移除：ring/protoc 等 build script 需要目标平台 cc，仅做 check 也不成立。
+# 交叉编译矩阵已移除：ring 等 build script 需要目标平台 cc，仅做 check 也不成立。
 name: rust
 on:
   push:
     branches: [main]
-    paths: ["engine-rs/**", "proto/**", "testdata/**", ".github/workflows/rust.yml"]
+    paths: ["engine-rs/**", "testdata/**", ".github/workflows/rust.yml"]
   pull_request:
-    paths: ["engine-rs/**", "proto/**", "testdata/**", ".github/workflows/rust.yml"]
+    paths: ["engine-rs/**", "testdata/**", ".github/workflows/rust.yml"]
   # security-weekly.yml 每周审计经此处复用——缺 workflow_call 时定时触发
   # 在解析期直接报错（审计从未真正跑过，2026-11-13 一致性审查发现）
   workflow_call: {}
@@ -34,7 +34,7 @@ jobs:
         with:
           workspaces: engine-rs
       # Full regression is dispatched through tests.yml at milestone boundaries.
-      - name: clippy -D warnings（手写 crate 零告警；生成代码在 ls-proto 内豁免）
+      - name: clippy -D warnings（全工作区零告警）
         working-directory: engine-rs
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: fmt check

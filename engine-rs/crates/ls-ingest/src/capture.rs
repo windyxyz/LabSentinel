@@ -6,7 +6,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 
-use crate::{recording::Recorder, ChildSlot, Frame, Ingest, IngestConfig};
+use crate::{
+    recording::{BufferBudget, Recorder},
+    ChildSlot, Frame, Ingest, IngestConfig,
+};
 
 pub struct CapturedFrame {
     pub frame: Frame,
@@ -35,28 +38,27 @@ enum Source {
 
 impl FrameReader {
     pub fn start(cfg: IngestConfig, child: ChildSlot, live: bool) -> io::Result<Self> {
-        Self::start_session(cfg, child, live, false, false).map(|(reader, _)| reader)
+        Self::start_session(cfg, child, live, None).map(|(reader, _)| reader)
     }
 
-    /// Opt into the original-encoded event buffer for this session.
+    /// Opt into the original-encoded event buffer for this session (single FFmpeg pipeline).
     pub fn start_with_recording(
         cfg: IngestConfig,
         child: ChildSlot,
         live: bool,
-        retina: bool,
+        budget: BufferBudget,
     ) -> io::Result<(Self, Option<Recorder>)> {
-        Self::start_session(cfg, child, live, true, retina)
+        Self::start_session(cfg, child, live, Some(budget))
     }
 
     fn start_session(
         cfg: IngestConfig,
         child: ChildSlot,
         live: bool,
-        recording: bool,
-        retina: bool,
+        recording: Option<BufferBudget>,
     ) -> io::Result<(Self, Option<Recorder>)> {
         let mut ingest = Ingest::new(cfg);
-        let recorder = ingest.spawn_session(Arc::clone(&child), recording, retina)?;
+        let recorder = ingest.spawn_session(Arc::clone(&child), recording)?;
         let source = if live {
             Source::Live(LatestFrames::start(ingest, child)?)
         } else {
@@ -86,11 +88,13 @@ struct Pending {
 }
 
 impl Pending {
-    fn replace(&mut self, mut frame: CapturedFrame) {
-        if let Some(old) = self.frame.take() {
-            frame.overwritten = old.overwritten + 1;
+    fn replace(&mut self, mut frame: CapturedFrame) -> Option<Vec<u8>> {
+        let old = self.frame.take();
+        if let Some(old) = &old {
+            frame.overwritten = old.overwritten.saturating_add(1);
         }
         self.frame = Some(frame);
+        old.map(|old| old.frame.data)
     }
 }
 
@@ -106,10 +110,15 @@ impl Producer {
             match result {
                 Ok(Some(frame)) => {
                     let frame = CapturedFrame::new(frame);
-                    data.lock()
+                    let displaced = data
+                        .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .replace(frame);
                     ready.notify_one();
+                    // No consumer can hold a frame displaced before delivery.
+                    if let Some(buffer) = displaced {
+                        ingest.recycle_buffer(buffer);
+                    }
                 }
                 result => {
                     data.lock().unwrap_or_else(|e| e.into_inner()).error = result.err();
@@ -189,13 +198,16 @@ mod tests {
                 index,
             })
         };
-        for index in 1..=3 {
-            pending.replace(frame(index));
-        }
+        let first = frame(1);
+        let address = first.frame.data.as_ptr();
+        assert!(pending.replace(first).is_none());
+        let returned = pending.replace(frame(2)).unwrap();
+        assert_eq!(returned.as_ptr(), address);
+        assert!(pending.replace(frame(3)).is_some());
         let latest = pending.frame.take().unwrap();
         assert_eq!(latest.frame.index, 3);
         assert_eq!(latest.overwritten, 2);
-        pending.replace(frame(4));
+        assert!(pending.replace(frame(4)).is_none());
         assert_eq!(pending.frame.take().unwrap().overwritten, 0);
     }
 }

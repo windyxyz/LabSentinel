@@ -7,10 +7,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ls-store = { path = "../ls-store" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-ureq = { version = "3", features = ["rustls"] }
+ureq = { version = "3", features = ["rustls", "socks-proxy"] }
+url = "2.5.9"
 http = "1"
 hmac = "0.12"
 sha2 = "0.10"

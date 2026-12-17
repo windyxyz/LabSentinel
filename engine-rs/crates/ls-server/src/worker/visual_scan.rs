@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use axum::body::Bytes;
 use ls_analyzer::{evidence::Evidence, pipeline::Candidate};
 
 use super::{spawn_finalize, EventSink};
@@ -10,22 +11,22 @@ pub(super) struct Sample<'a> {
     pub at: Duration,
     pub index: u64,
     pub timestamp: &'a str,
-    pub jpeg: &'a [u8],
+    pub jpeg: &'a Bytes,
     pub people: usize,
     pub score: f32,
 }
 
 #[derive(Default)]
 pub(super) struct Window {
-    previous: Option<(Duration, Vec<u8>)>,
+    previous: Option<(Duration, Bytes)>,
     pending: Option<Sequence>,
     sent: Option<(Duration, [u8; 32])>,
 }
 
 pub(super) struct Sequence {
-    before: Option<Vec<u8>>,
-    peak: Vec<u8>,
-    after: Option<Vec<u8>>,
+    before: Option<Bytes>,
+    peak: Bytes,
+    after: Option<Bytes>,
     started: Duration,
     peak_at: Duration,
     index: u64,
@@ -42,15 +43,14 @@ impl Window {
         if let Some(sequence) = &mut self.pending {
             sequence.people = sequence.people.max(sample.people);
             if sample.score > sequence.score && sample.at.saturating_sub(sequence.started) < POST {
-                sequence.peak.clear();
-                sequence.peak.extend_from_slice(sample.jpeg);
+                sequence.peak = sample.jpeg.clone();
                 sequence.peak_at = sample.at;
                 sequence.index = sample.index;
                 sequence.timestamp = sample.timestamp.into();
                 sequence.score = sample.score;
             }
             if sample.at.saturating_sub(sequence.peak_at) >= POST {
-                let frame = sample.jpeg.to_vec();
+                let frame = sample.jpeg.clone();
                 self.previous = Some((sample.at, frame.clone()));
                 return self.finish_with(sample.at, Some(frame));
             }
@@ -66,7 +66,7 @@ impl Window {
                 .map(|(_, frame)| frame.clone());
             self.pending = Some(Sequence {
                 before,
-                peak: sample.jpeg.to_vec(),
+                peak: sample.jpeg.clone(),
                 after: None,
                 started: sample.at,
                 peak_at: sample.at,
@@ -76,7 +76,7 @@ impl Window {
                 score: sample.score,
             });
         }
-        self.previous = Some((sample.at, sample.jpeg.to_vec()));
+        self.previous = Some((sample.at, sample.jpeg.clone()));
         None
     }
 
@@ -90,7 +90,7 @@ impl Window {
         self.pending = None;
     }
 
-    fn finish_with(&mut self, time: Duration, frame: Option<Vec<u8>>) -> Option<Sequence> {
+    fn finish_with(&mut self, time: Duration, frame: Option<Bytes>) -> Option<Sequence> {
         let mut sequence = self.pending.take()?;
         let signature = crate::vlm::fingerprint(&sequence.peak);
         if self.sent.is_some_and(|(_, before)| before == signature) {
@@ -106,6 +106,7 @@ impl Window {
 #[derive(Default)]
 pub(super) struct Counts {
     pub attempted: u64,
+    pub preparation_failed: u64,
     pub succeeded: u64,
     pub budget_skipped: u64,
 }
@@ -121,7 +122,17 @@ pub(super) struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
-    pub fn review(&self, sequence: Sequence, counts: &mut Counts) -> u64 {
+    pub fn review(
+        &self,
+        sequence: Sequence,
+        counts: &mut Counts,
+        file_stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> u64 {
+        let slot = match file_stop {
+            Some(stop) => crate::vlm::ReviewSlot::acquire_for_file(stop),
+            None => crate::vlm::ReviewSlot::acquire(),
+        };
+        let Some(slot) = slot else { return 0 };
         if !self.detect.still_authorized(
             self.store,
             std::path::Path::new(&self.sink.st.data_dir),
@@ -130,19 +141,29 @@ impl Scanner<'_> {
         ) {
             return 0;
         }
+        let samples = [
+            sequence.before.as_deref().unwrap_or_default(),
+            sequence.peak.as_ref(),
+            sequence.after.as_deref().unwrap_or_default(),
+        ];
+        let samples = crate::vlm::sample_frames(&samples, 3);
+        let prepared = match crate::vlm::prepare_visual(&slot, self.vision, self.prompt, &samples) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                counts.preparation_failed += 1;
+                crate::logger::warn(&format!(
+                    "[ls-worker] cam-{} 视觉请求未发送：{error}",
+                    self.camera
+                ));
+                return 0;
+            }
+        };
         if crate::detect::usage_try_consume(self.store, self.detect, true).0 {
             counts.budget_skipped += 1;
             return 0;
         }
-        let samples: Vec<_> = sequence
-            .before
-            .into_iter()
-            .chain([sequence.peak.clone()])
-            .chain(sequence.after)
-            .collect();
-        let samples = crate::vlm::sample_frames(&samples, 3);
         counts.attempted += 1;
-        let mut result = match crate::vlm::analyze_frames(self.vision, self.prompt, &samples) {
+        let mut result = match prepared.verdict() {
             Ok(result) => result,
             Err(error) => {
                 crate::logger::error(&format!(
@@ -201,35 +222,40 @@ mod tests {
     #[test]
     fn selects_pre_peak_and_three_seconds_after_with_a_short_video_fallback() {
         let mut window = Window::default();
-        let mut frame = |time, jpeg, people, score| {
+        let jpeg: Vec<_> = (1..=7).map(|value| Bytes::from(vec![value])).collect();
+        let mut frame = |time, index: usize, people, score| {
             window.observe(
                 Sample {
                     at: Duration::from_secs(time),
                     index: time,
                     timestamp: "recording",
-                    jpeg,
+                    jpeg: &jpeg[index],
                     people,
                     score,
                 },
                 Duration::from_secs(5),
             )
         };
-        assert!(frame(0, &[1], 0, 0.0).is_none());
-        assert!(frame(1, &[2], 1, 0.7).is_none());
-        assert!(frame(2, &[3], 1, 0.9).is_none());
-        assert!(frame(4, &[5], 1, 0.8).is_none());
-        let sequence = frame(5, &[6], 0, 0.0).unwrap();
+        assert!(frame(0, 0, 0, 0.0).is_none());
+        assert!(frame(1, 1, 1, 0.7).is_none());
+        assert!(frame(2, 2, 1, 0.9).is_none());
+        assert!(frame(4, 4, 1, 0.8).is_none());
+        let sequence = frame(5, 5, 0, 0.0).unwrap();
         assert_eq!(sequence.before.as_deref(), Some([1].as_slice()));
-        assert_eq!(sequence.peak, [3]);
+        assert_eq!(sequence.peak.as_ref(), [3]);
         assert_eq!(sequence.after.as_deref(), Some([6].as_slice()));
         assert_eq!(sequence.index, 2);
+        assert_eq!(sequence.before.as_ref().unwrap().as_ptr(), jpeg[0].as_ptr());
+        assert_eq!(sequence.peak.as_ptr(), jpeg[2].as_ptr());
+        assert_eq!(sequence.after.as_ref().unwrap().as_ptr(), jpeg[5].as_ptr());
 
-        assert!(frame(12, &[7], 1, 0.8).is_none());
+        assert!(frame(12, 6, 1, 0.8).is_none());
         let short = window.finish().unwrap();
-        assert_eq!(short.peak, [7]);
+        assert_eq!(short.peak.as_ref(), [7]);
         assert_eq!(
             crate::vlm::sample_frames(&[short.peak, short.after.unwrap()], 3).len(),
             1
         );
+        println!("pre/peak/post share original JPEGs; duplicate end frame omitted");
     }
 }

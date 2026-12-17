@@ -9,7 +9,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ls_core::time as ls_time;
 use ls_store::Store;
@@ -17,11 +17,11 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::paths::walk_files;
-use crate::retention::RetentionConfig;
+use crate::disk_budget::{read_quota_bytes, CappedFile, DiskBudget, WriteReservation};
+use crate::paths::{disk_free_bytes, safe_within, walk_files};
 use crate::JobResult;
 
-const MEDIA_DIRS: [&str; 3] = ["snapshots", "videos", "annotation_pool"];
+const MEDIA_DIRS: [&str; 4] = ["snapshots", "videos", "dataset_pool", "annotation_pool"];
 const TOOL_VERSION: &str = "backup-1.0";
 
 #[derive(Clone, Debug)]
@@ -37,7 +37,7 @@ impl BackupConfig {
         Self {
             data_dir: data_dir.to_path_buf(),
             interval_h: 24,
-            keep: 7,
+            keep: 3,
             include_media: false,
         }
     }
@@ -157,57 +157,167 @@ fn temp_db_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("ls-jobs-{tag}-{}-{nanos}.db", std::process::id()))
 }
 
-fn snapshot_db(src: &Path, dst: &Path) -> JobResult<String> {
-    let src_conn =
-        rusqlite::Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| format!("打开源库失败: {e}"))?;
+fn snapshot_db(
+    src: &rusqlite::Connection,
+    dst: &Path,
+    page_size: i64,
+    page_count: i64,
+) -> JobResult<()> {
     let mut dst_conn = rusqlite::Connection::open(dst).map_err(|e| e.to_string())?;
-    {
-        let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-            .map_err(|e| format!("快照失败: {e}"))?;
-        backup
-            .run_to_completion(5, Duration::from_millis(50), None)
-            .map_err(|e| format!("快照失败: {e}"))?;
-    }
-    let detail: String = dst_conn
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+    // This destination is never published independently. No extra journal or WAL
+    // should consume space outside the reserved snapshot pages.
+    dst_conn
+        .pragma_update(None, "journal_mode", "OFF")
         .map_err(|e| e.to_string())?;
-    Ok(detail)
+    dst_conn
+        .pragma_update(None, "page_size", page_size)
+        .map_err(|e| e.to_string())?;
+    dst_conn
+        .pragma_update(None, "max_page_count", page_count)
+        .map_err(|e| e.to_string())?;
+    {
+        use rusqlite::backup::StepResult;
+        let backup = rusqlite::backup::Backup::new(src, &mut dst_conn)
+            .map_err(|e| format!("快照失败: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if Instant::now() >= deadline {
+                return Err("SQLite 快照超时，原库和旧备份未修改".into());
+            }
+            match backup.step(128).map_err(|e| format!("快照失败: {e}"))? {
+                StepResult::Done => break,
+                StepResult::Busy | StepResult::Locked => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 执行一次备份；out 由调用方给定（自动备份用 auto-<时间戳>.zip）。
 pub fn run_backup(cfg: &BackupConfig, out: &Path) -> JobResult<BackupOutcome> {
-    let db = cfg.data_dir.join("labsentinel.db");
+    run_backup_with_budget(
+        cfg,
+        &cfg.data_dir.join("labsentinel.db"),
+        out,
+        &DiskBudget::default(),
+    )
+}
+
+fn reserve_backup(
+    budget: &DiskBudget,
+    root: &Path,
+    destination: &Path,
+    limit: u64,
+    bytes: std::ops::RangeInclusive<u64>,
+) -> JobResult<WriteReservation> {
+    budget
+        .reserve(root, limit, bytes, |_| disk_free_bytes(destination))
+        .map_err(|reason| match reason {
+            "storage_quota" => "存储配额不足，未生成新备份".into(),
+            "storage_space" => "磁盘空间不足，未生成新备份".into(),
+            _ => "无法确认备份可用空间，未生成新备份".into(),
+        })
+}
+
+fn run_backup_with_budget(
+    cfg: &BackupConfig,
+    db: &Path,
+    out: &Path,
+    budget: &DiskBudget,
+) -> JobResult<BackupOutcome> {
     if !db.is_file() {
         return Err(format!("数据库不存在: {}", db.display()));
     }
     if out.exists() {
         return Err(format!("{} 已存在", out.display()));
     }
-    if let Some(parent) = out.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let snap = temp_db_path("snapshot");
+    let target = out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(target).map_err(|e| e.to_string())?;
+    // Freeze the source read view before measuring SQLite pages. WAL writes after
+    // that point cannot grow the snapshot we reserved room for.
+    let source =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("打开源库失败: {e}"))?;
+    let read = source.unchecked_transaction().map_err(|e| e.to_string())?;
+    let _: i64 = read
+        .query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let limit = read_quota_bytes(&read).map_err(|error| error.to_string())?;
+    let page_size: i64 = read
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let pages: i64 = read
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let expected = page_size
+        .checked_mul(pages)
+        .and_then(|size| u64::try_from(size).ok())
+        .filter(|size| *size > 0)
+        .ok_or("无法确定备份页数")?;
+    let snapshot_lease = reserve_backup(
+        budget,
+        &cfg.data_dir,
+        &cfg.data_dir,
+        limit,
+        expected..=expected,
+    )?;
+    let scratch = tempfile::Builder::new()
+        .prefix("backup-snapshot-")
+        .tempdir_in(&cfg.data_dir)
+        .map_err(|e| e.to_string())?;
+    let snap = scratch.path().join("snapshot.db");
     let result = (|| -> JobResult<BackupOutcome> {
-        let integrity = snapshot_db(&db, &snap)?;
+        snapshot_db(&read, &snap, page_size, pages)?;
+        read.commit().map_err(|e| e.to_string())?;
+        let actual = fs::metadata(&snap).map_err(|e| e.to_string())?.len();
+        if actual != snapshot_lease.maximum() {
+            return Err("SQLite 快照大小与预留页数不一致，未发布备份".into());
+        }
+        let integrity: String = rusqlite::Connection::open_with_flags(
+            &snap,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .and_then(|conn| conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)))
+        .map_err(|error| error.to_string())?;
         if integrity != "ok" {
             return Err(format!("快照 integrity_check 未过: {integrity}"));
         }
-        let db_bytes = fs::read(&snap).map_err(|e| e.to_string())?;
-        let db_sha = hex_sha256(&db_bytes);
+        let db_bytes = usize::try_from(actual).map_err(|e| e.to_string())?;
+        let db_sha = {
+            let mut f = File::open(&snap).map_err(|e| e.to_string())?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            format!("{:x}", hasher.finalize())
+        };
         let mut media: Vec<(PathBuf, String)> = Vec::new();
         let mut media_bytes = 0u64;
         if cfg.include_media {
             for d in MEDIA_DIRS {
                 let base = cfg.data_dir.join(d);
-                if !base.is_dir() {
+                if !base.is_dir() || !safe_within(&base, &cfg.data_dir) {
                     continue;
                 }
                 let mut files = Vec::new();
                 walk_files(&base, &mut files).map_err(|e| e.to_string())?;
                 for f in files {
-                    if let Some(rel) = posix_rel(&f, &cfg.data_dir) {
-                        media_bytes += fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                    if let Some(rel) =
+                        posix_rel(&f, &cfg.data_dir).filter(|_| safe_within(&f, &base))
+                    {
+                        media_bytes = media_bytes
+                            .saturating_add(fs::metadata(&f).map(|m| m.len()).unwrap_or(0));
                         media.push((f, rel));
                     }
                 }
@@ -216,19 +326,38 @@ pub fn run_backup(cfg: &BackupConfig, out: &Path) -> JobResult<BackupOutcome> {
         let manifest = json!({
             "created_at": ls_time::local_now_iso_offset(),
             "source_data_dir": cfg.data_dir.to_string_lossy(),
-            "db_bytes": db_bytes.len(),
+            "db_bytes": db_bytes,
             "db_sha256": db_sha,
             "media_files": media.len(),
             "media_bytes": media_bytes,
             "integrity_check": integrity,
             "tool_version": TOOL_VERSION,
         });
-        // LS-044：先写 .tmp 完成后原子 rename，防止进程中途退出留下损坏 zip
-        let tmp_out = out.with_extension("zip.tmp");
-        let file = File::create(&tmp_out).map_err(|e| e.to_string())?;
+        let payload = actual.saturating_add(media_bytes);
+        let archive_cap = payload
+            .saturating_add(payload / 16)
+            .saturating_add(1024 * 1024)
+            .saturating_add(
+                media
+                    .iter()
+                    .map(|(_, rel)| 512 + (rel.len() as u64) * 2)
+                    .sum::<u64>(),
+            );
+        let archive_lease =
+            reserve_backup(budget, &cfg.data_dir, target, limit, 4096..=archive_cap)?;
+        let tmp_out = tempfile::Builder::new()
+            .prefix("backup-")
+            .suffix(".zip.tmp")
+            .tempfile_in(target)
+            .map_err(|e| e.to_string())?;
+        let file = CappedFile::new(
+            tmp_out.reopen().map_err(|e| e.to_string())?,
+            archive_lease.maximum(),
+        );
         let mut zip = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
+            .large_file(true)
             .unix_permissions(0o644);
         zip.start_file("manifest.json", opts)
             .map_err(|e| e.to_string())?;
@@ -240,22 +369,29 @@ pub fn run_backup(cfg: &BackupConfig, out: &Path) -> JobResult<BackupOutcome> {
         .map_err(|e| e.to_string())?;
         zip.start_file("labsentinel.db", opts)
             .map_err(|e| e.to_string())?;
-        zip.write_all(&db_bytes).map_err(|e| e.to_string())?;
+        {
+            let mut f = File::open(&snap).map_err(|e| e.to_string())?;
+            std::io::copy(&mut f, &mut zip).map_err(|e| e.to_string())?;
+        }
         for (path, rel) in &media {
             zip.start_file(format!("media/{rel}"), opts)
                 .map_err(|e| e.to_string())?;
             let mut f = File::open(path).map_err(|e| e.to_string())?;
             std::io::copy(&mut f, &mut zip).map_err(|e| e.to_string())?;
         }
-        zip.finish().map_err(|e| e.to_string())?;
-        if fs::rename(&tmp_out, out).is_err() {
-            let _ = fs::remove_file(out);
-            fs::rename(&tmp_out, out).map_err(|e| {
-                let _ = fs::remove_file(&tmp_out);
-                e.to_string()
-            })?;
+        drop(zip.finish().map_err(|e| e.to_string())?.into_file());
+        let zip_bytes = tmp_out
+            .as_file()
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .len();
+        tmp_out.as_file().sync_all().map_err(|e| e.to_string())?;
+        tmp_out
+            .persist_noclobber(out)
+            .map_err(|error| error.error.to_string())?;
+        if safe_within(out, &cfg.data_dir) {
+            archive_lease.commit(zip_bytes);
         }
-        let zip_bytes = fs::metadata(out).map(|m| m.len()).unwrap_or(0);
         Ok(BackupOutcome {
             path: out.to_string_lossy().to_string(),
             name: out
@@ -264,22 +400,39 @@ pub fn run_backup(cfg: &BackupConfig, out: &Path) -> JobResult<BackupOutcome> {
                 .unwrap_or_default(),
             zip_bytes,
             entries: 2 + media.len(),
-            db_bytes: db_bytes.len(),
+            db_bytes,
             media_files: media.len(),
             media_bytes,
             integrity_check: integrity,
         })
     })();
-    let _ = fs::remove_file(&snap);
     result
 }
 
 /// 自动备份入口：生成 auto-<时间戳>.zip，成功后按 keep 清理旧 auto 备份。
 pub fn run_auto_backup(cfg: &BackupConfig) -> JobResult<BackupOutcome> {
+    run_auto_backup_with_budget(
+        cfg,
+        &cfg.data_dir.join("labsentinel.db"),
+        &DiskBudget::default(),
+    )
+}
+
+pub(crate) fn run_auto_backup_with_budget(
+    cfg: &BackupConfig,
+    db: &Path,
+    budget: &DiskBudget,
+) -> JobResult<BackupOutcome> {
     let name = format!("auto-{}.zip", ls_time::local_now_compact());
-    let out = backup_dir(cfg).join(name);
-    let outcome = run_backup(cfg, &out)?;
-    prune(&auto_files(cfg), cfg.keep);
+    let dir = backup_dir(cfg);
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    if !safe_within(&dir, &cfg.data_dir) {
+        return Err("自动备份目录超出受管范围".into());
+    }
+    let out = dir.join(name);
+    let outcome = run_backup_with_budget(cfg, db, &out, budget)?;
+    prune(&auto_files(cfg), cfg.keep.max(1));
+    budget.invalidate_measurement();
     Ok(outcome)
 }
 
@@ -546,12 +699,69 @@ pub fn status_json(cfg: &BackupConfig, running: bool) -> serde_json::Value {
     })
 }
 
-/// 媒体目录候选（与 retention 同三目录）。
+/// 媒体目录候选。
 pub fn media_dirs(data_dir: &Path) -> Vec<PathBuf> {
     MEDIA_DIRS.iter().map(|d| data_dir.join(d)).collect()
 }
 
-/// 供测试/诊断：备份配置对应的 RetentionConfig（media 目录一致）。
-pub fn retention_view(cfg: &BackupConfig) -> RetentionConfig {
-    RetentionConfig::for_data_dir(&cfg.data_dir)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn sqlite_snapshot_is_exact_for_pinned_wal_read_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("source.sqlite");
+        let target = dir.path().join("snapshot.sqlite");
+        let writer = Connection::open(&source_path).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer
+            .execute_batch("CREATE TABLE sample(x BLOB); INSERT INTO sample VALUES(x'01');")
+            .unwrap();
+        let source =
+            Connection::open_with_flags(&source_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let snapshot = source.unchecked_transaction().unwrap();
+        let first: i64 = snapshot
+            .query_row("SELECT count(*) FROM sample", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(first, 1);
+        let page_size: i64 = snapshot
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        let pages: i64 = snapshot
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        writer
+            .execute("INSERT INTO sample VALUES(zeroblob(1048576))", [])
+            .unwrap();
+        let updated_pages: i64 = writer
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        assert!(updated_pages > pages);
+        snapshot_db(&snapshot, &target, page_size, pages).unwrap();
+        snapshot.commit().unwrap();
+        let length = fs::metadata(&target).unwrap().len();
+        assert_eq!(length, u64::try_from(page_size * pages).unwrap());
+        for name in [
+            "snapshot.sqlite-wal",
+            "snapshot.sqlite-shm",
+            "snapshot.sqlite-journal",
+        ] {
+            assert!(!dir.path().join(name).exists());
+        }
+        let saved = Connection::open(&target).unwrap();
+        assert_eq!(
+            saved
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        let rows: i64 = saved
+            .query_row("SELECT count(*) FROM sample", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        println!("pinned WAL snapshot {pages} pages / {length} bytes; newer source {updated_pages} pages");
+    }
 }

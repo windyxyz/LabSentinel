@@ -1,10 +1,11 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { api, connectEvents, TYPE_TEXT } from '../api'
-import { notifyEvent, ensurePermission, permissionState, notifyEnabled, setNotifyEnabled } from '../notify'
+import { api, TYPE_TEXT } from '../api'
+import { useAppState } from '../composables/useAppState'
+import { ensurePermission, permissionState, notifyEnabled, setNotifyEnabled } from '../notify'
 import AsyncState from '../components/AsyncState.vue'
 
-const wsState = ref('连接中')
+const { wsState, liveEvents: feed } = useAppState()
 // 任务115：桌面通知状态与开关
 const notifPerm = ref(permissionState())
 const notifOn = ref(notifyEnabled())
@@ -24,12 +25,13 @@ function toggleNotify() {
 const releaseUrl = 'https://github.com/windyxyz/LabSentinel/releases/latest'
 const sys = ref(null)
 const monitoring = computed(() => {
-  const counts = { total: 0, running: 0, starting: 0, stopped: 0, offline: 0 }
+  const counts = { total: 0, running: 0, starting: 0, stopped: 0, offline: 0, paused: 0 }
   const cameras = sys.value?.cameras
   if (!Array.isArray(cameras)) return null
   for (const camera of cameras) {
     if (!camera || typeof camera.id !== 'number' || camera.type === 'folder') continue
     counts.total++
+    if (camera.status === 'gpu_paused') { counts.paused++; continue }
     if (camera.offline_since && camera.status !== 'stopped') { counts.offline++; continue }
     switch (camera.status) {
       case 'running': counts.running++; break
@@ -42,22 +44,29 @@ const monitoring = computed(() => {
   }
   return counts
 })
-const feed = ref([])
+function openEvents() {
+  window.location.hash = '#/events'
+}
 const loading = ref(true)
 const error = ref('')
 const notice = ref('')
 let pollTimer = null
 let inFlight = null
-let maintainedAt = 0
-let closeEvents
+let storageAt = 0
 let mounted = false
-const maint = ref(null)
+const storage = ref(null)
+const lowDisk = computed(() => {
+  if (!storage.value) return false
+  const freeGb = (storage.value.free_bytes ?? Infinity) / 1e9
+  const quotaBytes = (storage.value.max_total_mb ?? 2048) * 1024 * 1024
+  return freeGb < 2 || (storage.value.used_bytes ?? 0) > quotaBytes * 0.9
+})
 
 async function refreshSystem() {
   error.value = ''
   try {
     const s = await api.system()
-    sys.value = s          // 轮询失败时保留旧值（notice 提示），成功才覆盖
+    sys.value = s
     notice.value = ''
   } catch (e) {
     if (sys.value) notice.value = '刷新失败，正在重试…（仍显示上一次数据）'
@@ -67,10 +76,10 @@ async function refreshSystem() {
   }
 }
 
-function refreshMaintenance() {
-  if (Date.now() - maintainedAt < 30000) return
-  maintainedAt = Date.now()
-  return api.maintenanceStatus().then((status) => { maint.value = status }).catch(() => {})
+function refreshStorage() {
+  if (Date.now() - storageAt < 30000) return
+  storageAt = Date.now()
+  return api.storageUsage().then((status) => { storage.value = status }).catch(() => {})
 }
 
 function scheduleRefresh() {
@@ -79,7 +88,7 @@ function scheduleRefresh() {
 }
 
 function reload() {
-  if (!inFlight) inFlight = Promise.all([refreshSystem(), refreshMaintenance()]).finally(() => {
+  if (!inFlight) inFlight = Promise.all([refreshSystem(), refreshStorage()]).finally(() => {
     inFlight = null
     scheduleRefresh()
   })
@@ -93,19 +102,11 @@ function syncVisibility() {
 
 onMounted(() => {
   mounted = true
-  closeEvents = connectEvents(
-    (ev) => {
-      feed.value = [ev, ...feed.value].slice(0, 100)
-      notifyEvent(ev)  // 任务115：页面隐藏且有权限时弹桌面通知（L2/L3，tag 去重）
-    },
-    (s) => (wsState.value = s),
-  )
   document.addEventListener('visibilitychange', syncVisibility)
   reload()
 })
 onBeforeUnmount(() => {
   mounted = false
-  closeEvents?.()
   clearTimeout(pollTimer)
   document.removeEventListener('visibilitychange', syncVisibility)
 })
@@ -119,13 +120,16 @@ onBeforeUnmount(() => {
         <template v-if="monitoring?.total">
           <div class="num">{{ monitoring.running }} / {{ monitoring.total }}<span class="muted stat-unit">路运行</span></div>
           <div class="muted stat-detail">
-            {{ monitoring.starting }} 路连接中 · {{ monitoring.offline }} 路离线 · {{ monitoring.stopped }} 路停止
+            {{ monitoring.starting }} 路连接中 · {{ monitoring.offline }} 路离线 · {{ monitoring.stopped }} 路停止<template v-if="monitoring.paused"> · <span class="st-err">{{ monitoring.paused }} 路 GPU 暂停</span></template>
           </div>
         </template>
         <p v-else class="muted stat-detail">{{ monitoring ? '尚未添加摄像头' : '暂时无法读取摄像头状态' }}</p>
-        <a :href="monitoring?.offline ? '#/sources/cams?status=offline' : '#/sources/cams'" class="stat-link">
-          {{ monitoring?.total === 0 ? '添加摄像头' : monitoring?.offline ? '查看离线摄像头' : '查看摄像头' }}
-        </a>
+        <div class="stat-links">
+          <a :href="monitoring?.offline ? '#/sources/cams?status=offline' : monitoring?.paused ? '#/sources/cams?status=gpu_paused' : '#/sources/cams'" class="stat-link">
+            {{ monitoring?.total === 0 ? '添加摄像头' : monitoring?.offline ? '查看离线摄像头' : monitoring?.paused ? '查看 GPU 暂停源' : '查看摄像头' }}
+          </a>
+          <a v-if="monitoring?.paused" href="#/settings/detect" class="stat-link">处理 GPU 暂停</a>
+        </div>
       </div>
       <div class="card"><div class="muted">今日事件</div><div class="num">{{ Object.values(sys.today_counts || {}).reduce((a, b) => a + b, 0) }}</div></div>
       <div class="card">
@@ -150,13 +154,14 @@ onBeforeUnmount(() => {
             {{ notifOn ? '已开启' : '已暂停' }}</label>
         </div>
       </div>
-      <div v-if="maint" class="card" :style="maint.low_disk ? 'border-color:#dc2626; background:rgba(220,38,38,.08)' : undefined"
-           :title="maint.forecast_days != null ? `按当前增速约 ${maint.forecast_days} 天后磁盘吃紧（估算值）` : '数据目录所在磁盘'">
-        <div class="muted">磁盘{{ maint.low_disk ? ' ⚠ 磁盘不足，将触发紧急清理' : '' }}</div>
-        <div class="num" :style="maint.low_disk ? { color: '#dc2626' } : undefined">
-          {{ maint.disk_free_gb?.toFixed(1) ?? '-' }} / {{ maint.disk_total_gb?.toFixed(1) ?? '-' }}GB</div>
-        <div v-if="maint.forecast_days != null && !maint.low_disk" class="muted" style="font-size:11px">
-          按当前增速约 {{ maint.forecast_days }} 天（估算）</div>
+      <div v-if="storage" class="card" :style="lowDisk ? 'border-color:var(--sys-critical); background:var(--sys-critical-bg)' : undefined">
+        <div class="muted">存储占用{{ lowDisk ? ' ⚠ 接近上限' : '' }}</div>
+        <div class="num" :style="lowDisk ? { color: 'var(--sys-critical)', fontSize: '18px' } : { fontSize: '18px' }">
+          {{ ((storage.used_bytes || 0) / (1024 * 1024)).toFixed(0) }} / {{ storage.max_total_mb ?? 2048 }} MB</div>
+        <div class="muted" style="font-size:11px">
+          磁盘剩余 {{ storage.free_bytes != null ? (storage.free_bytes / 1e9).toFixed(1) : '-' }} GB ·
+          <a href="#/settings/storage" class="stat-link" style="margin-top:0">管理</a>
+        </div>
       </div>
     </div>
   </AsyncState>
@@ -165,7 +170,8 @@ onBeforeUnmount(() => {
     <h3 style="margin-bottom:10px">实时事件</h3>
     <table v-if="feed.length">
       <tbody>
-        <tr v-for="(e, i) in feed" :key="e.id ?? i" :class="{ 'new-item': i === 0 }">
+        <tr v-for="(e, i) in feed" :key="e.id ?? i" :class="{ 'new-item': i === 0 }"
+            style="cursor:pointer" @click="openEvents">
           <td>{{ e.ts }}</td>
           <td>摄像头#{{ e.camera_id }}</td>
           <td>{{ TYPE_TEXT[e.type] || e.type }}</td>
@@ -186,6 +192,7 @@ onBeforeUnmount(() => {
 .monitor-card { flex: 1.6 1 210px; }
 .stat-unit { font-size: 13px; font-weight: 400; margin-left: 5px; }
 .stat-detail { font-size: 12px; margin-top: 4px; }
+.stat-links { display: flex; flex-wrap: wrap; gap: 10px; }
 .stat-link { display: inline-block; margin-top: 6px; color: var(--accent-strong); }
 .card .version { font-size: 20px; }
 .panel { overflow-x: auto; }

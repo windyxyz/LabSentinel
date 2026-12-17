@@ -44,6 +44,12 @@ pub fn weekday_iso(dt: DateTime) -> u8 {
     dt.weekday().to_monday_one_offset() as u8
 }
 
+/// UNIX 秒时间戳转当前本地时区 `YYYY-MM-DDTHH:MM:SS`（彻底消除 UTC 8 小时撕裂）。
+pub fn local_iso_from_unix(secs: i64) -> String {
+    let ts = Timestamp::from_second(secs).unwrap_or_else(|_| Timestamp::now());
+    format_iso(ts.to_zoned(jiff::tz::TimeZone::system()).datetime())
+}
+
 /// 当前本地 ISO 秒时间戳 `YYYY-MM-DDTHH:MM:SS`。
 pub fn local_now_iso() -> String {
     format_iso(local_now_civil())

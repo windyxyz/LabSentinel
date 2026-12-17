@@ -3,7 +3,7 @@
 产物包：labsentinel-server.exe + VERSION + LabSentinel.bat + web/dist + models/
 （yolo11n + PPE）+ tools/ffmpeg + tools/onnxruntime + go2rtc + 许可/说明。
 不含嵌入式 CPython runtime → 单二进制 + 资源，双击启动即用，无需 Python/Node。
-Python 源码在过渡期内保留于 server/（legacy，退役后移除）；训练工具链 tools/ 长期保留。
+Python 产品服务端已退役；训练与评测工具链 tools/ 长期保留。
 
 用法: python scripts/build_rust.py [--zip]
 
@@ -23,12 +23,22 @@ import zipfile
 from datetime import date
 from pathlib import Path
 
-from prepare_rust_assets import GO2RTC, MODELS, PORTABLE_MODEL_ASSETS, valid_model_asset, valid_go2rtc
+from prepare_rust_assets import (
+    GO2RTC,
+    MODELS,
+    PORTABLE_MODEL_ASSETS,
+    allowed_ort_dll_specs,
+    forbidden_ort_dlls,
+    valid_go2rtc,
+    valid_model_asset,
+    valid_ort_dll,
+)
 from vulkan_assets import read_bundle as read_vulkan_bundle
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE_RS = ROOT / "engine-rs"
 DIST = ROOT / "Resources" / "dist" / "rust" / "labsentinel-server"
+DEFAULT_VULKAN_BUNDLE = ROOT / "scripts" / "assets" / "ncnn-windows-x64.zip"
 CARGO = Path(os.environ.get("CARGO", str(Path.home() / ".cargo/bin/cargo.exe")))
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", str(ENGINE_RS / "target")))
 VERSION = (ROOT / "VERSION").read_text("ascii").strip()
@@ -73,10 +83,12 @@ def build_binary(vulkan_cv: bool = False) -> Path:
     return exe
 
 
-def assemble(strict: bool = False, vulkan_probe: Path | None = None) -> None:
-    if vulkan_probe and (sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}):
+def assemble(strict: bool = False, vulkan_probe: Path | None = None, no_vulkan: bool = False) -> None:
+    is_win_x64 = sys.platform == "win32" and platform.machine().lower() in {"amd64", "x86_64"}
+    if vulkan_probe and not is_win_x64:
         raise SystemExit("[失败] Vulkan 探针包当前仅支持 Windows x64")
-    vulkan = read_vulkan_bundle(vulkan_probe, MODELS) if vulkan_probe else None
+    vulkan_bundle = None if no_vulkan else (vulkan_probe or (DEFAULT_VULKAN_BUNDLE if is_win_x64 else None))
+    vulkan = read_vulkan_bundle(vulkan_bundle, MODELS) if vulkan_bundle else None
     invalid_models = {name for name in PORTABLE_MODEL_ASSETS if not valid_model_asset(MODELS / name)}
     if (strict or vulkan is not None) and invalid_models:
         names = ", ".join(sorted(invalid_models))
@@ -121,15 +133,24 @@ def assemble(strict: bool = False, vulkan_probe: Path | None = None) -> None:
         missing.append("tools/ffmpeg/ffmpeg.exe（scripts/prepare_rust_assets.py）")
         print(f"[警告] 缺少 {ff_src}/ffmpeg.exe（RTSP/视频源将不可用）")
     ort_src = ROOT / "tools" / "onnxruntime"
-    if ort_src.is_dir() and (ort_src / "onnxruntime.dll").is_file():
-        # LS-045：仅复制到 exe 同目录（Windows DLL 搜索优先应用目录，LabSentinel.bat
-        # 与 ls-infer 均优先读同目录 onnxruntime.dll），避免在 tools/onnxruntime 重复
-        # 存一份导致安装包虚增 ~18MB。
-        for dll in ort_src.glob("*.dll"):
-            shutil.copy2(dll, DIST / dll.name)
-    else:
-        missing.append("tools/onnxruntime/onnxruntime.dll（运行 scripts/prepare_rust_assets.py）")
-        print(f"[警告] 缺少 {ort_src}/onnxruntime.dll（推理将无法加载）")
+    forbidden = forbidden_ort_dlls()
+    if ort_src.is_dir():
+        for extra in sorted(ort_src.glob("*.dll")):
+            if extra.name.lower() in forbidden:
+                print(f"[防御] 已排除禁止随包的调试/未锁定 DLL：{extra.name}")
+    for dll_name, dll_spec in allowed_ort_dll_specs().items():
+        dll_path = ort_src / dll_name
+        if valid_ort_dll(dll_path, dll_spec):
+            # LS-045 / LS-012：仅复制经 assets.lock.json 哈希锁定的 ORT/DirectML DLL
+            # 到 exe 同目录，严禁引入 DirectML.Debug.dll 或任意未锁定 DLL。
+            shutil.copy2(dll_path, DIST / dll_name)
+        else:
+            missing.append(f"tools/onnxruntime/{dll_name}（缺失或校验失败，运行 scripts/prepare_rust_assets.py）")
+            print(f"[警告] 缺少或校验失败 {dll_path}（推理将无法加载）")
+    # 二次兜底校验：确认 staging 中不存在任何禁止携带的调试/未锁定 DLL
+    leaked = [p.name for p in DIST.rglob("*.dll") if p.name.lower() in forbidden]
+    if leaked:
+        raise SystemExit(f"[失败] staging 检测到禁止携带的 DLL：{', '.join(sorted(leaked))}")
     if valid_go2rtc(GO2RTC):
         (DIST / "tools").mkdir(exist_ok=True)
         shutil.copy2(GO2RTC, DIST / "tools" / "go2rtc.exe")
@@ -174,7 +195,8 @@ def assemble(strict: bool = False, vulkan_probe: Path | None = None) -> None:
         "\n可选环境变量：LS_PORT（默认 8000）/ LS_ADMIN_TOKEN / LS_HOST（局域网必须配令牌）\n"
         "  LS_MODEL_PATH=models/yolo11n.onnx  LS_PPE_MODEL=models/yolo11n_ppe.onnx\n"
         "  LS_FFMPEG / LS_FFPROBE 覆盖外部二进制路径（默认 tools/ffmpeg/）\n"
-        "\n包内：web/（前端）models/（检测模型）tools/ffmpeg（取流）tools/onnxruntime（推理）\n"
+        "\n包内：web/（前端）models/（检测模型）tools/ffmpeg（取流）\n"
+        "      onnxruntime.dll（ORT/DirectML 推理）vulkan/（锁定 Vulkan/ncnn 运行时）\n"
         "      tools/go2rtc.exe（RTSP 实时画面）\n", encoding="utf-8")
     (DIST / ".env.example").write_text(
         "# LabSentinel 最小配置（重命名 .env 生效；全部可省略）\n"
@@ -191,9 +213,8 @@ def assemble(strict: bool = False, vulkan_probe: Path | None = None) -> None:
 
 
 def zip_it(output_dir: Path | None = None) -> Path:
-    variant = "vulkan-probe" if (DIST / "vulkan").is_dir() else "rust"
     output_dir = output_dir if output_dir is not None else ROOT / "Resources" / "dist"
-    out = output_dir / f"labsentinel-{variant}-{VERSION}-{date.today():%Y%m%d}.zip"
+    out = output_dir / f"labsentinel-rust-{VERSION}-{date.today():%Y%m%d}.zip"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for f in DIST.rglob("*"):
             if f.is_file():
@@ -206,11 +227,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--zip", action="store_true")
-    parser.add_argument("--vulkan-probe", type=Path, help="use the pinned Vulkan probe bundle in a separate staging directory")
+    parser.add_argument("--vulkan-probe", type=Path, help="override the pinned Vulkan bundle path inside the unified staging directory")
+    parser.add_argument("--no-vulkan", action="store_true", help="skip bundling the pinned Windows x64 Vulkan/ncnn runtime")
     options = parser.parse_args()
-    if options.vulkan_probe:
-        DIST = DIST.with_name("labsentinel-vulkan-probe")
-    assemble(strict=options.strict, vulkan_probe=options.vulkan_probe)
+    assemble(strict=options.strict, vulkan_probe=options.vulkan_probe, no_vulkan=options.no_vulkan)
     if options.zip:
         zip_it()
     print("[L4 构建] 完成")

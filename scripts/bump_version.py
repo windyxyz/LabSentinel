@@ -1,7 +1,8 @@
 """T-401 / LS-045：版本同步脚本——仓库根 VERSION 为唯一来源，同步更新
-web/package.json、engine-rs/Cargo.toml 与 deploy/windows/installer.iss。
+web/package.json、engine-rs/Cargo.toml、deploy/windows/installer.iss 与 docs/openapi.json。
 
-用法：python scripts/bump_version.py 0.5.0
+用法：python scripts/bump_version.py 1.0.0
+注意：修改 Cargo.toml 后，提交前须同步刷新并提交 engine-rs/Cargo.lock。
 """
 import json
 import re
@@ -50,7 +51,14 @@ def main() -> int:
         if n2:
             iss.write_text(itext2, encoding="utf-8-sig")
 
-    print(f"[OK] VERSION={ver}；web/package.json、engine-rs/Cargo.toml、installer.iss 已同步")
+    openapi = ROOT / "docs" / "openapi.json"
+    if openapi.is_file():
+        spec = json.loads(openapi.read_text(encoding="utf-8"))
+        if isinstance(spec.get("info"), dict):
+            spec["info"]["version"] = ver
+            openapi.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    print(f"[OK] VERSION={ver}；web/package.json、engine-rs/Cargo.toml、installer.iss、docs/openapi.json 已同步（记得同步刷新 engine-rs/Cargo.lock）")
     return 0
 
 

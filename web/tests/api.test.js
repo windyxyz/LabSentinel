@@ -1,7 +1,6 @@
 // 任务133：api.js 契约测试（mock fetch，零网络）。
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api, adminToken, mediaUrl, connectEvents } from '../src/api'
-import { flushPromises } from '@vue/test-utils'
+import { api, mediaUrl, connectEvents } from '../src/api'
 
 function mockFetch(status, body) {
   const fn = vi.fn().mockResolvedValue({
@@ -15,29 +14,15 @@ function mockFetch(status, body) {
 
 afterEach(() => {
   vi.unstubAllGlobals()
-  adminToken.set('')
 })
 
-describe('adminToken / mediaUrl', () => {
-  it('token 存取（空值清除）', () => {
-    adminToken.set('abc')
-    expect(adminToken.get()).toBe('abc')
-    adminToken.set('')
-    expect(adminToken.get()).toBe('')
-  })
-
-  it('mediaUrl：令牌只经请求头发送，签名保留原查询参数', async () => {
+describe('mediaUrl 安全防御', () => {
+  it('直接返回合法路径并对空值安全返回空串', () => {
     expect(mediaUrl('/api/events/1/snapshot')).toBe('/api/events/1/snapshot')
-    const exp = Math.floor(Date.now() / 1000) + 300
-    const fetch = mockFetch(200, { exp, sig: 'sha256=test' })
-    adminToken.set('t 1')
-    expect(mediaUrl('/api/events/1/snapshot')).toBe('')
-    expect(mediaUrl('/api/cameras/1/snapshot?x=1')).toBe('')
-    await flushPromises()
-    expect(fetch.mock.calls[0][1].headers['X-Admin-Token']).toBe('t 1')
-    expect(mediaUrl('/api/events/1/snapshot')).toBe(`/api/events/1/snapshot?exp=${exp}&sig=sha256=test`)
-    expect(mediaUrl('/api/cameras/1/snapshot?x=1'))
-      .toBe(`/api/cameras/1/snapshot?x=1&exp=${exp}&sig=sha256=test`)
+    expect(mediaUrl('/api/cameras/1/snapshot?x=1')).toBe('/api/cameras/1/snapshot?x=1')
+    expect(mediaUrl('')).toBe('')
+    expect(mediaUrl(null)).toBe('')
+    expect(mediaUrl(undefined)).toBe('')
   })
 })
 
@@ -52,29 +37,35 @@ describe('req 错误契约', () => {
     await expect(api.statsQuality({})).rejects.toThrow('days must be 1-365')
   })
 
-  it('401 追加令牌引导文案', async () => {
+  it('401 派发 ls-remote-changed 事件', async () => {
+    const fired = vi.fn()
+    window.addEventListener('ls-remote-changed', fired)
     mockFetch(401, { detail: 'nope' })
-    await expect(api.pluginsList()).rejects.toThrow('需要管理令牌')
+    try {
+      await expect(api.system()).rejects.toThrow('nope')
+      expect(fired).toHaveBeenCalledTimes(1)
+    } finally {
+      window.removeEventListener('ls-remote-changed', fired)
+    }
   })
 
-  it('有令牌时带 X-Admin-Token 头；写请求带 JSON Content-Type', async () => {
-    adminToken.set('sec')
+  it('写请求带 same-origin 凭证与 JSON Content-Type', async () => {
     const fn = mockFetch(200, {})
     await api.addCamera({ name: 'x' })
     const [url, init] = fn.mock.calls[0]
     expect(url).toBe('/api/cameras')
-    expect(init.headers['X-Admin-Token']).toBe('sec')
+    expect(init.credentials).toBe('same-origin')
     expect(init.headers['Content-Type']).toBe('application/json')
     expect(init.body).toBe(JSON.stringify({ name: 'x' }))
   })
 })
 
-describe('URL 拼装（新增方法抽检）', () => {
+describe('URL 拼装（现行方法抽检）', () => {
   it.each([
     ['usbDevices', [], '/api/cameras/usb-devices'],
     ['usbDevices', [true], '/api/cameras/usb-devices?refresh=1'],
-    ['cameraGroups', [], '/api/camera-groups'],
-    ['pluginsList', [], '/api/plugins'],
+    ['discoverySubnets', [], '/api/discovery/subnets'],
+    ['remoteConfig', [], '/api/remote/config'],
   ])('%s', async (method, args, url) => {
     const fn = mockFetch(200, {})
     await api[method](...args)
@@ -82,9 +73,9 @@ describe('URL 拼装（新增方法抽检）', () => {
   })
 
   it.each([
-    ['pluginAction', ['p1', 'enable'], '/api/plugins/p1/enable'],
-    ['pluginAction', ['p2', 'stop'], '/api/plugins/p2/stop'],
     ['setCameraGroup', [3, 'g'], '/api/cameras/3/group'],
+    ['rotateRemoteToken', [], '/api/remote/rotate'],
+    ['runtimeRetryGpu', [], '/api/detect/runtime/retry-gpu'],
   ])('%s POST/PUT 语义', async (method, args, url) => {
     const fn = mockFetch(200, {})
     await api[method](...args)
@@ -92,16 +83,9 @@ describe('URL 拼装（新增方法抽检）', () => {
     expect(got).toBe(url)
     expect(['POST', 'PUT']).toContain(init.method)
   })
-
-  it('pluginLogs tail 参数', async () => {
-    const fn = mockFetch(200, { logs: '' })
-    await api.pluginLogs('p1', 50)
-    expect(fn.mock.calls[0][0]).toBe('/api/plugins/p1/logs?tail=50')
-  })
 })
 
-// T-106/T-201：WS 令牌走子协议（不进 URL），启用令牌后实时事件不失效
-describe('connectEvents WS 子协议', () => {
+describe('connectEvents WS 契约', () => {
   const makeWs = () => {
     const spy = vi.fn()
     class FakeWS {
@@ -111,22 +95,19 @@ describe('connectEvents WS 子协议', () => {
     return spy
   }
 
-  it('无令牌时不传 protocols', () => {
+  it('按同源 ws/wss 拼装 /ws/events?since=latest（不带子协议令牌）', () => {
     const wsSpy = makeWs()
     vi.stubGlobal('location', { protocol: 'http:', href: 'http://127.0.0.1:8000/' })
     const stop = connectEvents(() => {}, () => {})
     expect(wsSpy.mock.calls[0][0]).toBe('ws://127.0.0.1:8000/ws/events?since=latest')
     expect(wsSpy.mock.calls[0][1]).toBeUndefined()
     stop()
-  })
 
-  it('有令牌时用 labsentinel + bearer.<token> 子协议', () => {
-    const wsSpy = makeWs()
+    const wsSpy2 = makeWs()
     vi.stubGlobal('location', { protocol: 'https:', href: 'https://ls.example/' })
-    adminToken.set('s3cret')
-    const stop = connectEvents(() => {}, () => {})
-    expect(wsSpy.mock.calls[0][0]).toBe('wss://ls.example/ws/events?since=latest')
-    expect(wsSpy.mock.calls[0][1]).toEqual(['labsentinel', 'bearer.s3cret'])
-    stop()
+    const stop2 = connectEvents(() => {}, () => {})
+    expect(wsSpy2.mock.calls[0][0]).toBe('wss://ls.example/ws/events?since=latest')
+    expect(wsSpy2.mock.calls[0][1]).toBeUndefined()
+    stop2()
   })
 })

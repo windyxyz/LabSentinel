@@ -25,11 +25,14 @@ impl Default for ClaheConfig {
     }
 }
 
-/// 对 BGR ROI 做 CLAHE 增强（就地返回新 Vec，尺寸不变）。
-pub fn clahe_bgr(bgr: &[u8], w: u32, h: u32, cfg: ClaheConfig) -> Vec<u8> {
+/// 对 BGR ROI 就地做 CLAHE 增强，不改变尺寸或尾部填充。
+pub fn clahe_bgr_in_place(bgr: &mut [u8], w: u32, h: u32, cfg: ClaheConfig) {
     let (w, h) = (w as usize, h as usize);
-    if w == 0 || h == 0 || bgr.len() < w * h * 3 {
-        return bgr.to_vec();
+    let Some(bytes) = w.checked_mul(h).and_then(|count| count.checked_mul(3)) else {
+        return;
+    };
+    if bytes == 0 || bgr.len() < bytes {
+        return;
     }
     let tx = cfg.tiles_x.clamp(1, 32);
     let ty = cfg.tiles_y.clamp(1, 32);
@@ -105,7 +108,7 @@ pub fn clahe_bgr(bgr: &[u8], w: u32, h: u32, cfg: ClaheConfig) -> Vec<u8> {
         }
     }
     // 2) 双线性插值取块映射
-    let mut out = vec![0u8; w * h * 3];
+    // 灰度和映射均已完成，以下每个通道只读自己的原值。
     for y in 0..h {
         // 块坐标（以块中心为参考）
         let fy = (y as f32 + 0.5) * ty as f32 / h as f32 - 0.5;
@@ -129,11 +132,10 @@ pub fn clahe_bgr(bgr: &[u8], w: u32, h: u32, cfg: ClaheConfig) -> Vec<u8> {
             let gain = target / src;
             for c in 0..3 {
                 let i = (y * w + x) * 3 + c;
-                out[i] = ((bgr[i] as f32) * gain).round().clamp(0.0, 255.0) as u8;
+                bgr[i] = ((bgr[i] as f32) * gain).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
-    out
 }
 
 /// 判断 ROI 是否接近灰度图（逐像素 B/G/R 通道平均离散度很小）——用于自动启用 CLAHE。
@@ -176,7 +178,8 @@ mod tests {
     fn output_shape_and_range_valid() {
         let (w, h) = (64u32, 48u32);
         let src = gray_frame(w, h, 60, 160);
-        let out = clahe_bgr(&src, w, h, ClaheConfig::default());
+        let mut out = src.clone();
+        clahe_bgr_in_place(&mut out, w, h, ClaheConfig::default());
         assert_eq!(out.len(), src.len());
         // 全像素在合法范围（u8 天然满足，检查不 panic 且有变化）
         assert!(out.iter().any(|&v| v != src[0]));
@@ -186,7 +189,8 @@ mod tests {
     fn low_contrast_gets_expanded() {
         let (w, h) = (64u32, 64u32);
         let src = gray_frame(w, h, 100, 110); // 对比度极低
-        let out = clahe_bgr(&src, w, h, ClaheConfig::default());
+        let mut out = src.clone();
+        clahe_bgr_in_place(&mut out, w, h, ClaheConfig::default());
         let max_in = 110u8;
         let min_in = 100u8;
         let max_out = out.iter().copied().max().unwrap();
@@ -204,7 +208,9 @@ mod tests {
     #[test]
     fn degenerate_input_passthrough() {
         let empty: Vec<u8> = Vec::new();
-        assert_eq!(clahe_bgr(&empty, 0, 0, ClaheConfig::default()), empty);
+        let mut out = empty.clone();
+        clahe_bgr_in_place(&mut out, 0, 0, ClaheConfig::default());
+        assert_eq!(out, empty);
     }
 
     #[test]

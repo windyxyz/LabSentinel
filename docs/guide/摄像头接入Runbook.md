@@ -42,7 +42,8 @@ tools\ffmpeg\ffprobe.exe -v error -rtsp_transport tcp -show_entries stream=codec
 
 - `codec_name=h264` ✅ 直接可用；`h265/hevc` ⚠️ 实时画面需 go2rtc 转码（CPU 代价高），
   分析不受影响——优先在摄像头后台把子码流改 H.264；
-- **分析用子码流**（720p/15fps 足够，模型输入 640px）：主码流留给本地录像；
+- 事件短片保留分析源的编码。若需要在浏览器里直接回放，优先选择 H.264 分析子码流；浏览器不支持 H.265 时仍可看事件截图或下载原录像。不为兼容浏览器常态保存第二份。
+- **分析用子码流**（720p/15fps 足够，模型输入 640px）：现场硬盘录像机可继续用主码流；LabSentinel 按分析源保存触发片段；
 - 常见 RTSP 地址模板见 [部署指南](部署指南.md) §（海康 `Channels/102`、大华 `subtype=1`、宇视 `video1`）。
 
 **1c. 一键预检**（服务已起时，替代 ffprobe）：
@@ -62,7 +63,7 @@ python tools\camera_soak.py --preflight --base-url http://127.0.0.1:8000 --camer
 4. 预期结果：列表出现新行；点「启动」后状态 `running`、fps 与子码流标称一致、
    「实时画面」出图；
 - 失败先查：状态列红字 `last_error`（401=账号、404/超时=路径、`cannot open`=编码不支持）
-  → 完整字段看 `GET /api/cameras/{id}/status`（[口径](../dev/api-reference.md) §8.3）。
+  → 完整字段看 `GET /api/cameras/{id}/status`（[口径](../openapi.json)）。
 
 ## 3. 画安全区与规则
 
@@ -75,7 +76,7 @@ python tools\camera_soak.py --preflight --base-url http://127.0.0.1:8000 --camer
 3. 每条规则配：`level`（1 提示/2 警告/3 严重）、`cooldown`（同区同 track 冷却秒数，建议 ≥30）、
    `time_start/time_end`（只在实验室使用时段启用，夜间红外会放大误报）；
 4. 多路同布局：用摄像头复制接口一键带过区域+规则（`POST /api/cameras/{id}/copy`，
-   见 [35-api-reference](../dev/api-reference.md)）；
+   见 [OpenAPI](../openapi.json)）；
 5. 预期：启动后走一圈，Events 页出现 enter/enter_no_ppe 事件、截图与时间正确。
 
 ## 4. 告警验证（先自测后真实）
@@ -133,7 +134,7 @@ python tools\camera_soak.py --all --duration 24h --interval 30
 
 - 停单路：「摄像头」页点「停止」（守护不拉已手动停止的摄像头）；
 - 恢复旧配置：配置导出/导入（`POST /api/config/import`，merge/replace 双模式，
-  [35-api-reference](../dev/api-reference.md) §10）；导入前先 `GET /api/config/export` 留底；
+  [35-api-reference](../openapi.json)）；导入前先 `GET /api/config/export` 留底；
 - 数据备份：`POST /api/backups/run`（SQLite 一致快照，别直接拷 .db）；
 - 卸载服务：网页「设置 → 服务控制」停止 → 删除解压目录（数据目录按需保留）；
   全流程见 [安装与卸载](安装与卸载.md)。

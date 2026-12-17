@@ -14,9 +14,10 @@ const options = {
 const groupNames = {
   logs: '运行日志', thumbs: '缩略图缓存', snapshots: '截图与事件证据', videos: '视频证据',
   dataset_pool: '标注池', annotation_pool: '旧标注池', backups: '备份', database: '数据库',
-  vulkan_cache: 'Vulkan 编译缓存',
+  vulkan_cache: 'Vulkan 编译缓存', ort_cache: 'ORT 优化图缓存', ort_graph_cache: 'ORT 优化图缓存',
 }
 const usage = ref(null)
+const quotaMb = ref(2048)
 const category = ref('cache')
 const days = ref(options.cache.days)
 const preview = ref(null)
@@ -48,7 +49,23 @@ async function run(action) {
   catch (err) { error.value = err.message || String(err) }
   finally { busy.value = false }
 }
-async function refresh() { usage.value = await api.storageUsage() }
+async function refresh() {
+  usage.value = await api.storageUsage()
+  if (Number.isFinite(Number(usage.value?.max_total_mb))) {
+    quotaMb.value = Number(usage.value.max_total_mb)
+  }
+}
+function saveQuota() {
+  return run(async () => {
+    const mb = Math.round(Number(quotaMb.value))
+    if (!Number.isFinite(mb) || mb < 256 || mb > 524288) {
+      throw new Error('磁盘总配额须在 256 MB 至 524288 MB 之间')
+    }
+    await api.storagePolicy({ max_total_mb: mb })
+    await refresh()
+    message.value = `配额已设为 ${mb} MiB。媒体、样本和 ZIP 导出写入前检查配额，并为数据库预留空间。`
+  })
+}
 function selection() { return { category: category.value, days: days.value } }
 function scan() {
   preview.value = null
@@ -73,7 +90,7 @@ function savePolicy(enable) {
   return run(async () => {
     const updated = rules.value.filter(rule => rule.category !== category.value)
     if (enable) updated.push(selection())
-    await api.storagePolicy(updated)
+    await api.storagePolicy({ policy: updated })
     await refresh()
     message.value = enable ? '已保存自动清理规则。' : '已关闭该类自动清理。'
   })
@@ -94,10 +111,23 @@ onMounted(() => run(async () => {
 
 <template>
   <h3>存储管理</h3>
-  <div class="row">
-    <strong>可用 {{ bytes(usage?.free_bytes) }}</strong>
-    <span class="muted">总容量 {{ bytes(usage?.total_bytes) }}</span>
+  <div class="row" style="flex-wrap:wrap; align-items:center; gap:10px">
+    <strong>已用 {{ bytes(usage?.used_bytes) }} / 配额 {{ usage?.max_total_mb ?? 2048 }} MiB</strong>
+    <span class="muted">磁盘剩余 {{ bytes(usage?.free_bytes) }} / {{ bytes(usage?.total_bytes) }}</span>
     <button class="ghost" :disabled="busy" @click="run(refresh)">刷新占用</button>
+  </div>
+  <p v-if="usage?.evidence_writes_denied > 0" role="status">
+    本次运行有 {{ usage.evidence_writes_denied }} 次媒体、样本或导出写入被拒绝。
+    {{ usage.last_evidence_denial === 'storage_quota' ? '最近一次：超过存储配额。'
+      : usage.last_evidence_denial === 'storage_space' ? '最近一次：磁盘剩余空间不足。'
+      : usage.last_evidence_denial === 'storage_clip_limit' ? '最近一次：转码片段超出可用空间或单片限额。'
+      : '最近一次：无法确认可用磁盘空间。' }}
+  </p>
+  <div class="row storage-controls" style="margin-top:8px">
+    <label>数据目录配额（MiB，媒体、样本和导出写入前检查）
+      <input v-model.number="quotaMb" type="number" min="256" max="524288" step="256" :disabled="busy" />
+    </label>
+    <button class="ghost" :disabled="busy" @click="saveQuota">保存配额上限</button>
   </div>
   <table v-if="groups.length">
     <thead><tr><th>数据</th><th>文件数</th><th>占用空间</th></tr></thead>

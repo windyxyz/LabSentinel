@@ -97,6 +97,8 @@ function paint() {
   ctx.clearRect(0, 0, w, h)
   ctx.lineWidth = 3
   for (const rule of rules.value.reference_lines) {
+    if (!Array.isArray(rule?.points) || rule.points.length < 2 ||
+        !Array.isArray(rule.points[0]) || !Array.isArray(rule.points[1])) continue
     const [[x1, y1], [x2, y2]] = rule.points
     ctx.strokeStyle = '#fbbf24'
     ctx.beginPath()
@@ -110,6 +112,7 @@ function paint() {
   }
   ctx.strokeStyle = '#38bdf8'
   for (const rule of rules.value.fixed_checks) {
+    if (!Array.isArray(rule?.roi) || rule.roi.length !== 4) continue
     const [x1, y1, x2, y2] = rule.roi
     ctx.strokeRect(x1 * w, y1 * h, (x2 - x1) * w, (y2 - y1) * h)
   }
@@ -197,11 +200,11 @@ async function save() {
 summary { cursor: pointer; font-weight: 600; }
 .lab-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-block: 10px; }
 .lab-controls label { display: inline-flex; align-items: center; gap: 6px; }
-.lab-entry { padding-top: 8px; border-top: 1px solid var(--border); }
+.lab-entry { padding-top: 8px; border-top: 1px solid var(--divider); }
 .lab-stage { position: relative; max-width: 640px; }
 .lab-stage img { display: block; width: 100%; height: auto; }
 .lab-stage.drawing { cursor: crosshair; }
 canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-fieldset { margin: 8px 0 12px; border: 1px solid var(--border); border-radius: 6px; }
+fieldset { margin: 8px 0 12px; border: 1px solid var(--stroke-default); border-radius: 6px; }
 input[type='number'] { width: 90px; }
 </style>

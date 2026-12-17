@@ -7,47 +7,16 @@
 //! - `PUT /api/models/active`：检测模型切换（写入 app_settings，重启相机生效）
 //!   ——模型模块化的 UI 可选面（本地清单来自 /api/models/local）。
 
-use axum::extract::{Multipart, State};
-use axum::http::StatusCode;
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::middleware::ct_eq;
 use crate::state::Shared;
 use crate::util::{detail_err, with_store};
 
-fn admin_guard(st: &Shared, headers: &axum::http::HeaderMap) -> Option<Response> {
-    // auth-off 放行；否则要求管理令牌（目录浏览/模型切换均为管理面）
-    if st.admin_token.is_empty() {
-        return None;
-    }
-    let provided = headers
-        .get("x-admin-token")
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| {
-            headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok().and_then(|s| s.strip_prefix("Bearer ")))
-        })
-        .unwrap_or("");
-    if ct_eq(provided, &st.admin_token) {
-        None
-    } else {
-        Some(detail_err(axum::http::StatusCode::UNAUTHORIZED, "需要管理令牌").into_response())
-    }
-}
-
 /// GET /api/fs/list?path=<目录>——目录浏览（前端目录选择器数据源）。
-/// path 为空时返回盘符列表。条目：{name, path, is_dir}。不可读目录跳过。
-pub(crate) async fn fs_list(
-    State(st): State<Shared>,
-    axum::extract::RawQuery(q): axum::extract::RawQuery,
-    headers: axum::http::HeaderMap,
-) -> Response {
-    if let Some(resp) = admin_guard(&st, &headers) {
-        return resp;
-    }
+pub(crate) async fn fs_list(axum::extract::RawQuery(q): axum::extract::RawQuery) -> Response {
     let q = q.unwrap_or_default();
     let path = q
         .split('&')
@@ -143,42 +112,23 @@ pub(crate) async fn setup_status(State(st): State<Shared>) -> Response {
             || std::env::var("LS_MODEL_PATH")
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
-        let alert_cfg = s
-            .setting_get("alert.wecom_webhook")
+        let alert_cfg = !st.jobs.alert_channels_snapshot().is_empty();
+        let remote_ready = st.remote.is_enabled();
+        let vlm = s
+            .setting_get("detect.mode")
             .ok()
             .flatten()
-            .is_some()
-            || s.setting_get("alert.dingtalk_webhook")
+            .is_some_and(|m| matches!(m.trim(), "api" | "cascade"))
+            || s.setting_get("detect.profiles")
                 .ok()
                 .flatten()
-                .is_some()
-            || s.setting_get("alert.feishu_webhook")
-                .ok()
-                .flatten()
-                .is_some()
-            || s.setting_get("alert.serverchan_sendkey")
-                .ok()
-                .flatten()
-                .is_some()
-            || s.setting_get("alert.pushplus_token")
-                .ok()
-                .flatten()
-                .is_some()
-            || s.setting_get("alert.smtp_host").ok().flatten().is_some()
-            || s.setting_get("alert.telegram_token")
-                .ok()
-                .flatten()
-                .is_some();
-        let devices = s.devices().map(|d| d.len()).unwrap_or(0);
-        let vlm = std::env::var("LS_VLM_ENABLED")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+                .is_some_and(|p| p.trim().len() > 2);
         Ok(Json(json!({
             "steps": {
                 "camera_added": !cams.is_empty(),
                 "model_selected": model_active || models > 0,
                 "notify_configured": alert_cfg,
-                "device_paired": devices > 0,
+                "remote_ready": remote_ready,
                 "vlm_ready": vlm,
             },
             "cameras": cams.len(),
@@ -188,64 +138,8 @@ pub(crate) async fn setup_status(State(st): State<Shared>) -> Response {
     })
 }
 
-/// POST /api/plugins/upload（RA5-UX）：插件 zip 上传安装（multipart 字段 file）。
-/// admin 门控；解压防 zip slip + manifest 校验，失败整包拒绝。
-pub(crate) async fn plugins_upload(
-    State(st): State<Shared>,
-    headers: axum::http::HeaderMap,
-    mut mp: Multipart,
-) -> Response {
-    if let Some(resp) = admin_guard(&st, &headers) {
-        return resp;
-    }
-    const MAX_ZIP: usize = 50 * 1024 * 1024;
-    let mut zip_bytes: Vec<u8> = Vec::new();
-    while let Ok(Some(mut field)) = mp.next_field().await {
-        if field.name() == Some("file") {
-            loop {
-                match field.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if zip_bytes.len() + chunk.len() > MAX_ZIP {
-                            return detail_err(
-                                StatusCode::PAYLOAD_TOO_LARGE,
-                                "插件包超过 50MB 上限",
-                            )
-                            .into_response();
-                        }
-                        zip_bytes.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        return detail_err(StatusCode::BAD_REQUEST, "上传读取失败").into_response()
-                    }
-                }
-            }
-        }
-    }
-    if zip_bytes.is_empty() {
-        return detail_err(StatusCode::BAD_REQUEST, "上传内容为空").into_response();
-    }
-    match st.plugins.install_zip(&st, &zip_bytes) {
-        Ok(id) => Json(json!({"ok": true, "id": id,
-                "note": "安装成功；插件默认停用，请在列表中启用"}))
-        .into_response(),
-        Err((code, msg)) => detail_err(
-            axum::http::StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
-            &msg,
-        )
-        .into_response(),
-    }
-}
-
 /// PUT /api/models/active {path}——检测模型切换（本地清单内路径；重启相机生效）。
-pub(crate) async fn models_active(
-    State(st): State<Shared>,
-    headers: axum::http::HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if let Some(resp) = admin_guard(&st, &headers) {
-        return resp;
-    }
+pub(crate) async fn models_active(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
     let path = body
         .get("path")
         .and_then(|v| v.as_str())
@@ -253,37 +147,139 @@ pub(crate) async fn models_active(
         .trim()
         .to_string();
     if path.is_empty() {
-        return with_store(&st, |store| {
-            store.setting_set("model.active", "")?;
-            let restarted = crate::worker::restart_all_running(&st, store);
-            Ok(Json(
-                json!({"ok": true, "cleared": true, "restarted": restarted}),
-            ))
-        });
+        let st2 = st.clone();
+        return tokio::task::spawn_blocking(move || {
+            let _swap = crate::handlers::misc_status::PERSON_SWAP_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = st2
+                .pool
+                .with_write(|store| store.setting_set("model.active", ""))
+            {
+                return detail_err(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("清除人员模型配置失败: {e}"),
+                )
+                .into_response();
+            }
+            let restarted = crate::worker::restart_all_running_unlocked(&st2);
+            Json(json!({"ok": true, "cleared": true, "restarted": restarted})).into_response()
+        })
+        .await
+        .unwrap_or_else(|_| crate::util::server_err());
     }
-    let p = std::path::Path::new(&path);
-    if !p.is_file() || p.extension().map(|x| x != "onnx").unwrap_or(true) {
+    if crate::util::is_unc_path(&path) {
+        return detail_err(axum::http::StatusCode::FORBIDDEN, "禁止网络/UNC 模型路径")
+            .into_response();
+    }
+    let Ok(cand_path) = std::path::Path::new(&path).canonicalize() else {
+        return detail_err(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "path 必须指向一个已存在的 .onnx 文件",
+        )
+        .into_response();
+    };
+    if !cand_path.is_file()
+        || !cand_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+    {
         return detail_err(
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,
             "path 必须指向一个 .onnx 文件",
         )
         .into_response();
     }
-    if let Ok(s) = ls_store::Store::open(&st.db_path) {
-        match s.setting_set("model.active", &path) {
-            Ok(_) => {
-                let restarted = crate::worker::restart_all_running(&st, &s);
-                Json(json!({"ok": true, "restarted": restarted,
-                        "note": "已切换检测模型并即时生效"}))
-                .into_response()
-            }
-            Err(e) => detail_err(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("写入失败: {e}"),
-            )
-            .into_response(),
-        }
-    } else {
-        detail_err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "DB 打开失败").into_response()
+    let allowed_roots = [
+        std::path::PathBuf::from(&st.data_dir).join("models"),
+        crate::deploy::default_install_root().join("models"),
+        std::path::PathBuf::from("models"),
+    ];
+    let in_allowed = allowed_roots.iter().any(|root| {
+        root.canonicalize()
+            .ok()
+            .is_some_and(|r| cand_path.starts_with(&r))
+    });
+    if !in_allowed {
+        return detail_err(
+            axum::http::StatusCode::FORBIDDEN,
+            "模型路径必须位于 models/ 或数据目录 models/ 内（已拒绝越界路径）",
+        )
+        .into_response();
     }
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let _swap = crate::handlers::misc_status::PERSON_SWAP_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dev_res = st2.pool.with_read(|store| {
+            Ok(st2.compute.resolve_device(
+                store,
+                "model_validate:person",
+                "人员模型校验",
+                "model_validate",
+            ))
+        });
+        let use_gpu = match dev_res {
+            Ok(Ok(d)) => d.use_gpu(),
+            Ok(Err(reason)) => {
+                return crate::compute::gpu_paused_error("model_validate:person", &reason);
+            }
+            Err(_) => return crate::util::server_err(),
+        };
+        let _inflight_cpu = (!use_gpu).then(|| st2.compute.enter_inflight_cpu());
+        if !use_gpu && !st2.compute.allow_cpu_for("model_validate:person") {
+            return crate::compute::gpu_paused_error(
+                "model_validate:person",
+                "人员模型校验受限 CPU 授权已撤销，已暂停校验",
+            );
+        }
+        let validation = match crate::handlers::misc_status::validate_onnx_candidate(
+            &cand_path, "person", None, use_gpu,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if use_gpu && !crate::compute::is_model_format_or_contract_error(&err) {
+                    let reason = format!("GPU 不可用或人员模型初始化失败（未自动切换 CPU）：{err}");
+                    st2.compute.mark_paused(
+                        "model_validate:person",
+                        "人员模型校验",
+                        "model_validate",
+                        &reason,
+                        None,
+                    );
+                    return crate::compute::gpu_paused_error("model_validate:person", &reason);
+                }
+                return detail_err(
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    &format!("人员模型校验失败（已保留现有可用模型）：{err}"),
+                )
+                .into_response();
+            }
+        };
+        drop(_inflight_cpu);
+        let canon_str = crate::util::strip_windows_verbatim(&cand_path);
+        if let Err(e) = st2
+            .pool
+            .with_write(|store| store.setting_set("model.active", &canon_str))
+        {
+            return detail_err(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("切换人员模型配置失败（已保留现有可用模型）: {e}"),
+            )
+            .into_response();
+        }
+        let restarted = crate::worker::restart_all_running_unlocked(&st2);
+        Json(json!({
+            "ok": true,
+            "validated": true,
+            "validation": validation,
+            "restarted": restarted,
+            "note": "已校验并切换检测模型，即时生效"
+        }))
+        .into_response()
+    })
+    .await
+    .unwrap_or_else(|_| crate::util::server_err())
 }

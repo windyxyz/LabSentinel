@@ -85,4 +85,4 @@ try {
 $sums = foreach ($artifact in @($zip[0].FullName, $installer)) {
     "$((Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant())  $(Split-Path $artifact -Leaf)"
 }
-$sums | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS-rust.txt') -Encoding ascii
+Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS-rust.txt') -Encoding ascii -NoNewline -Value (($sums -join "`n") + "`n")

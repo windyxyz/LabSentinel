@@ -6,7 +6,6 @@
     <header>
       <h2>LabSentinel 值班大屏</h2>
       <div class="hud">
-        <span v-if="device" class="stat">{{ device.name }}</span>
         <span class="stat">今日警告及严重事件 <b>{{ violationsToday }}</b></span>
         <span class="stat">在场 <b>{{ inFrame }}</b> 人</span>
         <span class="clock">{{ now }}</span>
@@ -20,15 +19,15 @@
           <option :value="9">9 宫格</option>
         </select>
         <button class="ghost" @click="toggleOverlay">{{ overlay ? '隐藏检测框' : '显示检测框' }}</button>
-        <button v-if="!readonly && !device" type="button" class="ghost" :aria-expanded="showLatency" @click="showLatency = !showLatency">
+        <button type="button" class="ghost" :aria-expanded="showLatency" @click="showLatency = !showLatency">
           {{ showLatency ? '隐藏耗时' : '分析耗时' }}
         </button>
         <button class="ghost" @click="toggleMute">{{ muted ? '开启提示音' : '静音' }}</button>
         <button class="ghost" @click="toggleNotifications">{{ notifications ? '关闭桌面通知' : '开启桌面通知' }}</button>
         <button class="ghost" @click="toggleFullscreen">{{ isFullscreen ? '退出全屏' : '进入全屏值守大屏' }}</button>
-        <button v-if="signedIn || device" class="ghost" @click="$emit('sign-out')">{{ device ? '退出设备' : '退出登录' }}</button>
+        <button v-if="signedIn" class="ghost" @click="$emit('sign-out')">退出远程会话</button>
       </div>
-      <LatencyHudBar v-if="showLatency && !readonly && !device" :samples="visibleLatency" :names="cameraNames" />
+      <LatencyHudBar v-if="showLatency" :samples="visibleLatency" :names="cameraNames" />
     </header>
     <div class="grid" :class="{ single: cols === 1 }" :style="{ '--wall-columns': cols }">
       <p v-if="!visibleCameras.length" class="muted wall-empty">当前范围内暂无摄像头。</p>
@@ -36,7 +35,7 @@
         <CameraPreview class="camera-preview" :camera-id="c.id" :camera-type="c.type" :name="c.name" />
         <VideoOverlayCanvas v-if="c.type !== 'folder'" :camera-id="c.id" :visible="overlay"
           @tracks="n => tracks[c.id] = n" />
-        <button v-if="!readonly && c.type !== 'folder'" class="ghost capture" @click="capture(c.id)">抓拍入池</button>
+        <button v-if="c.type !== 'folder'" class="ghost capture" @click="capture(c.id)">抓拍入池</button>
         <div class="meta">{{ c.name }} · {{ ({ running: '运行中', reconnecting: '重连中', stopped: '已停止' })[c.status] || c.status }}<template v-if="c.status === 'running' && ['dark', 'bright', 'frozen'].includes(c.image_health)"> · {{ ({ dark: '画面持续近黑', bright: '画面持续过亮', frozen: '画面疑似冻结' })[c.image_health] }}</template></div>
       </div>
     </div>
@@ -49,11 +48,11 @@
           <span class="ty">{{ TYPE_TEXT[e.type] || e.type }}</span>
           <span class="de">{{ e.detail }}</span>
           <small v-if="e.resolved_ts" class="muted">已恢复</small>
-          <div v-if="device?.can_triage && (!e.status || e.status === 'new')" class="event-actions">
+          <div v-if="!e.status || e.status === 'new'" class="event-actions">
             <button type="button" class="ghost" :disabled="triaging.has(e.id)" @click="triage(e, 'acked')">确认</button>
             <button type="button" class="ghost" :disabled="triaging.has(e.id)" @click="triage(e, 'false_positive')">误报</button>
           </div>
-          <small v-else-if="device?.can_triage" class="muted event-state">{{ e.status === 'false_positive' ? '已标误报' : '已处置' }}</small>
+          <small v-else-if="e.status" class="muted event-state">{{ e.status === 'false_positive' ? '已标误报' : '已处置' }}</small>
         </li>
       </ul>
       <p v-if="triageError" role="alert" class="st-err">{{ triageError }}</p>
@@ -70,19 +69,21 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { api, connectEvents, TYPE_TEXT } from '../api'
+import { api, TYPE_TEXT } from '../api'
+import { useAppState } from '../composables/useAppState'
+import { ensurePermission, notifyEnabled, permissionState, setNotifyEnabled } from '../notify'
 import CameraPreview from '../components/CameraPreview.vue'
 import LatencyHudBar from '../components/LatencyHudBar.vue'
 import VideoOverlayCanvas from '../components/VideoOverlayCanvas.vue'
 
 const cameras = ref([])
-const props = defineProps({ readonly: Boolean, signedIn: Boolean, device: Object })
+defineProps({ signedIn: Boolean })
 defineEmits(['sign-out'])
 const tracks = ref({})
 const events = ref([])
 const historyNotice = ref('')
 const now = ref('')
-const preferenceKey = `ls-wall-view-${props.device?.id ?? (props.readonly ? 'share' : 'console')}`
+const preferenceKey = 'ls-wall-view-console'
 let preferences = {}
 try { preferences = JSON.parse(localStorage.getItem(preferenceKey) || '{}') || {} } catch { /* 使用默认布局 */ }
 const grid = ref([1, 4, 9].includes(preferences.grid) ? preferences.grid : 9)
@@ -92,7 +93,7 @@ watch([grid, selectedGroup], () => {
 })
 const overlay = ref(true)    // 检测框显隐
 const muted = ref(true)      // 默认静音（浏览器自动播放策略；用户点击解锁）
-const notifications = ref(false)
+const notifications = ref(permissionState() === 'granted' && notifyEnabled())
 const isFullscreen = ref(false)
 const toast = ref(null)
 const violationsToday = ref('—')
@@ -103,12 +104,13 @@ const triageError = ref('')
 
 let clockTimer = null
 let camTimer = null
-let stopWs = null
+let stopUpdates = null
 let audioCtx = null
 let toastTimer = null
 let disposed = false
 let historyChanges = null
 let historyRefreshPending = false
+let resetNoticePending = false
 
 const cols = computed(() => (grid.value >= 9 ? 3 : grid.value >= 4 ? 2 : 1))
 const groups = computed(() => [...new Set(cameras.value.map(camera => camera.group_name).filter(Boolean))].sort())
@@ -129,7 +131,7 @@ const inFrame = computed(() => visibleCameras.value.reduce((n, c) => n + (tracks
 async function loadCameras() {
   try {
     const cs = await api.cameras()
-    cameras.value = Array.isArray(cs) ? cs.filter(camera => camera && (!props.device || camera.type !== 'folder')) : []
+    cameras.value = Array.isArray(cs) ? cs.filter(Boolean) : []
     if (selectedGroup.value && !groups.value.includes(selectedGroup.value)) selectedGroup.value = ''
   } catch { /* 忽略：下一轮 */ }
 }
@@ -170,18 +172,27 @@ async function loadEventHistory() {
   }
 }
 
-async function refreshUnavailableHistory() {
+async function refreshEventHistory(reason) {
+  if (reason) historyRefreshPending = true
+  if (reason === 'history_reset') {
+    resetNoticePending = true
+    historyNotice.value = '部分历史事件已不可用，正在刷新可查列表。'
+  }
   if (historyChanges) return
-  historyRefreshPending = true
-  historyNotice.value = '部分历史事件已不可用，正在刷新可查列表。'
-  if (await loadEventHistory() !== null && !disposed) {
-    historyRefreshPending = false
+  historyRefreshPending = false
+  const loaded = await loadEventHistory() !== null
+  if (disposed) return
+  if (historyRefreshPending) return refreshEventHistory()
+  if (!loaded) {
+    historyRefreshPending = true
+  } else if (resetNoticePending) {
+    resetNoticePending = false
     historyNotice.value = '部分历史事件已不可用，已刷新可查列表。'
   }
 }
 
 watch(showLatency, (enabled, _, onCleanup) => {
-  if (!enabled || props.readonly || props.device) return
+  if (!enabled) return
   let active = true
   let timer
   onCleanup(() => { active = false; clearTimeout(timer) })
@@ -244,15 +255,6 @@ function showAlarm(ev) {
     clearTimeout(toastTimer)
     toastTimer = setTimeout(() => (toast.value = null), 6000)
     beep()
-    // 页面隐藏时桌面通知（若已授权）
-    if (notifications.value && typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
-      try {
-        new Notification(`LabSentinel L${ev.level}`, {
-          body: `${TYPE_TEXT[ev.type] || ev.type}：${ev.detail || ''}`,
-          tag: 'ls-' + ev.id,
-        })
-      } catch { /* ignore */ }
-    }
   }
 }
 
@@ -274,10 +276,15 @@ function toggleMute() {
   if (!muted.value) beep()
 }
 async function toggleNotifications() {
-  if (notifications.value) { notifications.value = false; return }
-  if (typeof Notification !== 'undefined') {
-    notifications.value = await Notification.requestPermission() === 'granted'
+  if (notifications.value) {
+    setNotifyEnabled(false)
+    notifications.value = false
+    return
   }
+  const perm = await ensurePermission()
+  const ok = perm === 'granted'
+  if (ok) setNotifyEnabled(true)
+  notifications.value = ok
 }
 async function toggleFullscreen() {
   try {
@@ -293,20 +300,23 @@ async function toggleFullscreen() {
 function onFsChange() { isFullscreen.value = !!document.fullscreenElement }
 
 onMounted(async () => {
+  stopUpdates = useAppState().subscribeEvents(({ kind, event }) => {
+    if (kind === 'event') onNewEvent(event)
+    else if (kind === 'update') onEpisodeUpdate(event)
+    else refreshEventHistory(kind)
+  })
+  void refreshEventHistory()
   await loadCameras()
   await loadStats()
-  const since = await loadEventHistory()
   if (disposed) return
-  stopWs = connectEvents(onNewEvent, null, onEpisodeUpdate, {
-    since, onHistoryReset: refreshUnavailableHistory,
-  })
   clockTimer = setInterval(() => {
     now.value = new Date().toLocaleString('zh-CN', { hour12: false })
   }, 1000)
   camTimer = setInterval(() => {
+    if (document.hidden) return
     loadCameras()
     loadStats()
-    if (historyRefreshPending) refreshUnavailableHistory()
+    if (historyRefreshPending) refreshEventHistory()
   }, 30000)
   document.addEventListener('fullscreenchange', onFsChange)
 })
@@ -317,7 +327,7 @@ onBeforeUnmount(() => {
   if (clockTimer) clearInterval(clockTimer)
   if (camTimer) clearInterval(camTimer)
   if (toastTimer) clearTimeout(toastTimer)
-  if (stopWs) stopWs()
+  stopUpdates?.()
   document.removeEventListener('fullscreenchange', onFsChange)
 })
 </script>

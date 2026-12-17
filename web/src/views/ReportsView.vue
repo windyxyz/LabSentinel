@@ -4,6 +4,12 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, TYPE_TEXT, mediaUrl } from '../api'
 import AsyncState from '../components/AsyncState.vue'
+import ReportSchedule from './ReportSchedule.vue'
+
+const scheduleOpened = ref(false)
+function showSchedule(event) {
+  if (event.currentTarget.open) scheduleOpened.value = true
+}
 
 const days = ref(7)
 const camId = ref('')
@@ -37,6 +43,14 @@ const summary = ref(null)
 const quality = ref(null)  // 任务102：处置质量统计
 const rangeStart = ref('')
 const rangeEnd = ref('')
+const customDaily = computed(() => viewMode.value === 'day' && Boolean(rangeStart.value && rangeEnd.value))
+const dailyScope = computed(() => ({
+  ...(customDaily.value ? { start_ts: rangeStart.value, end_ts: rangeEnd.value } : { days: days.value }),
+  ...(camId.value ? { camera_id: camId.value } : {}),
+}))
+function csvLink(name) {
+  return mediaUrl('/api/export/' + name + '.csv?' + new URLSearchParams(dailyScope.value))
+}
 
 // 任务66：三态
 const loading = ref(true)
@@ -60,41 +74,31 @@ async function load() {
   const seq = ++loadSeq
   const base = camId.value ? { camera_id: camId.value } : {}
   try {
-    const s = await api.statsSummary({ days: 30, ...base })
-    const hr = await api.statsHourly({ date: hourDate.value, ...base })
-    const h = normalizeHourly(hr?.hours ?? hr)
-    let d = []
-    let w = []
-    if (viewMode.value === 'week') {
-      const wr = await api.statsWeekly({ weeks: weekCount.value, ...base })
-      w = Array.isArray(wr?.weeks) ? wr.weeks : (Array.isArray(wr) ? wr : [])
-    } else if (rangeStart.value && rangeEnd.value) {
-      const dr = await api.statsDaily({
-        start_ts: rangeStart.value, end_ts: rangeEnd.value, ...base })
-      d = Array.isArray(dr?.days) ? dr.days : (Array.isArray(dr) ? dr : [])
-    } else {
-      const dr = await api.statsDaily({ days: days.value, ...base })
-      d = Array.isArray(dr?.days) ? dr.days : (Array.isArray(dr) ? dr : [])
-    }
-    if (seq !== loadSeq) return  // 已有更新请求在途，丢弃旧结果
+    const trendPromise = viewMode.value === 'week'
+      ? api.statsWeekly({ weeks: weekCount.value, ...base })
+      : api.statsDaily(dailyScope.value)
+    const [s, hr, tr, hs, q] = await Promise.all([
+      api.statsSummary({ days: 30, ...base }),
+      api.statsHourly({ date: hourDate.value, ...base }),
+      trendPromise,
+      api.statsHotspots({ date: hourDate.value, ...base }).catch(() => null),
+      api.statsQuality({ days: days.value, ...base }).catch(() => null),
+    ])
+    if (seq !== loadSeq) return
     summary.value = s || { total: 0, by_level: {}, top_days: [] }
-    hourly.value = h
-    hotspotCells.value = []
-    api.statsHotspots({ date: hourDate.value, ...base }).then(result => {
-      if (seq === loadSeq && result?.date === hourDate.value) hotspotCells.value = Array.isArray(result.cells) ? result.cells : []
-    }).catch(() => {})
-    if (viewMode.value === 'week') weekly.value = w
-    else daily.value = d
-    // 任务102：处置质量（独立容错——旧服务端无此端点时只隐藏卡片，不影响图表）
-    try {
-      const q = await api.statsQuality({ days: days.value, ...base })
-      if (seq === loadSeq) quality.value = q
-    } catch { /* 端点缺失静默 */ }
+    hourly.value = normalizeHourly(hr?.hours ?? hr)
+    hotspotCells.value = hs?.date === hourDate.value && Array.isArray(hs.cells) ? hs.cells : []
+    if (viewMode.value === 'week') {
+      weekly.value = Array.isArray(tr?.weeks) ? tr.weeks : (Array.isArray(tr) ? tr : [])
+    } else {
+      daily.value = Array.isArray(tr?.days) ? tr.days : (Array.isArray(tr) ? tr : [])
+    }
+    if (q) quality.value = q
     error.value = ''
     stale.value = false
   } catch (e) {
     if (seq !== loadSeq) return
-    if (summary.value) stale.value = true  // 失败保留旧图表数据，只提示
+    if (summary.value) stale.value = true
     else error.value = String(e.message || e)
   } finally {
     if (seq === loadSeq) loading.value = false
@@ -102,7 +106,6 @@ async function load() {
 }
 function setView(m) {
   viewMode.value = m
-  days.value = m === 'week' ? 7 : days.value
   if (m === 'week') weekCount.value = 4
   load()
 }
@@ -120,8 +123,8 @@ async function loadAudit() {
     const params = { limit: 50, offset: auditOffset.value }
     if (auditActor.value) params.actor = auditActor.value
     const r = await api.audit(params)
-    auditItems.value = r.items
-    auditTotal.value = r.total
+    auditItems.value = Array.isArray(r?.items) ? r.items : []
+    auditTotal.value = Number(r?.total) || 0
     auditError.value = ''
   } catch (e) { auditError.value = String(e.message || e) }
   auditLoading.value = false
@@ -130,7 +133,7 @@ async function loadAudit() {
 onMounted(() => {
   // 2026-10-30 审阅修复：原 await api.cameras() 失败会跳过 load()，页面永久卡加载中
   load()
-  api.cameras().then(list => { cams.value = list }).catch(() => { /* 摄像头筛选留空 */ })
+  api.cameras().then(list => { cams.value = Array.isArray(list) ? list : [] }).catch(() => { /* 摄像头筛选留空 */ })
 })
 watch([days, camId, hourDate, weekCount, rangeStart, rangeEnd], load)
 
@@ -157,21 +160,9 @@ function linePoints(key) {
 }
 function xTick(i) { return PAD + i * (W - 2 * PAD) / Math.max(1, trendRows.value.length - 1) }
 
-// 任务33：证据包 ZIP（复用当前筛选；无自定义范围时按 days 折算起始日）
-const evidenceZipUrl = computed(() => {
-  const p = new URLSearchParams()
-  if (camId.value) p.set('camera_id', camId.value)
-  if (rangeStart.value && rangeEnd.value) {
-    p.set('start_ts', rangeStart.value)
-    p.set('end_ts', rangeEnd.value)
-  } else {
-    const st = new Date()
-    st.setDate(st.getDate() - (days.value - 1))
-    p.set('start_ts', st.toISOString().slice(0, 10))
-    p.set('end_ts', new Date().toISOString().slice(0, 10))
-  }
-  return mediaUrl('/api/export/evidence.zip?' + p)
-})
+function printReport() {
+  window.print()
+}
 
 // ---- 柱状图几何 ----
 const maxHour = computed(() => Math.max(1, ...(Array.isArray(hourly.value) ? hourly.value : []).map(h => Number(h?.total) || 0)))
@@ -184,6 +175,7 @@ function barGeom(h) {
 
 <template>
   <div class="reports-page">
+    <h2 class="report-print-title">LabSentinel 统计报表 <small v-if="customDaily">（{{ rangeStart }} 至 {{ rangeEnd }}）</small></h2>
     <div class="cards" v-if="summary">
       <div class="card"><div class="muted">近{{ summary.days }}天事件</div><div class="num">{{ summary.total }}</div></div>
       <div class="card"><div class="muted">L1 提示</div><div class="num">{{ summary.by_level?.[1] || 0 }}</div></div>
@@ -204,13 +196,15 @@ function barGeom(h) {
     <div class="panel" v-if="quality && quality.total > 0">
       <b>按摄像头处置质量（近 {{ quality.days }} 天，最多 10 路）</b>
       <table style="margin-top:8px">
-        <tr><th>摄像头</th><th>事件</th><th>误报</th><th>误报率</th></tr>
-        <tr v-for="c in quality.by_camera.slice(0, 10)" :key="c.camera_id">
+        <thead><tr><th>摄像头</th><th>事件</th><th>误报</th><th>误报率</th></tr></thead>
+        <tbody>
+        <tr v-for="c in (Array.isArray(quality.by_camera) ? quality.by_camera : []).slice(0, 10)" :key="c.camera_id">
           <td>{{ c.name || ('#' + c.camera_id) }}</td>
           <td>{{ c.total }}</td>
           <td>{{ c.false_positive }}</td>
           <td>{{ (c.rate * 100).toFixed(1) }}%</td>
         </tr>
+        </tbody>
       </table>
       <!-- 任务132：AI 复核小计（仅供参考，误报率仍以人工处置为准） -->
       <p v-if="quality.by_ai_verdict" class="muted" style="margin:8px 0 0">
@@ -221,7 +215,7 @@ function barGeom(h) {
     </div>
     <div class="panel" v-else-if="quality && quality.total === 0">暂无数据（统计窗口内无事件）</div>
 
-    <div class="panel">
+    <div class="panel report-controls">
       <div class="row">
         <b>统计报表</b>
         <button :class="viewMode === 'day' ? '' : 'ghost'" @click="setView('day')">日</button>
@@ -234,31 +228,28 @@ function barGeom(h) {
           <option :value="4">最近 4 周</option>
           <option :value="12">最近 12 周</option>
         </select>
-        <input type="date" v-model="rangeStart" title="自定义开始日期（填起止生效）" />
-        <input type="date" v-model="rangeEnd" title="自定义结束日期" />
+        <template v-if="viewMode === 'day'">
+          <input type="date" v-model="rangeStart" :max="rangeEnd || undefined" title="自定义开始日期（填起止生效）" />
+          <input type="date" v-model="rangeEnd" :min="rangeStart || undefined" title="自定义结束日期" />
+        </template>
         <select v-model="camId">
           <option value="">全部摄像头</option>
           <option v-for="c in cams" :key="c.id" :value="c.id">{{ c.name }}</option>
         </select>
         <input type="date" v-model="hourDate" />
         <button class="ghost" @click="load">刷新</button>
-        <a :href="mediaUrl(`/api/export/events.csv?days=${days}${camId ? '&camera_id=' + camId : ''}`)" download>
+        <a :href="csvLink('events')" download>
           <button class="ghost">导出事件 CSV</button>
         </a>
-        <a :href="mediaUrl(`/api/export/stats.csv?days=${days}`)" download>
-          <button class="ghost">导出统计 CSV</button>
+        <a :href="csvLink('stats')" download>
+          <button class="ghost">导出每日统计 CSV</button>
         </a>
-        <a :href="mediaUrl(`/api/export/monthly.pdf?month=${hourDate.slice(0, 7)}`)" download>
-          <button class="ghost">月报 PDF</button>
-        </a>
-        <a :href="evidenceZipUrl" download>
-          <button class="ghost">导出证据包 ZIP</button>
-        </a>
+        <button class="ghost" @click="printReport">打印 / 存为 PDF</button>
       </div>
     </div>
 
     <AsyncState :loading="loading" :error="error" :notice="stale ? '刷新失败，仍显示上一次数据' : ''"
-                :empty="summary && summary.total === 0"
+                :empty="summary && (customDaily ? !daily.some(row => row?.total > 0) : summary.total === 0)"
                 empty-text="所选区间没有事件数据 —— 试试更换日期范围、选择全部摄像头，或先去摄像头页启动采集"
                 @retry="load">
       <div class="panel" v-if="hotspotRows.length">
@@ -281,14 +272,14 @@ function barGeom(h) {
               :y1="H - PAD - (i - 1) * (H - 2 * PAD) / 4" :y2="H - PAD - (i - 1) * (H - 2 * PAD) / 4"
               style="stroke:var(--divider)" stroke-width="1" />
         <text v-for="i in 5" :key="'t' + i" :x="4" :y="H - PAD - (i - 1) * (H - 2 * PAD) / 4 + 4"
-              fill="#7a8899" font-size="10">{{ Math.round((i - 1) * maxTotal / 4) }}</text>
+              fill="var(--text-secondary)" font-size="10">{{ Math.round((i - 1) * maxTotal / 4) }}</text>
         <polyline :points="linePoints('total')" fill="none" stroke="var(--accent)" stroke-width="2" />
         <polyline :points="linePoints('l3')" fill="none" stroke="var(--l3)" stroke-width="1.5" />
         <polyline :points="linePoints('l2')" fill="none" stroke="var(--l2)" stroke-width="1.5" />
         <polyline :points="linePoints('l1')" fill="none" stroke="var(--l1)" stroke-width="1.5" />
         <!-- X 轴日期（最多标 8 个）-->
-        <text v-for="(r, i) in trendRows" :key="'x' + r[trendKey]" v-show="i % Math.ceil(trendRows.length / 8) === 0"
-              :x="xTick(i)" :y="H - PAD + 14" fill="#7a8899" font-size="10" text-anchor="middle">{{ r[trendKey].slice(5) }}</text>
+        <text v-for="(r, i) in trendRows" :key="'x' + (r?.[trendKey] ?? i)" v-show="i % Math.ceil(trendRows.length / 8) === 0"
+              :x="xTick(i)" :y="H - PAD + 14" fill="var(--text-secondary)" font-size="10" text-anchor="middle">{{ String(r?.[trendKey] ?? '').slice(5) }}</text>
       </svg>
       <div class="row muted" style="margin:0">
         <span>— 合计</span><span style="color:var(--l3)">— L3</span>
@@ -304,26 +295,33 @@ function barGeom(h) {
               :width="barGeom(h).w" :height="barGeom(h).h" fill="var(--accent)" opacity="0.85" />
         <text v-for="h in hourly" v-show="h.hour % 3 === 0" :key="'hx' + h.hour"
               :x="PAD + (h.hour + 0.5) * (W - 2 * PAD) / 24" :y="H - PAD + 14"
-              fill="#7a8899" font-size="10" text-anchor="middle">{{ h.hour }}</text>
+              fill="var(--text-secondary)" font-size="10" text-anchor="middle">{{ h.hour }}</text>
       </svg>
     </div>
 
     <div class="panel">
       <b>每日明细</b>
       <table style="margin-top:8px">
-        <tr>
+        <thead><tr>
           <th>日期</th><th>合计</th><th>L1</th><th>L2</th><th>L3</th>
           <th v-for="k in typeKeys" :key="k">{{ TYPE_TEXT[k] }}</th>
-        </tr>
+        </tr></thead>
+        <tbody>
         <tr v-for="r in daily" :key="r.date">
           <td>{{ r.date }}</td><td>{{ r.total }}</td><td>{{ r.l1 }}</td><td>{{ r.l2 }}</td><td>{{ r.l3 }}</td>
           <td v-for="k in typeKeys" :key="k">{{ r[k] || 0 }}</td>
         </tr>
+        </tbody>
       </table>
     </div>
     </AsyncState>
 
-    <details class="panel" style="margin-top:10px">
+    <details class="panel report-schedule" @toggle="showSchedule">
+      <summary>日报／周报推送</summary>
+      <ReportSchedule v-if="scheduleOpened" />
+    </details>
+
+    <details class="panel report-audit" style="margin-top:10px">
       <summary style="cursor:pointer"><b>操作审计</b></summary>
       <div class="row" style="margin-top:8px">
         <select v-model="auditActor" aria-label="操作者筛选">
@@ -336,13 +334,15 @@ function barGeom(h) {
       <AsyncState :loading="auditLoading" :error="auditError" :empty="!auditItems.length"
                   empty-text="暂无操作记录" @retry="loadAudit">
         <table style="margin-top:8px">
-          <tr><th>时间</th><th>操作者</th><th>动作</th><th>目标</th><th>状态码</th><th>request_id</th></tr>
+          <thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>目标</th><th>状态码</th><th>request_id</th></tr></thead>
+          <tbody>
           <tr v-for="a in auditItems" :key="a.id">
             <td class="muted">{{ a.ts }}</td><td>{{ a.actor }}</td><td>{{ a.action }}</td>
             <td class="muted">{{ a.target || '—' }}</td>
             <td><span :class="a.status_code < 400 ? '' : 'st-err'">{{ a.status_code }}</span></td>
             <td class="muted" style="font-size:11px">{{ a.request_id?.slice(0, 8) }}…</td>
           </tr>
+          </tbody>
         </table>
         <div class="row pager">
           <button class="ghost" :disabled="auditOffset === 0" @click="auditOffset = Math.max(0, auditOffset - 50); loadAudit()">上一页</button>
@@ -354,3 +354,41 @@ function barGeom(h) {
 
   </div>
 </template>
+
+<style>
+.report-print-title { display: none; }
+.report-schedule > summary { cursor: pointer; font-weight: 600; }
+
+@media print {
+  body:has(.reports-page) {
+    color-scheme: light;
+    background: #fff;
+    --text-primary: #111;
+    --text-secondary: #444;
+    --text-tertiary: #555;
+    --card-bg: #fff;
+    --stroke-default: #bbb;
+    --divider: #ddd;
+    --accent: #1755a5;
+  }
+  body:has(.reports-page) :is(.layout, .layout > main) {
+    display: block;
+    min-height: 0;
+    max-width: none;
+    overflow: visible;
+    padding: 0;
+  }
+  body:has(.reports-page) :is(.layout > nav, .seg),
+  .reports-page :is(.report-controls, .report-audit, .report-schedule) { display: none !important; }
+
+  .report-print-title { display: block; margin: 0 0 12px; }
+  .reports-page :is(.panel, .card) {
+    animation: none !important;
+    opacity: 1;
+    transform: none;
+    box-shadow: none;
+  }
+  .reports-page :is(.card, tr, svg) { break-inside: avoid; }
+  .reports-page .card { min-width: 80px; }
+}
+</style>

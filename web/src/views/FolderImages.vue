@@ -17,6 +17,7 @@ const notice = ref('')
 const detail = ref(null)
 const LIMIT = 60
 let timer = null
+let inFlight = false
 
 const currentSummary = computed(() =>
   summary.value.items.find(x => String(x.camera_id) === String(selected.value)) || null)
@@ -47,6 +48,8 @@ function exportUrl() {
 }
 
 async function reload(showSpinner = false) {
+  if (inFlight) return
+  inFlight = true
   if (showSpinner) loading.value = true
   try {
     const [cams, sum, pics] = await Promise.all([
@@ -61,6 +64,7 @@ async function reload(showSpinner = false) {
       // 仅首次进入默认选第一个文件夹；用户主动选「全部文件夹」后不再强行跳回
       selected.value = String(folders.value[0].id)
       loaded.value = true
+      inFlight = false
       await reload(false)
       return
     }
@@ -71,6 +75,7 @@ async function reload(showSpinner = false) {
     if (loaded.value) notice.value = '刷新失败，仍显示上一次结果（自动重试中）'
     else error.value = String(e.message || e)
   } finally {
+    inFlight = false
     loading.value = false
   }
 }
@@ -149,7 +154,7 @@ async function addToPool(it) {
       <div class="card"><div class="muted">{{ dayLabel }}识别</div><div class="num">{{ total.total || 0 }}</div></div>
       <div class="card">
         <div class="muted">关键图片（有人）</div>
-        <div class="num" :style="total.key ? 'color:#b45309' : undefined">{{ total.key || 0 }}</div>
+        <div class="num" :style="total.key ? 'color:var(--sys-caution)' : undefined">{{ total.key || 0 }}</div>
       </div>
       <div class="card">
         <div class="muted">违规图片</div>
@@ -157,7 +162,7 @@ async function addToPool(it) {
       </div>
       <div class="card">
         <div class="muted">读取失败</div>
-        <div class="num" :style="total.errors ? 'color:#dc2626' : undefined">{{ total.errors || 0 }}</div>
+        <div class="num" :style="total.errors ? 'color:var(--sys-critical)' : undefined">{{ total.errors || 0 }}</div>
       </div>
     </div>
 
@@ -185,7 +190,7 @@ async function addToPool(it) {
             <div class="muted">
               摄像头 #{{ it.camera_id }} · 人 {{ it.persons }}
               <span v-if="it.in_zone"> · 在区 {{ it.in_zone }}</span>
-              <span v-if="it.error" style="color:#dc2626"> · 读取失败</span>
+              <span v-if="it.error" class="st-err"> · 读取失败</span>
             </div>
             <div v-if="it.violation" class="vio">{{ violationsText(it) }}</div>
           </div>
@@ -215,7 +220,7 @@ async function addToPool(it) {
         <tr><th>关联事件</th><td colspan="3">
           <span v-if="detail.event_id">#{{ detail.event_id }}（可在「事件查询」页处置）</span>
           <span v-else class="muted">未触发事件（无匹配规则或处于冷却期）</span></td></tr>
-        <tr v-if="detail.error"><th>错误</th><td colspan="3" style="color:#dc2626">{{ detail.error }}</td></tr>
+        <tr v-if="detail.error"><th>错误</th><td colspan="3" class="st-err">{{ detail.error }}</td></tr>
         <tr><th>源文件</th><td colspan="3" style="word-break:break-all">{{ detail.path }}</td></tr>
       </table>
       <div class="row" style="margin-top:10px">
@@ -244,24 +249,24 @@ async function addToPool(it) {
   border: 1px solid var(--divider); border-radius: 8px; overflow: hidden;
   background: var(--card-bg, transparent); cursor: zoom-in;
 }
-.shot:hover { border-color: var(--accent, #2563eb); }
-.thumb-wrap { position: relative; aspect-ratio: 16 / 9; background: rgba(0, 0, 0, .06); }
+.shot:hover { border-color: var(--accent); }
+.thumb-wrap { position: relative; aspect-ratio: 16 / 9; background: var(--card-bg-secondary); }
 .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.thumb-bad { display: flex; align-items: center; justify-content: center; height: 100%; font-size: 12px; color: #6b7280; }
+.thumb-bad { display: flex; align-items: center; justify-content: center; height: 100%; font-size: 12px; color: var(--text-secondary); }
 .badge-l3 {
-  position: absolute; top: 6px; right: 6px; background: #dc2626; color: #fff;
+  position: absolute; top: 6px; right: 6px; background: var(--sys-critical); color: var(--on-accent);
   font-size: 11px; padding: 1px 6px; border-radius: 10px; font-weight: 600;
 }
 .meta { padding: 8px 10px; font-size: 12px; }
 .meta .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.vio { color: #dc2626; margin-top: 2px; }
+.vio { color: var(--sys-critical); margin-top: 2px; }
 .overlay {
   position: fixed; inset: 0; background: rgba(0, 0, 0, .85); z-index: 50;
   display: flex; align-items: flex-start; justify-content: center; overflow: auto; padding: 24px 12px;
 }
 .modal {
-  background: var(--surface, #fff); color: var(--text-primary, #111); border-radius: 10px;
-  border: 1px solid var(--divider);
+  background: var(--dialog-bg); color: var(--text-primary); border-radius: 10px;
+  border: 1px solid var(--stroke-default);
   width: min(94vw, 1000px); padding: 16px; cursor: default;
 }
 .modal .full { width: 100%; max-height: 66vh; object-fit: contain; margin-top: 10px; background: #111; display: block; }
@@ -269,5 +274,5 @@ async function addToPool(it) {
   display: inline-block; padding: 7px 12px; border: 1px solid var(--divider);
   border-radius: 6px; text-decoration: none; color: inherit; font-size: 13px;
 }
-.link-btn:hover { border-color: var(--accent, #2563eb); }
+.link-btn:hover { border-color: var(--accent); }
 </style>

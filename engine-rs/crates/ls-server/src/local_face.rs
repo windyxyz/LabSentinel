@@ -102,6 +102,23 @@ pub fn assets_present(data_dir: &str) -> bool {
     MODELS.iter().all(|model| model.present(&directory))
 }
 
+pub(crate) enum FaceError {
+    GpuPaused(String),
+    Other(String),
+}
+
+impl From<String> for FaceError {
+    fn from(s: String) -> Self {
+        Self::Other(s)
+    }
+}
+
+impl From<&str> for FaceError {
+    fn from(s: &str) -> Self {
+        Self::Other(s.to_string())
+    }
+}
+
 struct ModelCache {
     gpu: bool,
     adapter: Option<i32>,
@@ -150,16 +167,28 @@ impl FaceRuntime {
         }
     }
 
-    pub fn feature(
+    pub(crate) fn feature(
         &self,
         data_dir: &str,
         store: &ls_store::Store,
+        compute: &crate::compute::ComputeRuntime,
         photo: &Photo,
-    ) -> Result<Vec<f32>, String> {
-        let gpu = store.setting_get("infer.use_gpu").ok().flatten().as_deref() != Some("0")
-            && crate::detect::runtime_ep_pref(store) == "dml";
+    ) -> Result<Vec<f32>, FaceError> {
+        let dev = compute
+            .resolve_device(store, "local_face", "本地人脸模型", "local_face")
+            .map_err(FaceError::GpuPaused)?;
+        let gpu = dev.use_gpu();
+        let _inflight_cpu = (!gpu).then(|| compute.enter_inflight_cpu());
+        if !gpu && !compute.allow_cpu_for("local_face") {
+            return Err(FaceError::GpuPaused(
+                "本地人脸模型受限 CPU 授权已撤销，已暂停推理".into(),
+            ));
+        }
         let adapter = gpu.then(ls_infer::ort_session::directml_adapter).flatten();
-        let mut cache = self.model.lock().map_err(|_| "人脸模型暂不可用")?;
+        let mut cache = self
+            .model
+            .lock()
+            .map_err(|_| FaceError::Other("人脸模型暂不可用".into()))?;
         if cache
             .as_ref()
             .is_none_or(|model| model.gpu != gpu || model.adapter != adapter)
@@ -167,9 +196,18 @@ impl FaceRuntime {
             let directory = model_directory(data_dir);
             let files = MODELS.map(|model| directory.join(model.filename));
             for (asset, file) in MODELS.into_iter().zip(&files) {
-                asset.verify(file)?;
+                asset.verify(file).map_err(FaceError::Other)?;
             }
-            let model = LocalFaceModel::load(&files[0], &files[1], gpu)?;
+            let model = LocalFaceModel::load(&files[0], &files[1], gpu).map_err(|err| {
+                if gpu && !crate::compute::is_model_format_or_contract_error(&err) {
+                    let reason = format!("GPU 不可用或人脸模型加载失败（未自动切换 CPU）：{err}");
+                    compute.mark_paused("local_face", "本地人脸模型", "local_face", &reason, None);
+                    FaceError::GpuPaused(reason)
+                } else {
+                    FaceError::Other(err)
+                }
+            })?;
+            compute.clear_paused("local_face");
             *cache = Some(ModelCache {
                 gpu,
                 adapter,
@@ -181,6 +219,7 @@ impl FaceRuntime {
             .expect("model is loaded")
             .model
             .embedding(&photo.bgr, photo.w, photo.h)
+            .map_err(FaceError::Other)
     }
 }
 
@@ -192,18 +231,22 @@ pub struct Photo {
 
 impl Photo {
     pub fn decode(raw: &[u8], bounds: Option<[f32; 4]>) -> Result<Self, String> {
-        Self::decode_cropped(raw, bounds, true)
+        Self::from_frame(
+            std::borrow::Cow::Owned(Self::decode_frame(raw)?),
+            bounds,
+            true,
+        )
     }
 
     pub(super) fn decode_person(raw: &[u8], bounds: Option<[f32; 4]>) -> Result<Self, String> {
-        Self::decode_cropped(raw, bounds, false)
+        Self::from_frame(
+            std::borrow::Cow::Owned(Self::decode_frame(raw)?),
+            bounds,
+            false,
+        )
     }
 
-    fn decode_cropped(
-        raw: &[u8],
-        bounds: Option<[f32; 4]>,
-        face_only: bool,
-    ) -> Result<Self, String> {
+    pub(super) fn decode_frame(raw: &[u8]) -> Result<DynamicImage, String> {
         if raw.is_empty() || raw.len() > MAX_PHOTO {
             return Err("请选择不超过 5 MB 的 JPEG 或 PNG 照片".into());
         }
@@ -223,21 +266,40 @@ impl Photo {
             .unwrap_or(image::metadata::Orientation::NoTransforms);
         let mut image = DynamicImage::from_decoder(decoder).map_err(|_| "照片解码失败")?;
         image.apply_orientation(orientation);
-        if let Some([x1, y1, x2, y2]) = bounds {
-            let height = y2 - y1;
-            let width = x2 - x1;
-            let x_pad = if face_only { width * 0.12 } else { 0.0 };
-            let y_pad = if face_only { height * 0.09 } else { 0.0 };
-            let x = (x1 - x_pad).clamp(0.0, image.width() as f32) as u32;
-            let y = (y1 - y_pad).clamp(0.0, image.height() as f32) as u32;
-            let right = (x2 + x_pad).clamp(0.0, image.width() as f32) as u32;
-            let bottom = (if face_only { y1 + height * 0.46 } else { y2 })
-                .clamp(0.0, image.height() as f32) as u32;
-            if right <= x || bottom <= y {
-                return Err("人物区域无可用人脸画面".into());
-            }
-            image = image.crop_imm(x, y, right - x, bottom - y);
+        Ok(image)
+    }
+
+    pub(super) fn crop_box(
+        image: &DynamicImage,
+        [x1, y1, x2, y2]: [f32; 4],
+        face_only: bool,
+    ) -> Result<(u32, u32, u32, u32), String> {
+        let height = y2 - y1;
+        let width = x2 - x1;
+        let x_pad = if face_only { width * 0.12 } else { 0.0 };
+        let y_pad = if face_only { height * 0.09 } else { 0.0 };
+        let x = (x1 - x_pad).clamp(0.0, image.width() as f32) as u32;
+        let y = (y1 - y_pad).clamp(0.0, image.height() as f32) as u32;
+        let right = (x2 + x_pad).clamp(0.0, image.width() as f32) as u32;
+        let bottom = (if face_only { y1 + height * 0.46 } else { y2 })
+            .clamp(0.0, image.height() as f32) as u32;
+        if right <= x || bottom <= y {
+            return Err("人物区域无可用人脸画面".into());
         }
+        Ok((x, y, right - x, bottom - y))
+    }
+
+    pub(super) fn from_frame(
+        image: std::borrow::Cow<'_, DynamicImage>,
+        bounds: Option<[f32; 4]>,
+        face_only: bool,
+    ) -> Result<Self, String> {
+        let mut image = if let Some(bounds) = bounds {
+            let (x, y, w, h) = Self::crop_box(&image, bounds, face_only)?;
+            image.crop_imm(x, y, w, h)
+        } else {
+            image.into_owned()
+        };
         if image.width() > 1280 || image.height() > 1280 {
             image = image.thumbnail(1280, 1280);
         }
@@ -271,15 +333,15 @@ pub fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-pub fn recognize(
+pub(crate) fn recognize(
     st: &Shared,
     store: &ls_store::Store,
     cfg: &FaceSettings,
     photo: &Photo,
-) -> Result<Option<FaceMatch>, String> {
+) -> Result<Option<FaceMatch>, FaceError> {
     match cfg.active.mode {
         FaceMode::Local if cfg.local_enabled => {
-            let feature = st.faces.feature(&st.data_dir, store, photo)?;
+            let feature = st.faces.feature(&st.data_dir, store, &st.compute, photo)?;
             let templates = store
                 .face_templates(LOCAL_PROFILE, unix_now())
                 .map_err(|_| "无法读取人脸模板")?;
@@ -374,8 +436,7 @@ pub(super) fn review_subject(
     st: &Shared,
     store: &ls_store::Store,
     camera: i64,
-    jpeg: &[u8],
-    bounds: Option<[f32; 4]>,
+    photo: impl FnOnce() -> Result<Photo, String>,
 ) -> Option<FaceMatch> {
     if !camera_allowed(store, camera, FaceMode::Local) {
         return None;
@@ -384,7 +445,7 @@ pub(super) fn review_subject(
     if cfg.active.mode != FaceMode::Local || cfg.active_profile().is_none() {
         return None;
     }
-    let photo = Photo::decode(jpeg, bounds).ok()?;
+    let photo = photo().ok()?;
     let person = recognize(st, store, &cfg, &photo).ok()??;
     (camera_allowed(store, camera, FaceMode::Local)
         && cfg.same_recognition(&FaceSettings::load(store, Path::new(&st.data_dir))))
@@ -444,21 +505,30 @@ pub fn identify_event(
             if !active() {
                 return;
             }
-            if let Ok(Some(person)) = recognize(&st, &store, &cfg, &photo) {
-                if active() {
-                    match target {
-                        MatchTarget::Event(event) => {
-                            let _ = store.save_face_match(
-                                event,
-                                person.id,
-                                person.similarity,
-                                unix_now(),
-                            );
-                        }
-                        MatchTarget::Alert(track) => {
-                            publish_match_alert(&st, &store, camera, track, &person);
+            match recognize(&st, &store, &cfg, &photo) {
+                Ok(Some(person)) => {
+                    if active() {
+                        match target {
+                            MatchTarget::Event(event) => {
+                                let _ = store.save_face_match(
+                                    event,
+                                    person.id,
+                                    person.similarity,
+                                    unix_now(),
+                                );
+                            }
+                            MatchTarget::Alert(track) => {
+                                publish_match_alert(&st, &store, camera, track, &person);
+                            }
                         }
                     }
+                }
+                Ok(None) => {}
+                Err(FaceError::GpuPaused(reason)) => {
+                    crate::logger::warn(&format!("[face] cam-{camera} 暂停人脸识别: {reason}"));
+                }
+                Err(FaceError::Other(err)) => {
+                    crate::logger::warn(&format!("[face] cam-{camera} 识别失败: {err}"));
                 }
             }
         });
@@ -504,48 +574,6 @@ fn publish_match_alert(
         crate::worker::EventSink::new(Arc::clone(st))
             .publish_committed_mqtt(store, id, &event, false);
     }
-}
-
-pub fn start_retention(st: Shared) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let st = Arc::clone(&st);
-            let _ = tokio::task::spawn_blocking(move || {
-                let Ok(_guard) = st.faces.library_lock.try_lock() else {
-                    return;
-                };
-                let Ok(store) = ls_store::Store::open(&st.db_path) else {
-                    return;
-                };
-                let Ok(people) = store.face_people() else {
-                    return;
-                };
-                let cfg = FaceSettings::load(&store, Path::new(&st.data_dir));
-                let now = unix_now();
-                for person in people
-                    .iter()
-                    .filter(|person| person.removing || person.expires_at <= now)
-                {
-                    let _ = crate::handlers::faces::remove_person(&st, &store, &cfg, person);
-                }
-                for (profile, remote) in store.face_remote_removals().unwrap_or_default() {
-                    if let Some(client) = cfg
-                        .api(&profile)
-                        .and_then(|p| p.client(Path::new(&st.data_dir)).ok())
-                    {
-                        if client.delete_person(&remote).is_ok() {
-                            let _ = store.clear_face_remote_removal(&profile, &remote);
-                        }
-                    }
-                }
-                let _ = store.prune_face_matches();
-            })
-            .await;
-        }
-    });
 }
 
 #[cfg(test)]

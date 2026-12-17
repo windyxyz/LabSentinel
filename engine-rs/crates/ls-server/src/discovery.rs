@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 const WS_MULTICAST_ADDR: &str = "239.255.255.250";
 const WS_PORT: u16 = 3702;
-const CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Probe 模板（与 Python `_PROBE_TMPL` 同形；MessageID 每次随机）
 fn probe_message() -> String {
@@ -158,24 +157,120 @@ fn ws_discover(timeout_s: u64) -> Vec<serde_json::Value> {
     found.into_values().collect()
 }
 
-/// 30s 进程缓存（与 Python get_devices 同语义；refresh 强制重发）。
-pub fn get_devices(timeout_s: u64, refresh: bool) -> Vec<serde_json::Value> {
-    static CACHE: std::sync::Mutex<Option<(Instant, Vec<serde_json::Value>)>> =
-        std::sync::Mutex::new(None);
-    let mut guard = match CACHE.lock() {
-        Ok(g) => g,
-        Err(_) => return Vec::new(),
+/// 返回本机推荐的 `/24` 局域网网段列表（供前端「局域网发现」预填，由用户确认或修改后再扫描）。
+pub fn local_subnets() -> Vec<String> {
+    lan_addresses()
+        .into_iter()
+        .filter_map(|ip| {
+            let v4: Ipv4Addr = ip.parse().ok()?;
+            let o = v4.octets();
+            Some(format!("{}.{}.{}.0/24", o[0], o[1], o[2]))
+        })
+        .collect()
+}
+
+/// 解析并校验用户指定的目标网段/IP 范围（支持单 IP、`a.b.c.0/24`、`a.b.c.10-50`、`a.b.c.10-a.b.c.50`）。
+/// 硬上限 254 个私网主机，严禁 `/16` 大范围盲扫或公网扫描。
+pub fn parse_target_subnet(target: &str) -> Result<(u32, u32), String> {
+    let raw = target.trim();
+    if raw.is_empty() {
+        return Err("请先指定要扫描的局域网目标网段（例如 192.168.1.0/24）".into());
+    }
+    let (start, end) = if let Some((base, prefix)) = raw.split_once('/') {
+        let ip: Ipv4Addr = base
+            .trim()
+            .parse()
+            .map_err(|_| "网段 IP 格式无效，示例：192.168.1.0/24".to_string())?;
+        let bits: u32 = prefix
+            .trim()
+            .parse()
+            .map_err(|_| "掩码前缀无效（仅支持 /24 ~ /32）".to_string())?;
+        if !(24..=32).contains(&bits) {
+            return Err("为避免大范围扫描，网段掩码仅允许 /24 至 /32（最多 254 台主机）".into());
+        }
+        let mask = if bits == 32 {
+            !0u32
+        } else {
+            !0u32 << (32 - bits)
+        };
+        let net = u32::from(ip) & mask;
+        let bcast = net | !mask;
+        if bits == 32 {
+            (net, net)
+        } else {
+            (net + 1, bcast.saturating_sub(1))
+        }
+    } else if let Some((left, right)) = raw.split_once('-') {
+        let a: Ipv4Addr = left
+            .trim()
+            .parse()
+            .map_err(|_| "起始 IP 格式无效，示例：192.168.1.10-192.168.1.50".to_string())?;
+        let b: Ipv4Addr = if let Ok(full) = right.trim().parse::<Ipv4Addr>() {
+            full
+        } else if let Ok(last) = right.trim().parse::<u8>() {
+            let o = a.octets();
+            Ipv4Addr::new(o[0], o[1], o[2], last)
+        } else {
+            return Err("结束 IP 格式无效".into());
+        };
+        let (u1, u2) = (u32::from(a), u32::from(b));
+        if u2 < u1 {
+            return Err("结束 IP 不能小于起始 IP".into());
+        }
+        (u1, u2)
+    } else {
+        let ip: Ipv4Addr = raw
+            .parse()
+            .map_err(|_| "目标格式无效，支持单 IP、/24 网段或 IP 范围".to_string())?;
+        let u = u32::from(ip);
+        (u, u)
     };
-    if !refresh {
-        if let Some((ts, devs)) = guard.as_ref() {
-            if !devs.is_empty() && ts.elapsed() < CACHE_TTL {
-                return devs.clone();
+    if end - start >= 254 {
+        return Err("单次扫描范围不得超过 254 个地址，请缩小目标网段".into());
+    }
+    if !is_lan(Ipv4Addr::from(start)) || !is_lan(Ipv4Addr::from(end)) {
+        return Err("仅允许扫描局域网私网段（10/8、172.16/12、192.168/16、169.254/16）".into());
+    }
+    Ok((start, end))
+}
+
+/// 仅针对用户指定的目标网段执行局域网摄像头发现：
+/// 1) 发送 WS-Discovery 并严格按目标网段过滤应答；
+/// 2) 当用户指定较小范围（≤32 IP）时补充定向 TCP 554 端口探测，不做大范围扫网。
+pub fn scan_subnet(target: &str, timeout_s: u64) -> Result<Vec<serde_json::Value>, String> {
+    let (start, end) = parse_target_subnet(target)?;
+    let mut found: std::collections::BTreeMap<String, serde_json::Value> = Default::default();
+    for dev in ws_discover(timeout_s.clamp(1, 5)) {
+        if let Some(ip_s) = dev.get("ip").and_then(|v| v.as_str()) {
+            if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
+                let u = u32::from(ip);
+                if u >= start && u <= end {
+                    found.insert(ip_s.to_string(), dev);
+                }
             }
         }
     }
-    let devs = ws_discover(timeout_s);
-    *guard = Some((Instant::now(), devs.clone()));
-    devs
+    if end - start < 32 {
+        for u in start..=end {
+            let ip = Ipv4Addr::from(u);
+            let ip_s = ip.to_string();
+            if found.contains_key(&ip_s) {
+                continue;
+            }
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((ip, 554)),
+                Duration::from_millis(250),
+            )
+            .is_ok()
+            {
+                found.insert(
+                    ip_s.clone(),
+                    serde_json::json!({"ip": ip_s, "name": "RTSP 设备", "url": format!("rtsp://{ip_s}:554/")}),
+                );
+            }
+        }
+    }
+    Ok(found.into_values().collect())
 }
 
 /// 本机局域网 IPv4（std 无接口枚举：UDP connect 公网地址取默认路由 IP）。
@@ -248,52 +343,72 @@ pub fn probe_host(
     }
     // ffprobe 增强：凭证只用于本次 URL；错误信息不得包含 url
     let ff = ls_core::bin::find("ffprobe");
-    let url = if let Some(u) = username {
-        let q = |s: &str| {
-            s.replace('%', "%25")
-                .replace(':', "%3A")
-                .replace('/', "%2F")
-        };
-        format!("rtsp://{}:{}@{ip}:{port}/", q(u), q(password.unwrap_or("")))
-    } else {
-        format!("rtsp://{ip}:{port}/")
+    let mut parsed_url = match ::url::Url::parse(&format!("rtsp://{ip}:{port}/")) {
+        Ok(u) => u,
+        Err(_) => return out,
     };
-    let Ok(mut child) = std::process::Command::new(&ff)
-        .args([
-            "-v",
-            "error",
-            "-rtsp_transport",
-            "tcp",
-            "-show_entries",
-            "stream=codec_name,width,height,avg_frame_rate",
-            "-of",
-            "json",
-            &url,
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
+    if let Some(u) = username {
+        let _ = parsed_url.set_username(u);
+        let _ = parsed_url.set_password(password);
+    }
+    let url = parsed_url.to_string();
+    let mut cmd = std::process::Command::new(&ff);
+    cmd.args([
+        "-v",
+        "error",
+        "-rtsp_transport",
+        "tcp",
+        "-show_entries",
+        "stream=codec_name,width,height,avg_frame_rate",
+        "-of",
+        "json",
+        &url,
+    ])
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(mut child) = cmd.spawn() else {
         return out;
     };
+    // 独立线程排空 stdout 防止 ffprobe 写满 OS 管道缓冲造成 try_wait 死锁
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
     let deadline = Duration::from_secs(6);
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if !status.success() => return out,
+            Ok(Some(status)) if !status.success() => {
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                return out;
+            }
             Ok(Some(_)) => break,
             Ok(None) if started.elapsed() > deadline => {
                 let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
                 return out;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
             Err(_) => return out,
         }
     }
-    let Ok(out_bytes) = child.wait_with_output() else {
-        return out;
-    };
-    let Ok(j) = serde_json::from_slice::<serde_json::Value>(&out_bytes.stdout) else {
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let Ok(j) = serde_json::from_slice::<serde_json::Value>(&stdout_bytes) else {
         return out;
     };
     let Some(streams) = j.get("streams").and_then(|v| v.as_array()) else {

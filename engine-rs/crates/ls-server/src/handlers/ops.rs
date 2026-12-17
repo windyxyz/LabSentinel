@@ -7,7 +7,6 @@ use axum::extract::{Path as AxPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 pub(crate) async fn backups_run(State(st): State<Shared>) -> Response {
     if !st.jobs.trigger_backup() {
@@ -18,33 +17,6 @@ pub(crate) async fn backups_run(State(st): State<Shared>) -> Response {
 
 pub(crate) async fn backups_status(State(st): State<Shared>) -> Json<Value> {
     Json(st.jobs.backup_status())
-}
-
-pub(crate) async fn maintenance_status(State(st): State<Shared>) -> Response {
-    let jobs = Arc::clone(&st.jobs);
-    match tokio::task::spawn_blocking(move || jobs.maintenance_status()).await {
-        Ok(Ok(v)) => Json(v).into_response(),
-        _ => server_err(),
-    }
-}
-
-pub(crate) async fn maintenance_preview(State(st): State<Shared>) -> Response {
-    let jobs = Arc::clone(&st.jobs);
-    match tokio::task::spawn_blocking(move || jobs.preview_cleanup()).await {
-        Ok(Ok(v)) => Json(v).into_response(),
-        _ => server_err(),
-    }
-}
-
-pub(crate) async fn maintenance_cleanup(State(st): State<Shared>) -> Response {
-    let jobs = Arc::clone(&st.jobs);
-    match tokio::task::spawn_blocking(move || jobs.run_cleanup()).await {
-        Ok(Ok(stats)) => match serde_json::to_value(stats) {
-            Ok(v) => Json(v).into_response(),
-            Err(_) => server_err(),
-        },
-        _ => server_err(),
-    }
 }
 
 pub(crate) async fn escalation_status(State(st): State<Shared>) -> Response {
@@ -64,7 +36,7 @@ pub(crate) async fn audit_list(
     let offset: i64 = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
     let action = q.get("action").map(|s| s.as_str());
     let actor = q.get("actor").map(|s| s.as_str());
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let (rows, total) = s.audit_list(limit, offset, action, actor)?;
         Ok(Json(json!({"items": rows.iter().map(|r| json!({
                 "id": r.id, "ts": r.ts, "request_id": r.request_id, "actor": r.actor,
@@ -87,11 +59,11 @@ pub(crate) async fn deliveries_list(
         let Ok(event_id) = event.parse::<i64>() else {
             return detail_err(StatusCode::BAD_REQUEST, "事件编号格式不正确").into_response();
         };
-        return with_store(&st, |s| {
+        return with_read_store(&st, |s| {
             Ok(Json(json!(s.event_deliveries(event_id, status, limit)?)))
         });
     }
-    with_store(&st, |s| Ok(Json(json!(s.deliveries(status, limit)?))))
+    with_read_store(&st, |s| Ok(Json(json!(s.deliveries(status, limit)?))))
 }
 
 pub(crate) async fn retry_delivery(State(st): State<Shared>, AxPath(did): AxPath<i64>) -> Response {
@@ -113,13 +85,23 @@ pub(crate) async fn silences_list(
         .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
     let now_dt = ls_core::time::local_now_civil();
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let rows = s.silences()?;
         let out: Vec<Value> = rows
             .iter()
             .filter_map(|x| {
                 let rem_s = ls_core::time::parse_local_datetime(&x.until_ts)
-                    .map(|u| ls_core::time::diff_minutes(u, now_dt) * 60)
+                    .map(|u| {
+                        now_dt
+                            .until(u)
+                            .map(|span| {
+                                span.get_seconds()
+                                    + span.get_minutes() * 60
+                                    + i64::from(span.get_hours()) * 3600
+                                    + i64::from(span.get_days()) * 86400
+                            })
+                            .unwrap_or_else(|_| ls_core::time::diff_minutes(u, now_dt) * 60)
+                    })
                     .unwrap_or(0)
                     .max(0);
                 if active_only && rem_s <= 0 {
@@ -136,16 +118,59 @@ pub(crate) async fn silences_list(
     })
 }
 
-pub(crate) async fn add_silence(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
-    let scope = body
-        .get("scope")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if scope.is_empty() {
-        return detail_err(StatusCode::UNPROCESSABLE_ENTITY, "scope 必填").into_response();
+#[derive(Clone, Copy)]
+pub(crate) enum SilenceTarget<'a> {
+    Camera(i64),
+    Global,
+    Level(i64),
+    Type(&'a str),
+}
+
+impl<'a> SilenceTarget<'a> {
+    pub(crate) fn parse(scope: &str, target: Option<&'a str>) -> Option<Self> {
+        match (scope, target) {
+            ("global" | "all", _) => Some(Self::Global),
+            ("camera", Some(target)) => {
+                let id = target.parse::<i64>().ok()?;
+                (id > 0 && target == id.to_string()).then_some(Self::Camera(id))
+            }
+            ("level", Some("1")) => Some(Self::Level(1)),
+            ("level", Some("2")) => Some(Self::Level(2)),
+            ("level", Some("3")) => Some(Self::Level(3)),
+            ("type", Some(target)) if !target.trim().is_empty() => Some(Self::Type(target)),
+            _ => None,
+        }
     }
-    let target = body.get("target").and_then(|v| v.as_str());
+
+    pub(crate) fn fields(self) -> (&'static str, Option<String>) {
+        match self {
+            Self::Camera(id) => ("camera", Some(id.to_string())),
+            Self::Global => ("global", None),
+            Self::Level(level) => ("level", Some(level.to_string())),
+            Self::Type(kind) => ("type", Some(kind.to_owned())),
+        }
+    }
+
+    pub(crate) fn save(
+        self,
+        store: &ls_store::Store,
+        reason: Option<&str>,
+        until: &str,
+    ) -> rusqlite::Result<i64> {
+        let (scope, target) = self.fields();
+        store.add_silence(scope, target.as_deref(), reason, until)
+    }
+}
+
+pub(crate) async fn add_silence(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
+    let Some(target) = SilenceTarget::parse(
+        body.get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        body.get("target").and_then(Value::as_str),
+    ) else {
+        return detail_err(StatusCode::UNPROCESSABLE_ENTITY, "静默范围或目标无效").into_response();
+    };
     let reason = body.get("reason").and_then(|v| v.as_str());
     let until = body
         .get("until_ts")
@@ -169,7 +194,7 @@ pub(crate) async fn add_silence(State(st): State<Shared>, Json(body): Json<Value
         .into_response();
     }
     with_store(&st, |s| {
-        let sid = s.add_silence(&scope, target, reason, &until)?;
+        let sid = target.save(s, reason, &until)?;
         Ok(Json(json!({"id": sid, "until_ts": until})).into_response())
     })
 }
@@ -185,7 +210,7 @@ pub(crate) async fn delete_silence(State(st): State<Shared>, AxPath(sid): AxPath
 }
 
 pub(crate) async fn calendar_list(State(st): State<Shared>) -> Response {
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let rows = s.calendar_exceptions()?;
         Ok(Json(
             rows.iter()

@@ -31,9 +31,8 @@ function syncFromHash() {
 onBeforeUnmount(() => window.removeEventListener('hashchange', syncFromHash))
 function pick(id) {
   seg.value = id
-  // 分段同步进 hash（刷新/分享保留），不触发 App 层重定向
   const tab = window.location.hash.split('/')[1] || 'sources'
-  window.history.replaceState(null, '', `#/${tab}/${id}`)
+  window.history.pushState(null, '', `#/${tab}/${id}`)
 }
 </script>
 

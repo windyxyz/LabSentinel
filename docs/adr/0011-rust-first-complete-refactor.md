@@ -21,7 +21,7 @@
    过渡期缺陷修复（P1/P2 级）与行为契约参照，不再新增功能。
 3. **豁免清单（确实无法重构，逐项确认后固化）**：
    - `tools/` 训练与数据飞轮生态（ultralytics/torch——Rust 无等价训练栈，且
-     `tools/README-ENGINE-BOUNDARY.md` 已宣告其长期 Python 属性）；`scripts/` 下的
+     [离线工具说明](../../tools/README.md)）；`scripts/` 下的
      构建/验收支具同理（Python 仅作开发工具，不进分发）；
    - OpenVINO 推理后端（Rust 无官方绑定；CPU 用 tract、GPU 用 ort load-dynamic
      的 DML/CUDA 替代，OpenVINO 随 L4 退役并在文档标注）；
@@ -30,11 +30,11 @@
      `labsentinel-server --archive/--rollback` 承担），见执行结果。
 4. **灰度机制保留**：`analyzer_default` 开关与 Python 回退路径在过渡期不动；
    翻转条件从「N+1 版本」改为「RA1 验收通过」。
-5. **行为契约单一事实源**：`docs/openapi.json` 快照 + `proto/analyzer.proto` +
+5. **行为契约单一事实源**：`docs/openapi.json`（gRPC 契约已退役） +
    Python CameraWorker 生命周期语义；Rust 侧对齐以黄金语料向量为准
    （ls-infer/ls-track 的 vectors.rs 契约测试不回退）。
 
-## 分阶段路线（验收标准见 docs/plan/rust-first-roadmap-2026-11-13.md）
+## 历史执行路线（不作为当前计划）
 
 | 阶段 | 内容 | 退出条件 |
 |---|---|---|

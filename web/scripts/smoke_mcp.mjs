@@ -1,7 +1,6 @@
 // Run the MCP acceptance matrix on an isolated Windows package using the official client.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { access, copyFile, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -25,7 +24,6 @@ const temp = await realpath(tmpdir())
 const work = await mkdtemp(join(temp, 'labsentinel-mcp-'))
 const data = join(work, 'data')
 const dbPath = join(data, 'labsentinel.db')
-const admin = randomBytes(32).toString('hex')
 const clients = []
 const verifiedWrites = []
 let app, appExit, base
@@ -49,11 +47,21 @@ async function until(action, label, timeout = 25_000) {
 async function adminCall(path, method = 'GET', body, expected = 200) {
   const response = await fetch(base + path, {
     method, signal: AbortSignal.timeout(8000),
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': admin },
+    headers: { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   assert.equal(response.status, expected, method + ' ' + path)
   return response.status === 204 ? null : response.json()
+}
+
+async function consentPausedCpuIfNeeded() {
+  const cfg = await adminCall('/api/detect/config')
+  const paused = Array.isArray(cfg?.runtime?.compute?.paused_tasks) ? cfg.runtime.compute.paused_tasks : []
+  if (!paused.length) return
+  await adminCall('/api/detect/runtime/cpu-consent', 'POST', {
+    task_ids: paused.map(t => t.task_id),
+    cap_percent: 50,
+  })
 }
 
 async function rawRpc(headers = {}) {
@@ -106,6 +114,7 @@ async function fixtureCamera(name) {
   await copyFile(photo, join(folder, 'sample.jpg'))
   const { id } = await adminCall('/api/cameras', 'POST', { type: 'folder', name, source: folder, autostart: true })
   const event = await until(async () => {
+    await consentPausedCpuIfNeeded()
     const checks = await adminCall('/api/events?category=check&camera_id=' + id)
     return array(checks, 'check events').find(row => row.type === 'photo_check')
   }, 'fixture event')
@@ -142,7 +151,7 @@ try {
   Object.assign(env, {
     LS_HOST: '127.0.0.1', LS_PORT: new URL(base).port, LS_DATA_DIR: data,
     LS_DB_PATH: dbPath, LS_INSTALL_DIR: pkg, LS_WEB_DIST: join(pkg, 'web'),
-    LS_GPU: '0', LS_AUTH_READ_PROTECTED: '1', LS_ADMIN_TOKEN: admin,
+    LS_GPU: '0',
     LS_LAUNCHER_NO_BROWSER: '1', LS_FFMPEG: join(pkg, 'tools', 'ffmpeg', 'ffmpeg.exe'),
     ORT_DYLIB_PATH: join(pkg, 'onnxruntime.dll'),
   })
@@ -156,7 +165,7 @@ try {
   await policy({ enabled: true })
   assert.equal((await rawRpc()).status, 401)
   assert.equal((await rawRpc({ Authorization: 'Bearer lsmcp_' + 'X'.repeat(43) })).status, 401)
-  assert.equal((await rawRpc({ Cookie: 'ls_session=fixture' })).status, 401)
+  assert.equal((await rawRpc({ Cookie: 'ls_remote=fixture' })).status, 401)
 
   const camera = await fixtureCamera('allowed')
   const outside = await fixtureCamera('outside')
@@ -168,7 +177,7 @@ try {
   const auth = { Authorization: 'Bearer ' + read.token }
   assert.equal((await rawRpc({ ...auth, Origin: 'https://other.example' })).status, 403)
   assert.equal((await rawRpc({ ...auth, Forwarded: 'for=192.0.2.1' })).status, 403)
-  assert.equal((await rawRpc({ ...auth, Cookie: 'ls_session=fixture' })).status, 401)
+  assert.equal((await rawRpc({ ...auth, Cookie: 'ls_remote=fixture' })).status, 401)
   const reader = await connect(read.token)
   const eventArg = { event_id: camera.event }
   const cameraArg = { camera_id: camera.id }

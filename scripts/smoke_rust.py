@@ -47,12 +47,22 @@ def http_post(url: str, obj: dict, timeout: float = 3.0, *, method: str = "POST"
 
 
 def check_vulkan_runtime(base: str, sandbox: Path, timeout: int, mode: str) -> str:
+    import urllib.error
     config = f"{base}/api/detect/config"
     runtime = json.loads(http_get(config)[1])["runtime"]
     if not runtime["vulkan_available"]:
-        raise ValueError("灰度验收包未提供 Vulkan 运行时")
+        raise ValueError("统一双包未提供 Vulkan 运行时")
+    try:
+        http_post(config, {"runtime": {"backend": "cpu", "gpu_id": "auto"}}, method="PUT")
+    except urllib.error.HTTPError as err:
+        if err.code != 422:
+            raise ValueError(f"设置裸 cpu 后端应被 422 拦截，实际 HTTP {err.code}") from err
+    else:
+        raise ValueError("设置裸 cpu 后端未被拒绝（LS-000 要求仅限当次知情同意兜底）")
+
     gpu_id = "auto" if mode == "active" else "vulkan:2147483647"
     physical = mode in ("luid", "uuid")
+    has_gpu = bool((runtime.get("compute") or {}).get("gpu_available"))
     if physical:
         matched = next((adapter for adapter in runtime["adapters"]
                         if isinstance(adapter.get("gpu_id"), str)
@@ -75,13 +85,20 @@ def check_vulkan_runtime(base: str, sandbox: Path, timeout: int, mode: str) -> s
         "name": "Vulkan 灰度验收", "type": "folder", "source": str(source), "autostart": True,
     })
     camera = json.loads(body)["id"]
+    task_id = f"camera:{camera}"
 
-    def wait_for_check(allowed_devices: set[str], photos: int) -> dict:
+    def wait_for_check(allowed_devices: set[str], photos: int, allow_pause_consent: bool = False) -> dict:
         deadline = time.monotonic() + timeout
         devices = {}
+        consented = False
         while time.monotonic() < deadline:
-            runtime = json.loads(http_get(config)[1])["runtime"]
-            devices = next((row for row in runtime["camera_devices"] if row["camera_id"] == camera), {})
+            runtime_now = json.loads(http_get(config)[1])["runtime"]
+            paused = (runtime_now.get("compute") or {}).get("paused_tasks") or []
+            if allow_pause_consent and not consented and any(t.get("task_id") == task_id for t in paused):
+                http_post(f"{base}/api/detect/runtime/cpu-consent", {"task_ids": [task_id], "cap_percent": 50})
+                allowed_devices = allowed_devices | {"CPU"}
+                consented = True
+            devices = next((row for row in runtime_now["camera_devices"] if row["camera_id"] == camera), {})
             if devices.get("person") in allowed_devices and devices.get("ppe") in allowed_devices:
                 _, response = http_get(f"{base}/api/folder-images?camera_id={camera}&limit={photos}")
                 items = json.loads(response)["items"]
@@ -91,16 +108,12 @@ def check_vulkan_runtime(base: str, sandbox: Path, timeout: int, mode: str) -> s
         raise ValueError(f"未证实人员和 PPE 使用 {sorted(allowed_devices)} 并完成照片识别，实际 {devices}")
 
     try:
-        allowed = {"Vulkan(GPU)"} if mode == "active" or physical else {"DirectML(GPU)", "CPU"}
-        first = wait_for_check(allowed, photos=1)
-        _, result = http_post(config, {"runtime": {"backend": "cpu", "gpu_id": "auto"}}, method="PUT")
-        if json.loads(result)["restarted"] != 1:
-            raise ValueError("切换 CPU 后没有软重启运行中的图片分析源")
-        shutil.copyfile(photo, source / "cpu.jpg")
-        second = wait_for_check({"CPU"}, photos=2)
-        return f"人员 {first['person']} → {second['person']}，PPE {first['ppe']} → {second['ppe']}，两次照片检查均有识别结果"
+        allowed = {"Vulkan(GPU)"} if mode == "active" or physical else {"Vulkan(GPU)", "DirectML(GPU)"}
+        first = wait_for_check(allowed, photos=1, allow_pause_consent=(mode == "fallback" and not has_gpu))
+        return f"裸 CPU 拦截 422 通过；人员={first['person']}，PPE={first['ppe']}"
     finally:
         http_post(f"{base}/api/cameras/{camera}/stop", {})
+        http_post(f"{base}/api/detect/runtime/retry-gpu", {})
 
 
 def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> tuple[bool, str]:
@@ -148,15 +161,36 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
             )
         try:
             _, body = http_get(f"{base}/api/models/ppe/status")
-            previous = json.loads(body)
-            check_photo_rules(base, sandbox, sample, timeout)
-            _, body = http_get(f"{base}/api/models/ppe/status")
-            after = json.loads(body)
-            if after["source"] != "bundled" or after["loaded_sources"] <= previous["loaded_sources"] or not after["warning"]:
-                raise ValueError("自定义文件缺失后，随包 PPE 未真实接管或状态未显示回退")
+            broken = json.loads(body)
+            if broken.get("source") != "custom" or broken.get("installed") is not False or not broken.get("warning"):
+                raise ValueError(f"自定义 PPE 缺失后状态应清晰报错而不静默回退随包模型：{broken}")
+            broken_folder = sandbox / "broken-ppe-photo"
+            broken_folder.mkdir()
+            shutil.copyfile(sample, broken_folder / "person.jpg")
+            _, body = http_post(f"{base}/api/cameras", {
+                "name": "缺失自定义PPE验收", "type": "folder", "source": str(broken_folder), "autostart": False,
+            })
+            broken_cid = json.loads(body)["id"]
+            http_post(f"{base}/api/cameras/{broken_cid}/start", {})
+            broken_deadline = time.monotonic() + timeout
+            broken_state = ""
+            while time.monotonic() < broken_deadline:
+                _, st_body = http_get(f"{base}/api/cameras/{broken_cid}/status")
+                broken_state = json.loads(st_body)["status"]
+                if broken_state == "model_error":
+                    break
+                time.sleep(0.25)
+            else:
+                raise ValueError(f"自定义 PPE 缺失后相机未进入 model_error，实际状态：{broken_state}")
+            http_post(f"{base}/api/cameras/{broken_cid}/stop", {})
         finally:
             with db:
                 db.execute("DELETE FROM app_settings WHERE key='ppe_model'")
+    _, body = http_get(f"{base}/api/models/ppe/status")
+    restored = json.loads(body)
+    if restored.get("source") != "bundled" or not restored.get("installed"):
+        raise ValueError(f"清除失效自定义 PPE 配置后未能恢复随包 PPE：{restored}")
+    check_photo_rules(base, sandbox, sample, timeout)
 
     ffmpeg = pkg / "tools" / "ffmpeg" / "ffmpeg.exe"
     clip = sandbox / "发布验收视频.mp4"
@@ -190,8 +224,8 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
     if len(events) != 1 or events[0]["type"] != "video_check" or events[0]["status"] != "recorded":
         return False, "无规则视频只应有一条检查记录"
     _, image = http_get(f"{base}/api/events/{events[0]['id']}/snapshot")
-    if not events[0]["has_snapshot"] or image[:4] != b"RIFF" or image[8:12] != b"WEBP":
-        return False, "视频检查记录没有可预览的 WebP 截图"
+    if not events[0]["has_snapshot"] or not image.startswith(b"\xff\xd8"):
+        return False, "视频检查记录没有可预览的 JPEG 截图"
     if hashlib.sha256(image).hexdigest() != events[0]["snapshot_sha256"]:
         return False, "视频检查截图与记录摘要不符"
 
@@ -229,7 +263,7 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int) -> t
                 return False, "视频告警没有与截图对应的检测框或区域"
             _, thumb = http_get(f"{event_url}/thumb")
             if not thumb.startswith(b"\xff\xd8"):
-                return False, "WebP 告警未生成兼容的 JPEG 缩略图"
+                return False, "告警未生成兼容的 JPEG 缩略图"
             http_post(f"{base}/api/cameras/{video_id}/masks", {
                 "name": "只用于验收的目标遮罩", "kind": "object_filter",
                 "polygon": [[0, 0], [1280, 0], [1280, 720], [0, 720]],
@@ -592,7 +626,9 @@ def main() -> int:
             runtime = json.loads(body_runtime).get("runtime", {})
             adapters = runtime.get("adapters")
             expected_vulkan = (pkg / "vulkan" / "ncnn.dll.xz").is_file()
-            runtime_ok = (runtime.get("ep") in {"cpu", "dml"} and isinstance(adapters, list)
+            runtime_ok = (runtime.get("ep") in {"cpu", "dml", "vulkan", "gpu_paused", "none"}
+                          and isinstance(adapters, list)
+                          and isinstance(runtime.get("compute"), dict)
                           and runtime.get("vulkan_available", False) is expected_vulkan)
             vulkan_count = sum(adapter.get("vulkan_index") is not None for adapter in adapters or [])
             ok4 = st == 200 and j.get("backend") == "rust" and ver_ok and ppe_ok and runtime_ok
@@ -630,41 +666,73 @@ def main() -> int:
                 print(f"[FAIL] Vulkan 灰度 {a.vulkan_validation} —— {error}")
                 ok_all = False
 
+        # 遵照 LS-000：默认走真实 GPU 路径；仅在无物理 GPU 的无头 CI 上通过受限 CPU 知情同意接口
+        # 放行全部检测阶段（含照片/视频检测、实验室规则/助手、近景口罩对照），全部结束后统一撤回。
+        has_gpu = True
+        consent_stop = __import__("threading").Event()
+        consent_thread = None
+        if ok3:
+            try:
+                _, cfg_body = http_get(f"{base}/api/detect/config", timeout=8)
+                has_gpu = bool(((json.loads(cfg_body).get("runtime") or {}).get("compute") or {}).get("gpu_available"))
+            except (OSError, ValueError):
+                has_gpu = False
+            if not has_gpu:
+                def _consent_paused_tasks() -> None:
+                    while not consent_stop.is_set():
+                        try:
+                            _, b = http_get(f"{base}/api/detect/config", timeout=3)
+                            paused = [
+                                t["task_id"]
+                                for t in (((json.loads(b).get("runtime") or {}).get("compute") or {}).get("paused_tasks") or [])
+                                if t.get("task_id")
+                            ]
+                            if paused:
+                                http_post(f"{base}/api/detect/runtime/cpu-consent", {"task_ids": paused, "cap_percent": 50})
+                        except OSError:
+                            pass
+                        consent_stop.wait(0.5)
+                consent_thread = __import__("threading").Thread(target=_consent_paused_tasks, daemon=True)
+                consent_thread.start()
+
         try:
-            if ok3:
-                db_path = sandbox / "data" / "labsentinel.db"
-                with closing(sqlite3.connect(db_path)) as db, db:
-                    db.executemany(
-                        "INSERT INTO app_settings(key,value,updated_ts) VALUES(?,'cpu',datetime('now')) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                        [("runtime.ep",), ("runtime.backend",)],
-                    )
-                detection_ok, detection_detail = check_file_detection(base, pkg, sandbox, a.timeout)
-            else:
-                detection_ok, detection_detail = False, "服务未就绪"
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError, sqlite3.Error) as error:
-            detection_ok, detection_detail = False, str(error)
-        print(f"[{'PASS' if detection_ok else 'FAIL'}] 6 随包照片与视频检测 —— {detection_detail}")
-        ok_all &= detection_ok
-
-        # Keep the new acceptance checks as a gate for every later package too.
-        release_core = want_ver.split("+", 1)[0].split("-", 1)[0].split(".")
-        has_lab_rules = all(part.isascii() and part.isdecimal() for part in release_core) and tuple(map(int, release_core)) >= (0, 7, 5)
-        if detection_ok and has_lab_rules:
             try:
-                detail = check_lab_rules_and_assistant(base, pkg, sandbox, a.timeout)
-                print(f"[PASS] 0.7.5 实验室规则与安全助手 —— {detail}")
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-                print(f"[FAIL] 0.7.5 实验室规则与安全助手 —— {error}")
-                ok_all = False
+                if ok3:
+                    detection_ok, detection_detail = check_file_detection(base, pkg, sandbox, a.timeout)
+                else:
+                    detection_ok, detection_detail = False, "服务未就绪"
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError, sqlite3.Error) as error:
+                detection_ok, detection_detail = False, str(error)
+            print(f"[{'PASS' if detection_ok else 'FAIL'}] 6 随包照片与视频检测 —— {detection_detail}")
+            ok_all &= detection_ok
 
-        if detection_ok and a.mask_fixture is not None:
-            try:
-                check_close_mask(base, pkg, sandbox, a.mask_fixture.resolve(strict=True), a.timeout)
-                print("[PASS] 近景口罩对照 —— 启用后，照片与视频均生成带截图的未戴口罩告警")
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-                print(f"[FAIL] 近景口罩对照 —— {error}")
-                ok_all = False
+            # Keep the new acceptance checks as a gate for every later package too.
+            release_core = want_ver.split("+", 1)[0].split("-", 1)[0].split(".")
+            has_lab_rules = all(part.isascii() and part.isdecimal() for part in release_core) and tuple(map(int, release_core)) >= (0, 7, 5)
+            if detection_ok and has_lab_rules:
+                try:
+                    detail = check_lab_rules_and_assistant(base, pkg, sandbox, a.timeout)
+                    print(f"[PASS] 0.7.5 实验室规则与安全助手 —— {detail}")
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                    print(f"[FAIL] 0.7.5 实验室规则与安全助手 —— {error}")
+                    ok_all = False
+
+            if detection_ok and a.mask_fixture is not None:
+                try:
+                    check_close_mask(base, pkg, sandbox, a.mask_fixture.resolve(strict=True), a.timeout)
+                    print("[PASS] 近景口罩对照 —— 启用后，照片与视频均生成带截图的未戴口罩告警")
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                    print(f"[FAIL] 近景口罩对照 —— {error}")
+                    ok_all = False
+        finally:
+            consent_stop.set()
+            if consent_thread is not None:
+                consent_thread.join(timeout=3)
+            if ok3 and not has_gpu:
+                try:
+                    http_post(f"{base}/api/detect/runtime/retry-gpu", {})
+                except OSError:
+                    pass
 
         # [6] UX3 GUI 形态：无控制台子系统的 exe 照常就绪（步骤 3 即证——release
         # 二进制 windows_subsystem="windows"；此处断言进程仍存活且 API 可响应），

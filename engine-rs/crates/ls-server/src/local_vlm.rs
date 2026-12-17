@@ -230,9 +230,12 @@ pub(crate) struct LocalConfig {
     vulkan_device: Option<String>,
     vram_budget_mb: Option<u64>,
     cv_vram_reserve_mb: Option<u64>,
+    #[serde(default)]
+    allow_cpu: bool,
 }
 
 fn launch(
+    st: &Shared,
     bin: &Path,
     model: &Path,
     projector: &Path,
@@ -274,6 +277,10 @@ fn launch(
         cmd.arg("--no-mmproj-offload");
     }
     let mut child = ChildGuard::spawn(cmd)?;
+    if gpu.is_none() && !st.compute.attach_child_guard(&child) {
+        drop(child);
+        return Err("无法将离线视觉子进程纳入全局 CPU 硬上限，已中止启动".into());
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
@@ -340,6 +347,17 @@ pub(crate) async fn local_vlm_status(
     Json(status).into_response()
 }
 
+enum StartError {
+    Invalid(String),
+    GpuPaused(String),
+}
+
+impl From<String> for StartError {
+    fn from(value: String) -> Self {
+        Self::Invalid(value)
+    }
+}
+
 pub(crate) async fn local_vlm_start(
     State(st): State<Shared>,
     Json(config): Json<LocalConfig>,
@@ -350,17 +368,28 @@ pub(crate) async fn local_vlm_start(
             body["profile_id"] = json!(PROFILE_ID);
             Json(body).into_response()
         }
-        Ok(Err(error)) => detail_err(StatusCode::UNPROCESSABLE_ENTITY, &error),
+        Ok(Err(StartError::GpuPaused(reason))) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "gpu_paused",
+                "task_id": "local_vlm",
+                "detail": reason,
+            })),
+        )
+            .into_response(),
+        Ok(Err(StartError::Invalid(error))) => detail_err(StatusCode::UNPROCESSABLE_ENTITY, &error),
         Err(_) => detail_err(StatusCode::INTERNAL_SERVER_ERROR, "离线视觉服务启动失败"),
     }
 }
 
-fn start(st: &Shared, config: LocalConfig) -> Result<LaunchStatus, String> {
+fn start(st: &Shared, config: LocalConfig) -> Result<LaunchStatus, StartError> {
     let root = Path::new(&st.data_dir).join("models").join("local-vlm");
     let model = candidate(&config.model, &root)?;
     let projector = candidate(&config.projector, &root)?;
     if model == projector || config.gpu_layers > 128 {
-        return Err("权重与投影需要分别选择，GPU 层数须在 0 至 128 之间".into());
+        return Err("权重与投影需要分别选择，GPU 层数须在 0 至 128 之间"
+            .to_string()
+            .into());
     }
     if config
         .vulkan_device
@@ -371,24 +400,36 @@ fn start(st: &Shared, config: LocalConfig) -> Result<LaunchStatus, String> {
             .flatten()
             .any(|value| value > gpu::MAX_MEMORY_MB)
     {
-        return Err("请选择自动或有效的 Vulkan 设备，并填写有效的显存预算".into());
+        return Err("请选择自动或有效的 Vulkan 设备，并填写有效的显存预算"
+            .to_string()
+            .into());
     }
-    let (weights_bytes, block_count) = check_gguf(&model, false, config.gpu_layers > 0)?;
+    let cpu_explicit = config.gpu_layers == 0 || config.allow_cpu;
+    let (weights_bytes, block_count) = check_gguf(&model, false, !cpu_explicit)?;
     let (projector_bytes, _) = check_gguf(&projector, true, false)?;
-    let bin = binary().ok_or("请先在软件 tools/llama 目录放入官方 llama.cpp Vulkan 运行时")?;
+    if cpu_explicit && !st.compute.allow_cpu_for("local_vlm") {
+        let reason =
+            "本地离线多模态请求仅在 CPU 上运行；默认已暂停，请先知情同意并应用全局 CPU 总占用上限";
+        st.compute
+            .mark_paused("local_vlm", "本地离线多模态", "local_vlm", reason, None);
+        return Err(StartError::GpuPaused(reason.into()));
+    }
+    let bin = binary()
+        .ok_or_else(|| "请先在软件 tools/llama 目录放入官方 llama.cpp Vulkan 运行时".to_string())?;
     let mut active = st
         .local_vlm
         .0
         .try_lock()
-        .map_err(|_| "已有离线模型正在启动")?;
+        .map_err(|_| "已有离线模型正在启动".to_string())?;
     if active.as_mut().is_some_and(|s| s.child.is_running()) {
-        return Err("请先停止当前离线视觉服务".into());
+        return Err("请先停止当前离线视觉服务".to_string().into());
     }
     *active = None;
     let mut random = [0; 24];
-    getrandom::getrandom(&mut random).map_err(|_| "生成回环服务令牌失败")?;
+    getrandom::getrandom(&mut random).map_err(|_| "生成回环服务令牌失败".to_string())?;
     let key = crate::util::sha256_hex(&random);
-    let store = ls_store::Store::open(&st.db_path).map_err(|_| "无法保存本地接入档案")?;
+    let store =
+        ls_store::Store::open(&st.db_path).map_err(|_| "无法保存本地接入档案".to_string())?;
     let device = config
         .vulkan_device
         .unwrap_or_else(|| gpu::preferred_device(&store));
@@ -397,52 +438,49 @@ fn start(st: &Shared, config: LocalConfig) -> Result<LaunchStatus, String> {
         .cv_vram_reserve_mb
         .unwrap_or_else(|| gpu::cv_reserve(&store));
     let mut status = LaunchStatus {
-        status: "cpu",
+        status: "gpu_requested",
         gpu: None,
         fallback_reason: None,
     };
-    let child = if config.gpu_layers == 0 {
-        launch(&bin, &model, &projector, &key, None)?
+    let child = if cpu_explicit || st.compute.allow_cpu_for("local_vlm") {
+        status.status = "cpu_capped";
+        launch(st, &bin, &model, &projector, &key, None).map_err(StartError::Invalid)?
     } else {
-        status.status = "cpu_fallback";
-        match gpu::devices(&bin, true).and_then(|devices| {
-            gpu::choose(
-                &store,
-                &devices,
-                &device,
-                budget,
-                reserve,
-                config.gpu_layers,
-                gpu::ModelSize {
-                    weights_bytes,
-                    projector_bytes,
-                    block_count,
-                },
-            )
-            .ok_or_else(|| "未找到所选的 Vulkan 显卡".into())
-        }) {
-            Ok(plan) => status.gpu = Some(plan),
-            Err(reason) => status.fallback_reason = Some(reason),
+        let pause = |reason: String| {
+            st.compute.mark_paused(
+                "local_vlm",
+                "本地离线多模态",
+                "local_vlm",
+                reason.clone(),
+                None,
+            );
+            StartError::GpuPaused(reason)
+        };
+        let devices = gpu::devices(&bin, true).map_err(pause)?;
+        let plan = gpu::choose(
+            &store,
+            &devices,
+            &device,
+            budget,
+            reserve,
+            config.gpu_layers,
+            gpu::ModelSize {
+                weights_bytes,
+                projector_bytes,
+                block_count,
+            },
+        )
+        .ok_or_else(|| pause("未找到所选的 Vulkan 显卡".into()))?;
+        if plan.layers == 0 {
+            return Err(pause(
+                "预留检测显存后，剩余显存预算不足以加载视觉模型；已暂停离线视觉（未自动切换 CPU）"
+                    .into(),
+            ));
         }
-        let gpu_child = status.gpu.as_ref().and_then(|plan| {
-            if plan.layers == 0 {
-                status.fallback_reason = Some("预留检测显存后，剩余预算不足以加载视觉模型".into());
-                return None;
-            }
-            match launch(&bin, &model, &projector, &key, Some(plan)) {
-                Ok(child) => Some(child),
-                Err(error) => {
-                    status.fallback_reason = Some(error);
-                    None
-                }
-            }
-        });
-        if let Some(child) = gpu_child {
-            status.status = "gpu_requested";
-            child
-        } else {
-            launch(&bin, &model, &projector, &key, None)?
-        }
+        status.gpu = Some(plan.clone());
+        let child = launch(st, &bin, &model, &projector, &key, Some(&plan)).map_err(pause)?;
+        st.compute.clear_paused("local_vlm");
+        child
     };
     let data = Path::new(&st.data_dir);
     let before = crate::detect::DetectCfg::for_role(&store, data, "verifier");
@@ -482,7 +520,14 @@ fn start(st: &Shared, config: LocalConfig) -> Result<LaunchStatus, String> {
 }
 
 pub(crate) async fn local_vlm_stop(State(st): State<Shared>) -> Response {
-    match tokio::task::spawn_blocking(move || st.local_vlm.stop()).await {
+    match tokio::task::spawn_blocking(move || {
+        st.compute.begin_revoke_task("local_vlm");
+        st.local_vlm.stop();
+        st.compute.clear_paused("local_vlm");
+        st.compute.finish_clear_cap_if_idle();
+    })
+    .await
+    {
         Ok(()) => Json(json!({"status": "stopped"})).into_response(),
         Err(_) => detail_err(StatusCode::INTERNAL_SERVER_ERROR, "无法停止离线视觉服务"),
     }

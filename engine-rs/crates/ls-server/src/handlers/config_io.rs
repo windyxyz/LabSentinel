@@ -8,15 +8,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use serde_json::{json, Value};
 
-pub(crate) async fn config_summary(State(st): State<Shared>) -> Json<Value> {
-    // 不回显敏感值（T-109 等价）
-    Json(
-        json!({"version": st.version, "auth_read_protected": st.read_protected,
-                "admin_token": {"configured": !st.admin_token.is_empty()},
-                "webhook": {"configured": false}}),
-    )
-}
-
 pub(crate) async fn config_export(
     State(st): State<Shared>,
     Query(q): Query<std::collections::HashMap<String, String>>,
@@ -41,12 +32,9 @@ pub(crate) async fn config_export(
                 } else {
                     mask_rtsp_creds(c.analysis_source.split('?').next().unwrap_or_default())
                 };
-                let mut camera = json!({"name": c.name, "source": src, "type": c.type_,
+                let camera = json!({"name": c.name, "source": src, "type": c.type_,
                        "group_name": c.group_name, "analysis_source": analysis_source,
                        "analysis_shared": c.analysis_shared});
-                if c.type_ == "rtsp" && s.camera_uses_retina(c.id)? {
-                    camera["capture_backend"] = json!("retina");
-                }
                 Ok(camera)
             })
             .collect::<rusqlite::Result<_>>()?;
@@ -190,9 +178,6 @@ pub(crate) async fn config_import(State(st): State<Shared>, Json(body): Json<Val
                     .unwrap_or(false);
                 if super::cameras::valid_substream(analysis) || (analysis.is_empty() && shared) {
                     s.set_camera_analysis_source(cid, analysis, shared)?;
-                }
-                if c.get("capture_backend").and_then(Value::as_str) == Some("retina") {
-                    s.set_camera_retina(cid, true)?;
                 }
             }
             cam_id_by_name.insert(name.to_string(), cid);

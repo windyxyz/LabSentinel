@@ -42,14 +42,12 @@ async fn checks_remain_queryable_without_polluting_alert_disposition_or_ai_revie
         .add_check_event(1, "video_check", "recorded check", &timestamp, None)
         .unwrap();
     store
-        .set_event_vlm(open_alert, r#"{"verdict":"likely_true"}"#, &timestamp)
-        .unwrap();
-    store
-        .set_ai_review(
+        .finish_event_vlm(
             open_alert,
-            r#"{"verdict":"likely_false","reason":"fixture"}"#,
+            r#"{"verdict":"likely_false","reason":"fixture","model":"audit-model"}"#,
             &timestamp,
-            "audit-model",
+            false,
+            false,
         )
         .unwrap();
     drop(store);
@@ -68,8 +66,8 @@ async fn checks_remain_queryable_without_polluting_alert_disposition_or_ai_revie
     let reviewed = result(&app, "/api/events?ai_verdict=likely_false").await;
     assert_eq!(reviewed.as_array().unwrap().len(), 1);
     assert_eq!(reviewed[0]["id"], open_alert);
-    assert_eq!(reviewed[0]["ai_review"]["reason"], "fixture");
-    assert_eq!(reviewed[0]["ai_review_model"], "audit-model");
+    assert_eq!(reviewed[0]["vlm_verdict"]["reason"], "fixture");
+    assert_eq!(reviewed[0]["vlm_model"], "audit-model");
     assert_eq!(reviewed[0]["status"], "new");
     assert_ne!(
         result(&app, "/api/events?ai_verdict=none").await[0]["id"],
@@ -86,66 +84,128 @@ async fn checks_remain_queryable_without_polluting_alert_disposition_or_ai_revie
 }
 
 #[tokio::test]
-async fn export_monthly_pdf_route() {
+async fn report_range_matches_aggregated_csv_and_keeps_the_pdf_route_retired() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("t.db");
     seed_schema(&db);
-    let st = test_state_cfg_dir(
-        db.to_str().unwrap(),
-        "adm",
-        false,
-        dir.path().to_str().unwrap(),
-    );
-    let app = build_router(Arc::clone(&st));
-    // 播种：2026-11 三条（2×L2 new、1×L3 acked）+ 越界月份一条（不得计入）
-    {
-        let s = ls_store::Store::open(db.to_str().unwrap()).unwrap();
-        for (i, (ts, level, detail)) in [
-            ("2026-11-05T10:00:00", 2i64, "a"),
-            ("2026-11-05T11:00:00", 2, "b"),
-            ("2026-11-20T09:30:00", 3, "c"),
-            ("2026-12-01T00:00:00", 1, "out-of-month"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            s.add_event(&ls_store::NewEvent {
-                camera_id: 1,
-                type_: "enter",
-                level,
-                track_id: i as i64,
-                detail,
-                snapshot: None,
+    let db_path = db.to_str().unwrap();
+    let store = ls_store::Store::open(db_path).unwrap();
+    let camera = store.conn_add_camera("测试", "fixture", "file").unwrap();
+    let other = store
+        .conn_add_camera("别的机位", "fixture", "file")
+        .unwrap();
+    for (id, ts, level, name) in [
+        (camera, "2024-02-27T23:59:59", 1, "previous"),
+        (camera, "2024-02-28T00:00:00", 2, "first"),
+        (camera, "2024-02-29T23:59:59", 3, "leap"),
+        (other, "2024-02-29T23:59:00", 2, "other-camera"),
+        (camera, "2024-03-02T00:00:00", 1, "next"),
+    ] {
+        store
+            .add_event(&ls_store::NewEvent {
+                camera_id: id,
                 ts,
+                level,
+                detail: name,
+                type_: "enter",
+                track_id: 1,
+                snapshot: None,
             })
             .unwrap();
-        }
-        s.set_event_status(3, "acked", None, None).unwrap(); // L3 那条已处置
     }
-    // 缺 month → 422（对齐 FastAPI 必填参数语义）
-    let r = req(&app, "GET", "/api/export/monthly.pdf", None).await;
-    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY, "缺 month");
-    // 格式/范围非法 → 400（对齐 Python「month 必须是 YYYY-MM 格式」；年收紧 4 位）
-    let r = req(&app, "GET", "/api/export/monthly.pdf?month=2026-13", None).await;
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    let r = req(&app, "GET", "/api/export/monthly.pdf?month=26-2", None).await;
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    // 200：application/pdf + Content-Disposition + 合法 PDF 结构（页眉/EOF）
-    let r = req(&app, "GET", "/api/export/monthly.pdf?month=2026-11", None).await;
-    assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(r.headers()["content-type"], "application/pdf");
-    let cd = r.headers()["content-disposition"].to_str().unwrap();
-    assert!(cd.contains("monthly_2026-11.pdf"), "{cd}");
-    let b = http_body_util::BodyExt::collect(r.into_body())
+    let app = build_router(test_state_cfg_dir(
+        db_path,
+        "",
+        false,
+        dir.path().to_str().unwrap(),
+    ));
+    let params = format!("start_ts=2024-02-28&end_ts=2024-03-01&camera_id={camera}");
+    let response = req(&app, "GET", &format!("/api/stats/daily?{params}"), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let rows = body["days"].as_array().unwrap();
+    let totals: Vec<_> = rows
+        .iter()
+        .map(|r| (r["date"].as_str().unwrap(), r["total"].as_i64().unwrap()))
+        .collect();
+    println!("daily totals: {totals:?}");
+    assert_eq!(
+        totals,
+        [("2024-02-28", 1), ("2024-02-29", 1), ("2024-03-01", 0)]
+    );
+    assert_eq!(rows[0]["l2"], 1);
+    assert_eq!(rows[1]["l3"], 1);
+
+    let response = req(
+        &app,
+        "GET",
+        &format!("/api/export/stats.csv?{params}"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
         .await
-        .unwrap()
-        .to_bytes();
-    assert!(b.starts_with(b"%PDF"), "PDF 魔数");
-    assert!(b.windows(5).any(|w| w == b"%%EOF"), "EOF 标记");
-    assert!(b.windows(9).any(|w| w == b"endstream"), "内容流闭合");
-    // 闰年 2 月（29 天）同样可用
-    let r = req(&app, "GET", "/api/export/monthly.pdf?month=2024-02", None).await;
-    assert_eq!(r.status(), StatusCode::OK);
+        .unwrap();
+    assert_eq!(
+        body.as_ref(),
+        b"date,total,l1,l2,l3\n2024-02-28,1,0,1,0\n2024-02-29,1,0,0,1\n2024-03-01,0,0,0,0\n"
+    );
+
+    let response = req(
+        &app,
+        "GET",
+        &format!("/api/export/events.csv?{params}"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let csv = std::str::from_utf8(&body).unwrap();
+    assert_eq!(csv.lines().count(), 3);
+    assert!(csv.contains(",first\n") && csv.contains(",leap\n"));
+
+    let recent = req(&app, "GET", "/api/stats/daily?days=2", None).await;
+    assert_eq!(body_json(recent).await["days"].as_array().unwrap().len(), 2);
+    let recent = req(
+        &app,
+        "GET",
+        &format!("/api/export/events.csv?days=2&camera_id={camera}"),
+        None,
+    )
+    .await;
+    let body = axum::body::to_bytes(recent.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        body.as_ref(),
+        b"id,ts,camera_id,type,level,track_id,status,detail\n"
+    );
+
+    for invalid in [
+        "start_ts=2024-02-28",
+        "start_ts=2024-03-01&end_ts=2024-02-28",
+        "start_ts=2025-02-29&end_ts=2025-03-01",
+        "start_ts=2024-01-01&end_ts=2024-04-01",
+    ] {
+        for endpoint in ["/api/stats/daily", "/api/export/stats.csv"] {
+            assert_eq!(
+                req(&app, "GET", &format!("{endpoint}?{invalid}"), None)
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST,
+                "{endpoint}?{invalid}"
+            );
+        }
+    }
+    assert_eq!(
+        req(&app, "GET", "/api/export/monthly.pdf?month=2024-02", None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 // ==== 2026-11-11 深审简化批：R2-108 对齐 + web_dist 接线 ====
@@ -303,4 +363,85 @@ async fn static_cache_policy_headers() {
         .unwrap();
     assert_eq!(r3.status(), StatusCode::OK);
     assert_eq!(r3.headers()[axum::http::header::CACHE_CONTROL], "no-cache");
+}
+
+#[tokio::test]
+async fn read_pool_limits_live_connections_without_blocking_the_writer() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("readers.db");
+    seed_schema(&db);
+    let st = test_state_cfg_dir(
+        db.to_str().unwrap(),
+        "",
+        false,
+        dir.path().to_str().unwrap(),
+    );
+    let app = crate::router::build_router(st.clone());
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: rusqlite::Result<()> = st.pool.with_read(|_| panic!("test read failed"));
+    }));
+    assert!(failure.is_err());
+    assert!(st
+        .pool
+        .with_read(|_| Err::<(), _>(rusqlite::Error::QueryReturnedNoRows))
+        .is_err());
+
+    let (entered, started) = mpsc::channel();
+    let mut releases = Vec::new();
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let pool = st.pool.clone();
+        let entered = entered.clone();
+        let (release, hold) = mpsc::channel::<()>();
+        releases.push(release);
+        readers.push(thread::spawn(move || {
+            pool.with_read(|store| {
+                assert_eq!(
+                    store
+                        .conn()
+                        .pragma_query_value(None, "query_only", |r| r.get::<_, u8>(0))?,
+                    1
+                );
+                entered.send(()).unwrap();
+                let _ = hold.recv_timeout(Duration::from_secs(10));
+                store.schema_version()
+            })
+        }));
+    }
+    drop(entered);
+    for _ in 0..4 {
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let over_limit = st.pool.with_read(|_| Ok(()));
+    let listed = req_hdr(&app, "GET", "/api/events", None, &[]).await;
+    let status = req_hdr(&app, "GET", "/api/system", None, &[]).await;
+    let write = st
+        .pool
+        .with_write(|store| store.setting_set("fixture.reader_pool", "writer-ok"));
+    drop(releases);
+    for reader in readers {
+        assert!(reader.join().unwrap().unwrap() > 0);
+    }
+    println!(
+        "all four read leases checked out: extra_read_accepted={} events={} system={}",
+        over_limit.is_ok(),
+        listed.status(),
+        status.status()
+    );
+    write.unwrap();
+    assert!(over_limit.is_err());
+    assert_eq!(listed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(listed.headers()["retry-after"], "1");
+    assert_eq!(status.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        st.pool
+            .with_read(|store| store.setting_get("fixture.reader_pool"))
+            .unwrap()
+            .as_deref(),
+        Some("writer-ok")
+    );
+    let listed = req_hdr(&app, "GET", "/api/events", None, &[]).await;
+    assert_eq!(listed.status(), StatusCode::OK);
 }

@@ -1,5 +1,19 @@
 {
-  "_readme": "T-005 资产哈希清单：scripts/deploy.py 与 scripts/build_portable.py 的所有二进制下载必须经 download_verified() 按 sha256 逐源校验，不匹配即删除残件换下一源。urls 为官方/官方镜像直连（均 https 公网）；mirror_urls 为加速代理源，仅在 LS_ALLOW_MIRROR_PROXY=1 时启用且同样强制校验。更新某个资产时：先从官方渠道下载并核对哈希（有官方校验文件的以官方为准，如 node SHASUMS256.txt），再更新本文件。哈希来源（2026-11-04 实测）：openh264/ffmpeg/ffprobe/ffmpeg-installer 为本次下载实测；python embed 为 python.org 官方产物实测；node 与 nodejs.org/dist/v20.20.2/SHASUMS256.txt 逐字一致。",
+  "_readme": "LabSentinel 发行资产哈希锁：scripts/prepare_rust_assets.py、scripts/fetch_assets.py 与 scripts/vulkan_assets.py 按本文件对模型、ffmpeg/ffprobe、go2rtc 及锁定 Vulkan/ncnn 运行时逐项校验 sha256 与 size，不匹配即拒绝。urls 为官方/直连 https 源；mirror_urls 仅在 LS_ALLOW_MIRROR_PROXY=1 时启用且同样强制校验。更新资产时须从官方渠道核对哈希后同步本文件与 NOTICE。",
+  "ort_runtime": {
+    "notes": "LS-012：ORT-DirectML 长期跨厂商通用 GPU 底座运行时锁。onnxruntime.dll 为必带锁定文件；directml_dll 默认 null（沿用 Windows 10 1709+ 系统 DirectML.dll），后续评估通过后填入官方 nuget/member/sha256/size 即可自动校验随包；forbidden_dlls 列出的调试/未锁定 DLL 严禁进入发行包。",
+    "onnxruntime.dll": {
+      "version": "1.20.1",
+      "nuget_url": "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.20.1",
+      "member": "runtimes/win-x64/native/onnxruntime.dll",
+      "sha256": "903c92c54acc57caa77d44d4c856c829eb82f5cf6755b47367a8153bd3fabeb6"
+    },
+    "directml_dll": null,
+    "forbidden_dlls": [
+      "DirectML.Debug.dll",
+      "onnxruntime_providers_shared.dll"
+    ]
+  },
   "vulkan_probe": {
     "ncnn_release": "20261020",
     "sdk": {"url": "https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-windows-vs2019-shared.zip", "size": 15010919, "sha256": "dd67597821aff0d83fd40fe8bdeeef7c423b2f3bd1f328f4a23535420fe74a32e"},

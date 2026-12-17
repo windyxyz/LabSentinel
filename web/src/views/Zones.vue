@@ -172,23 +172,28 @@ watch(camId, (id, _, onCleanup) => {
     clearTimeout(timer)
   })
   async function checkPolicy() {
+    let settled = false
     try {
+      if (document.hidden) return
       const status = await api.cameraStatus(id)
       if (disposed || camId.value !== id) return
       const revision = status?.policy_revision
       if (!Number.isSafeInteger(revision)) {
         policyMessage.value = ''
+        settled = true
       } else if (status.applied_policy_revision === revision) {
         policyMessage.value = '规则已生效'
+        settled = true
       } else if (['stopped', 'completed', 'error', 'model_error'].includes(status.status)) {
         policyMessage.value = '规则已保存，启动来源后生效'
+        settled = true
       } else {
         policyMessage.value = '正在应用规则…'
       }
     } catch {
       if (!disposed) policyMessage.value = '暂时无法确认规则状态'
     } finally {
-      if (!disposed) timer = setTimeout(checkPolicy, 1500)
+      if (!disposed && !settled) timer = setTimeout(checkPolicy, 2000)
     }
   }
   checkPolicy()
@@ -690,13 +695,15 @@ async function addRule(zoneId) {
     </div>
     <p v-if="calMsg" class="muted" style="margin:6px 0">{{ calMsg }}</p>
     <table v-if="calExceptions.length" style="margin-top:6px">
-      <tr><th>日期</th><th>模式</th><th>备注</th><th></th></tr>
+      <thead><tr><th>日期</th><th>模式</th><th>备注</th><th></th></tr></thead>
+      <tbody>
       <tr v-for="x in calExceptions" :key="x.date">
         <td>{{ x.date }}</td>
         <td>{{ x.mode === 'holiday' ? '假期' : '工作日' }}</td>
         <td class="muted">{{ x.note || '-' }}</td>
         <td><button class="ghost" @click="api.delCalendar(x.date).then(loadCal)">删除</button></td>
       </tr>
+      </tbody>
     </table>
     <p v-else class="muted" style="margin-top:6px">无例外记录：默认周末按假期（LS_WEEKEND_IS_HOLIDAY=0 可关）。</p>
 
@@ -719,12 +726,14 @@ async function addRule(zoneId) {
     <details v-if="tplList.length" style="margin-top:6px">
       <summary class="muted">模板管理（{{ tplList.length }}）</summary>
       <table style="margin-top:6px">
-        <tr><th>ID</th><th>名称</th><th>规则数</th><th>更新时间</th><th></th></tr>
+        <thead><tr><th>ID</th><th>名称</th><th>规则数</th><th>更新时间</th><th></th></tr></thead>
+        <tbody>
         <tr v-for="t in tplList" :key="t.id">
           <td>{{ t.id }}</td><td>{{ t.name }}</td><td>{{ tplRulesCount(t) }}</td>
           <td class="muted">{{ t.updated_ts }}</td>
           <td><button class="ghost" @click="delTemplate(t.id)">删除</button></td>
         </tr>
+        </tbody>
       </table>
     </details>
 

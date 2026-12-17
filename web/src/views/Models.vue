@@ -17,7 +17,10 @@ const SOURCE_TEXT = {
 }
 const OUTPUT_FORMATS = {
   auto: '自动识别',
-  yolo: 'YOLO',
+  yolo: 'YOLO（旧版自动判断）',
+  yolo_raw_channels: 'YOLO 原始分数 · 类别在前',
+  yolo_raw_rows: 'YOLO 原始分数 · 候选框在前',
+  yolo_xyxy: 'YOLO 已解码 · 角点/置信度/类别',
   rtdetr_scores: 'RT-DETR · 逐类置信度',
   rtdetr_topk: 'RT-DETR · 置信度与类别编号',
 }
@@ -245,7 +248,7 @@ onMounted(load)
             恢复随包模型</button>
           <input ref="fileEl" type="file" accept=".onnx" style="display:none" @change="onFile" />
           <span class="muted" style="font-size:12px">
-            上传后立即启用；替换文件保存在数据目录 models\ppe-custom.onnx，卸载不删除用户数据。</span>
+            上传 → 校验 → 启用：校验失败会拒绝替换并保留当前可用模型；替换文件保存在数据目录 models\ppe-custom.onnx，卸载不删除用户数据。</span>
         </div>
         <details class="ppe-benchmark">
           <summary>模型对比评测</summary>

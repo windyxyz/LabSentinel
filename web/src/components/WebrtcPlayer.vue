@@ -1,6 +1,5 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { requestToken } from '../api'
 
 const props = defineProps({
   wsUrl: { type: String, required: true },
@@ -162,8 +161,7 @@ function connect() {
   const url = new URL(props.wsUrl, location.href)
   if (url.host !== location.host) return
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const token = requestToken()
-  const ws = new WebSocket(url.toString(), token ? ['labsentinel', 'bearer.' + token] : undefined)
+  const ws = new WebSocket(url.toString(), ['labsentinel'])
   ws.binaryType = 'arraybuffer'
   const current = { ws, watchdog: null, ready: false }
   session = current

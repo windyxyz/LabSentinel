@@ -25,7 +25,7 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', syncFromHash))
 function pick(id) {
   seg.value = id
   const tab = window.location.hash.split('/')[1] || 'dash'
-  window.history.replaceState(null, '', `#/${tab}/${id}`)
+  window.history.pushState(null, '', `#/${tab}/${id}`)
 }
 </script>
 

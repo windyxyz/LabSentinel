@@ -6,7 +6,6 @@
 
 <script setup>
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { requestToken } from '../api'
 import { mapBox, stateColor } from '../overlay'
 
 const props = defineProps({
@@ -40,11 +39,8 @@ function scheduleDraw() {
 function connect() {
   if (!active || ws) return
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const token = requestToken()
-  // 令牌经子协议传递（不落 URL/日志，与 /ws/events 同口径）
-  const protocols = token ? ['labsentinel', 'bearer.' + token] : ['labsentinel']
   try {
-    ws = new WebSocket(`${proto}://${location.host}/ws/detections/${props.cameraId}`, protocols)
+    ws = new WebSocket(`${proto}://${location.host}/ws/detections/${props.cameraId}`, ['labsentinel'])
   } catch {
     scheduleReconnect()
     return

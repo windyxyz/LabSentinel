@@ -61,7 +61,7 @@ async function poll(active) {
   const request = new AbortController()
   controller = request
   try {
-    if (props.cameraType === 'rtsp' && Date.now() - lastProbeAt >= 5000) {
+    if (props.cameraType === 'rtsp' && !(wsUrl.value && !streamReserved.value) && Date.now() - lastProbeAt >= 5000) {
       lastProbeAt = Date.now()
       const preview = await api.cameraWebrtc(props.cameraId, request.signal).catch(() => null)
       if (active !== generation) return

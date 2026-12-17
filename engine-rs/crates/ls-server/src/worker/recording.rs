@@ -11,6 +11,17 @@ use ls_store::{EventRecording, Store};
 
 use super::{EventSink, Shared};
 
+const MAX_SERVER_RECORDINGS: usize = 8;
+
+fn acquire_slot(st: &Shared) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    st.workers
+        .recording_slots
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_SERVER_RECORDINGS)))
+        .clone()
+        .try_acquire_owned()
+        .ok()
+}
+
 #[derive(Default)]
 pub(super) struct MotionRecording {
     previous: Option<[u8; 64 * 36]>,
@@ -68,6 +79,10 @@ pub(super) fn spawn_finalize_at(
             return;
         }
     }
+    let Some(permit) = acquire_slot(st) else {
+        let _ = store.event_recording_failed(event, "busy");
+        return;
+    };
     let raw = recorder.map(|source| {
         source.trigger(
             at,
@@ -75,22 +90,23 @@ pub(super) fn spawn_finalize_at(
             Duration::from_secs_f64(VIDEO_POST_S),
         )
     });
-    let decoded = reserve_fallback(evidence);
+    // D3 = A：原编码 fMP4 触发成功时，跳过全环 JPEG 拷贝（零双轨内存复制）
+    let decoded = if matches!(raw, Some(Ok(_))) {
+        None
+    } else {
+        reserve_fallback(evidence)
+    };
     if decoded.is_none() && !matches!(raw, Some(Ok(_))) {
         let _ = store.event_recording_failed(event, "busy");
         return;
     }
     let state = Arc::clone(st);
-    let pending_ref = decoded.as_ref().map(|(rec, _)| Arc::clone(rec));
-    let buffers = Arc::clone(evidence);
     let spawn = std::thread::Builder::new()
         .name(format!("ls-finalize-{event}"))
         .spawn(move || {
+            let _permit = permit;
             let sink = EventSink::new(state);
             let result = finish(&sink, event, raw, decoded.as_ref());
-            if let Some((rec, _)) = &decoded {
-                release(&buffers, rec);
-            }
             if let Err(reason) = result {
                 if let Ok(store) = Store::open(&sink.st.db_path) {
                     let _ = store.event_recording_failed(event, reason);
@@ -98,15 +114,12 @@ pub(super) fn spawn_finalize_at(
             }
         });
     if let Err(error) = spawn {
-        if let Some(rec) = pending_ref {
-            release(evidence, &rec);
-        }
         crate::logger::warn(&format!("event#{event} 无法启动录像收尾: {error}"));
         let _ = store.event_recording_failed(event, "worker_start_failed");
     }
 }
 
-fn reserve_fallback(evidence: &Evidence) -> Option<(Arc<ActiveRec>, f64)> {
+fn reserve_fallback(evidence: &Arc<Evidence>) -> Option<FallbackCapture> {
     let buffered = evidence
         .ring
         .lock()
@@ -126,22 +139,35 @@ fn reserve_fallback(evidence: &Evidence) -> Option<(Arc<ActiveRec>, f64)> {
         .collect();
     let rec = Arc::new(ActiveRec::new(frames));
     active.push(Arc::clone(&rec));
-    Some((rec, ring.out_fps()))
+    Some(FallbackCapture {
+        evidence: Arc::clone(evidence),
+        rec,
+        fps: ring.out_fps(),
+    })
 }
 
-fn release(evidence: &Evidence, rec: &Arc<ActiveRec>) {
-    let mut active = evidence
-        .recs
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    active.retain(|item| !Arc::ptr_eq(item, rec));
+struct FallbackCapture {
+    evidence: Arc<Evidence>,
+    rec: Arc<ActiveRec>,
+    fps: f64,
+}
+
+impl Drop for FallbackCapture {
+    fn drop(&mut self) {
+        let mut active = self
+            .evidence
+            .recs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        active.retain(|item| !Arc::ptr_eq(item, &self.rec));
+    }
 }
 
 fn finish(
     sink: &EventSink,
     event: i64,
     raw: Option<Result<PendingClip, RecordingError>>,
-    decoded: Option<&(Arc<ActiveRec>, f64)>,
+    decoded: Option<&FallbackCapture>,
 ) -> Result<(), &'static str> {
     let path = sink.recording_path(event).map_err(|error| {
         crate::logger::warn(&format!("event#{event} 无法创建录像目录: {error}"));
@@ -149,36 +175,48 @@ fn finish(
     })?;
     let fallback_reason = match raw {
         Some(result) => match result.and_then(|pending| pending.wait(Duration::from_secs(8))) {
-            Ok(clip) => match clip.write_mp4(&path) {
-                Ok(coverage) => {
-                    return sink
-                        .persist_original(event, &path, coverage)
-                        .map_err(|error| {
-                            crate::logger::warn(&format!("event#{event} 无法登记录像: {error}"));
-                            "database_failed"
-                        })
+            Ok(clip) => {
+                let size = clip.output_bytes();
+                let reservation = crate::storage::reserve_evidence(&sink.st, &path, size..=size)?;
+                match clip.write_mp4(&path) {
+                    Ok(coverage) => {
+                        reservation.commit(size);
+                        return sink
+                            .persist_original(event, &path, coverage)
+                            .map_err(|error| {
+                                crate::logger::warn(&format!(
+                                    "event#{event} 无法登记录像: {error}"
+                                ));
+                                "database_failed"
+                            });
+                    }
+                    Err(error) => {
+                        crate::logger::warn(&format!("event#{event} 无法保存原编码录像: {error}"));
+                        Some("write_failed")
+                    }
                 }
-                Err(error) => {
-                    crate::logger::warn(&format!("event#{event} 无法保存原编码录像: {error}"));
-                    Some("write_failed")
-                }
-            },
+            }
             Err(error) => Some(error.as_str()),
         },
         None => None,
     };
-    let (rec, fps) = decoded.ok_or(fallback_reason.unwrap_or("unavailable"))?;
+    let decoded = decoded.ok_or(fallback_reason.unwrap_or("unavailable"))?;
+    let rec = &decoded.rec;
     let deadline = Instant::now()
         + Duration::from_secs_f64((VIDEO_POST_S + 1.5 - rec.elapsed().as_secs_f64()).max(0.0));
     while !rec.done.load(Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let frames = std::mem::take(&mut *rec.frames.lock().unwrap_or_else(|error| error.into_inner()));
-    sink.finalize(event, &frames, *fps, fallback_reason)
-        .map_err(|error| {
-            crate::logger::warn(&format!("event#{event} 无法保存回退录像: {error}"));
-            fallback_reason.unwrap_or("encode_failed")
-        })
+    let mut frames = rec.frames.lock().unwrap_or_else(|error| error.into_inner());
+    rec.done.store(true, Ordering::SeqCst);
+    let reason = if rec.limited.load(Ordering::SeqCst) {
+        Some("buffer_limit")
+    } else {
+        fallback_reason
+    };
+    let frames_to_encode = std::mem::take(&mut *frames);
+    drop(frames);
+    sink.finalize(event, &frames_to_encode, decoded.fps, reason)
 }
 
 impl EventSink {
@@ -190,19 +228,39 @@ impl EventSink {
     pub(super) fn finalize(
         &self,
         event: i64,
-        frames: &[Vec<u8>],
+        frames: &[impl AsRef<[u8]> + Sync],
         fps: f64,
-        reason: Option<&str>,
-    ) -> Result<(), String> {
-        let path = self.recording_path(event).map_err(|e| e.to_string())?;
-        let temporary = tempfile::Builder::new()
+        reason: Option<&'static str>,
+    ) -> Result<(), &'static str> {
+        const MAX_CLIP_BYTES: u64 = 32 * 1024 * 1024;
+        const MIN_CLIP_BYTES: u64 = 64 * 1024;
+        if frames.is_empty() {
+            return Err(reason.unwrap_or("encode_failed"));
+        }
+        let path = self.recording_path(event).map_err(|_| "write_failed")?;
+        let reservation =
+            crate::storage::reserve_evidence(&self.st, &path, MIN_CLIP_BYTES..=MAX_CLIP_BYTES)?;
+        let mut temporary = tempfile::Builder::new()
             .prefix("ev-encoding-")
-            .suffix(".mp4")
+            .suffix(".part")
             .tempfile_in(&self.paths.videos)
-            .map_err(|e| e.to_string())?
-            .into_temp_path();
-        ls_analyzer::evidence::encode_mp4(frames, fps, temporary.as_ref())?;
-        temporary.persist(&path).map_err(|e| e.to_string())?;
+            .map_err(|_| "write_failed")?;
+        let written = ls_analyzer::evidence::encode_mp4(
+            frames,
+            fps,
+            reservation.maximum(),
+            temporary.as_file_mut(),
+        )
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::FileTooLarge {
+                reservation.note_denial("storage_clip_limit");
+                return "storage_clip_limit";
+            }
+            crate::logger::warn(&format!("event#{event} 无法保存回退录像: {error}"));
+            "encode_failed"
+        })?;
+        temporary.persist(&path).map_err(|_| "write_failed")?;
+        reservation.commit(written);
         self.persist_recording(
             event,
             &path,
@@ -215,6 +273,10 @@ impl EventSink {
             },
             &[],
         )
+        .map_err(|error| {
+            crate::logger::warn(&format!("event#{event} 无法登记录像: {error}"));
+            "database_failed"
+        })
     }
 
     fn persist_original(
@@ -273,5 +335,85 @@ impl EventSink {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::helpers::{seed_schema, test_state_cfg_dir};
+
+    #[test]
+    fn global_recording_pressure_keeps_event_and_releases_slot_on_end() {
+        assert!(
+            ls_core::bin::available("ffmpeg"),
+            "set LS_FFMPEG to the staged test executable"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("events.db");
+        seed_schema(&db);
+        let db = db.to_str().unwrap();
+        let st = test_state_cfg_dir(db, "", false, dir.path().to_str().unwrap());
+        let store = Store::open(db).unwrap();
+        let add_event = |name: &str| {
+            let camera = store.conn_add_camera(name, "fixture.mp4", "file").unwrap();
+            store
+                .add_event(&ls_store::NewEvent {
+                    camera_id: camera,
+                    type_: "no_mask",
+                    level: 2,
+                    track_id: 1,
+                    detail: "fixture",
+                    snapshot: None,
+                    ts: "2026-12-05T12:00:00",
+                })
+                .unwrap()
+        };
+        let blocked = add_event("first");
+        let accepted = add_event("second");
+        let evidence = Arc::new(Evidence::with_budget(st.workers.recording_memory.clone()));
+        evidence.new_ring(5.0, 10.0);
+        evidence.feed(1, || {
+            ls_analyzer::evidence::encode_jpeg_bgr(&[110; 32 * 32 * 3], 32, 32).unwrap()
+        });
+        let mut permits: Vec<_> = (0..MAX_SERVER_RECORDINGS)
+            .map(|_| acquire_slot(&st).unwrap())
+            .collect();
+        spawn_finalize(&st, &evidence, blocked);
+        assert!(store.event_by_id(blocked).unwrap().is_some());
+        let row = store.event_recording(blocked).unwrap().unwrap();
+        assert_eq!(row.state, "unavailable");
+        assert_eq!(row.reason.as_deref(), Some("busy"));
+        drop(permits.pop());
+        spawn_finalize(&st, &evidence, accepted);
+        evidence.flush();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let persisted = loop {
+            let row = store.event_recording(accepted).unwrap().unwrap();
+            if row.state != "capturing" {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "test clip did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(persisted.state, "reencoded", "{persisted:?}");
+        assert!(dir
+            .path()
+            .join(format!("videos/ev_{accepted}.mp4"))
+            .is_file());
+        while !evidence.recs.lock().unwrap().is_empty()
+            || st
+                .workers
+                .recording_slots
+                .get()
+                .unwrap()
+                .available_permits()
+                == 0
+        {
+            assert!(Instant::now() < deadline, "clip did not release resources");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(acquire_slot(&st).is_some());
+        println!("8 occupied slots: event kept with busy; one released: stop saved fallback clip and returned slot");
     }
 }

@@ -31,6 +31,48 @@ const MAX_BATCH_LEAD: Duration = Duration::from_millis(200);
 const MAX_WALL_CLOCK_JUMP: Duration = Duration::from_secs(1);
 const PIPE_BUFFER: usize = 64 * 1024;
 
+/// Retained encoded/JPEG payloads share one account across cameras. Leases
+/// are attached to the actual allocation, not to each ring/clip reference.
+#[derive(Clone)]
+pub struct BufferBudget {
+    used: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl Default for BufferBudget {
+    fn default() -> Self {
+        Self::new(256 * 1024 * 1024)
+    }
+}
+
+impl BufferBudget {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            used: Arc::default(),
+            limit,
+        }
+    }
+
+    pub fn try_reserve(&self, amount: usize) -> Option<BufferLease> {
+        reserve(&self.used, amount, self.limit)?;
+        Some(BufferLease {
+            used: Arc::clone(&self.used),
+            amount,
+        })
+    }
+}
+
+pub struct BufferLease {
+    used: Arc<AtomicUsize>,
+    amount: usize,
+}
+
+impl Drop for BufferLease {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.amount, Ordering::Relaxed);
+    }
+}
+
 /// The second FFmpeg output copies the same input stream to stderr with its
 /// diagnostic output disabled. A null tee output keeps decoding alive if MP4
 /// does not support the camera's codec or the recording pipe closes.
@@ -142,22 +184,28 @@ pub struct Recorder(Arc<Session>);
 struct Session {
     state: Mutex<State>,
     ready: Condvar,
-    bytes: Arc<AtomicUsize>,
+    bytes: BufferBudget,
+    total: BufferBudget,
     active: AtomicUsize,
 }
 
 impl Recorder {
-    fn new() -> Self {
+    fn new(total: BufferBudget) -> Self {
         Self(Arc::new(Session {
             state: Mutex::new(State::default()),
             ready: Condvar::new(),
-            bytes: Arc::default(),
+            bytes: BufferBudget::new(BUFFER_BYTES),
+            total,
             active: AtomicUsize::new(0),
         }))
     }
 
-    pub(crate) fn start(pipe: impl Read + Send + 'static) -> io::Result<(Self, JoinHandle<()>)> {
-        let recorder = Self::new();
+    #[cfg(test)]
+    pub(crate) fn start(
+        pipe: impl Read + Send + 'static,
+        total: BufferBudget,
+    ) -> io::Result<(Self, JoinHandle<()>)> {
+        let recorder = Self::new(total);
         let producer = recorder.clone();
         let thread = thread::Builder::new()
             .name("encoded-capture".into())
@@ -171,6 +219,50 @@ impl Recorder {
                 let _ = io::copy(&mut input, &mut io::sink());
             })?;
         Ok((recorder, thread))
+    }
+
+    /// Start recording, or drain the FFmpeg stderr pipe if the recorder thread fails to spawn.
+    pub(crate) fn start_with_drain<R: Read + Send + 'static>(
+        pipe: R,
+        total: BufferBudget,
+    ) -> (Option<Self>, Option<JoinHandle<()>>) {
+        let holder = Arc::new(Mutex::new(Some(pipe)));
+        let worker_pipe = Arc::clone(&holder);
+        let recorder = Self::new(total);
+        let producer = recorder.clone();
+        match thread::Builder::new()
+            .name("encoded-capture".into())
+            .spawn(move || {
+                let Some(pipe) = worker_pipe.lock().unwrap_or_else(|e| e.into_inner()).take()
+                else {
+                    return;
+                };
+                let mut input = BufReader::with_capacity(PIPE_BUFFER, pipe);
+                let reason = mp4::read_stream(&mut input, &producer)
+                    .err()
+                    .unwrap_or(RecordingError::SourceEnded);
+                producer.finish(reason);
+                // Keep the decoder moving if the unsupported or broken tap still writes.
+                let _ = io::copy(&mut input, &mut io::sink());
+            }) {
+            Ok(thread) => (Some(recorder), Some(thread)),
+            Err(error) => {
+                eprintln!("[ls-ingest] 录制线程启动失败，尝试排空录制管道: {error}");
+                let drain = holder
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .and_then(|mut pipe| {
+                        thread::Builder::new()
+                            .name("encoded-drain".into())
+                            .spawn(move || {
+                                let _ = io::copy(&mut pipe, &mut io::sink());
+                            })
+                            .ok()
+                    });
+                (None, drain)
+            }
+        }
     }
 
     /// Reserve an event clip. Waiting and file I/O belong on a background thread.
@@ -217,6 +309,7 @@ impl Recorder {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner()).push(
             fragment,
             &self.0.bytes,
+            &self.0.total,
             received,
         );
         if self.0.active.load(Ordering::Relaxed) > 0 {
@@ -303,6 +396,17 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// Exact fMP4 bytes (the init and sample writers preserve each box length).
+    pub fn output_bytes(&self) -> u64 {
+        self.selected.init.len() as u64
+            + self
+                .selected
+                .fragments
+                .iter()
+                .map(|fragment| fragment.sample.len() as u64)
+                .sum::<u64>()
+    }
+
     /// Publish a complete fMP4 by renaming a temporary file in the same directory.
     /// The caller supplies the destination directory and registers the path after success.
     pub fn write_mp4(mut self, out: &Path) -> io::Result<ClipCoverage> {
@@ -396,7 +500,13 @@ impl State {
         true
     }
 
-    fn push(&mut self, sample: Fragment, budget: &Arc<AtomicUsize>, received: Arrival) {
+    fn push(
+        &mut self,
+        sample: Fragment,
+        local: &BufferBudget,
+        total: &BufferBudget,
+        received: Arrival,
+    ) {
         if sample.duration <= 0 || sample.duration > MAX_GAP_TICKS {
             self.reset(RecordingError::TimestampDiscontinuity);
             return;
@@ -426,18 +536,22 @@ impl State {
         // The byte counter includes old fragments pinned by clips being written.
         // Eviction always removes whole GOPs. A missing dependent frame means
         // dropping the rest of that GOP until the next keyframe.
-        loop {
+        let leases = loop {
             if self.groups.is_empty() && !sample.keyframe {
                 return;
             }
-            if self.count < MAX_FRAGMENTS && reserve(budget, charge, BUFFER_BYTES).is_some() {
-                break;
+            if self.count < MAX_FRAGMENTS {
+                if let Some(local) = local.try_reserve(charge) {
+                    if let Some(total) = total.try_reserve(charge) {
+                        break [local, total];
+                    }
+                }
             }
             if !self.evict_oldest_gop() {
                 self.gap = RecordingError::BufferLimit;
                 return;
             }
-        }
+        };
 
         self.clock.get_or_insert(SourceClock {
             anchor: received.wall,
@@ -453,8 +567,7 @@ impl State {
             .expect("keyframe group")
             .push(Arc::new(BufferedFragment {
                 sample,
-                charge,
-                budget: Arc::clone(budget),
+                _leases: leases,
             }));
         self.count += 1;
     }
@@ -550,14 +663,7 @@ struct Selection {
 
 struct BufferedFragment {
     sample: Fragment,
-    charge: usize,
-    budget: Arc<AtomicUsize>,
-}
-
-impl Drop for BufferedFragment {
-    fn drop(&mut self) {
-        self.budget.fetch_sub(self.charge, Ordering::Relaxed);
-    }
+    _leases: [BufferLease; 2],
 }
 
 fn reserve(count: &AtomicUsize, amount: usize, max: usize) -> Option<()> {

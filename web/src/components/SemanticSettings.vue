@@ -21,7 +21,13 @@ async function toggle() {
   try {
     await api.semanticConfigure(enabled)
     settings.value = await api.semanticStatus()
-  } catch (err) { error.value = err.message }
+  } catch (err) {
+    if (err?.status === 409 && err?.code === 'gpu_paused') {
+      error.value = `${err.message || 'GPU 不可用，离线搜图已暂停'}（请在上方 GPU 暂停横幅重试 GPU 或当次确认受限 CPU）`
+    } else {
+      error.value = err.message
+    }
+  }
   finally { busy.value = false }
 }
 onMounted(load)
@@ -29,7 +35,7 @@ onMounted(load)
 
 <template>
   <h3>事件离线搜图</h3>
-  <p class="muted">启用后在本机 CPU 逐张索引事件截图。事件页可用中英文描述搜图，也可从已有事件找相似画面。</p>
+  <p class="muted">启用后按系统算力准入策略逐张索引事件截图（无可用 GPU 时须经受限 CPU 知情确认）。事件页可用中英文描述搜图，也可从已有事件找相似画面。</p>
   <div class="row">
     <button :disabled="busy || !settings || (!settings.available && !settings.enabled)" @click="toggle">
       {{ settings?.enabled ? '关闭离线搜图' : '开启离线搜图' }}

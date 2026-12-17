@@ -2,11 +2,30 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api'
 import AsyncState from '../components/AsyncState.vue'
+import AlertOperations from './AlertOperations.vue'
+
+const section = ref('channels')
+const openedOperations = ref(false)
+function chooseSection(target) {
+  section.value = target
+  if (target === 'operations') openedOperations.value = true
+}
+
+const PROXY_FIELD = {
+  k: 'proxy_url',
+  label: '代理地址（可选）',
+  kind: 'url',
+  ph: '留空直连；如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080',
+  wide: true,
+}
 
 const CHANNELS = [
   {
     key: 'wecom', name: '企业微信', desc: '通过群机器人发送消息',
-    fields: [{ k: 'webhook', label: 'Webhook URL', kind: 'url', ph: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...' }],
+    fields: [
+      { k: 'webhook', label: 'Webhook URL', kind: 'url', ph: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...', wide: true },
+      PROXY_FIELD,
+    ],
     guide: ['① 手机企业微信群 → 右上角 … → 群机器人 → 添加机器人（任意名字，无需管理员）。',
             '② 复制机器人 Webhook 地址（https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…一长串）→ 粘贴到这里 → 保存。',
             '③ 点「发送测试」，在群里查看 LabSentinel 渠道自检消息。',
@@ -14,23 +33,34 @@ const CHANNELS = [
             '没有企业微信？个人可免费注册（我 → 创建企业，人数不限），建一个只有自己的群即可。'],
   },
   {
-    key: 'dingtalk', name: '钉钉', desc: '群自定义机器人 Webhook',
-    fields: [{ k: 'webhook', label: 'Webhook URL', kind: 'url', ph: 'https://oapi.dingtalk.com/robot/send?access_token=...' }],
+    key: 'dingtalk', name: '钉钉', desc: '群自定义机器人 Webhook（支持加签与 Markdown）',
+    fields: [
+      { k: 'webhook', label: 'Webhook URL', kind: 'url', ph: 'https://oapi.dingtalk.com/robot/send?access_token=...', wide: true },
+      { k: 'secret', label: '加签密钥（可选）', kind: 'secret', ph: 'SEC...（若机器人开启加签则填写）', wide: true },
+      PROXY_FIELD,
+    ],
     guide: ['① 钉钉群 → 群设置 → 机器人 → 添加机器人 → 选「自定义」（含 Webhook 图标）。',
-            '② 安全设置选「自定义关键词」→ 填 LabSentinel（必须，当前版本不支持加签）。',
+            '② 安全设置可选「加签」（将 SEC... 密钥填到上方「加签密钥」）或「自定义关键词」填 LabSentinel。',
             '③ 复制 Webhook 地址粘贴到这里 → 保存 → 点「发送测试」。',
-            '收不到？关键词必须含在消息文本里（测试消息含 LabSentinel ✓）；机器人被移除会失败。'],
+            '收不到？核对加签密钥是否与机器人一致，或确认关键词包含 LabSentinel；机器人被移除会失败。'],
   },
   {
-    key: 'feishu', name: '飞书', desc: '群自定义机器人 Webhook',
-    fields: [{ k: 'webhook', label: 'Webhook URL', kind: 'url', ph: 'https://open.feishu.cn/open-apis/bot/v2/hook/...' }],
+    key: 'feishu', name: '飞书', desc: '群自定义机器人 Webhook（支持加签与交互卡片）',
+    fields: [
+      { k: 'webhook', label: 'Webhook URL', kind: 'url', ph: 'https://open.feishu.cn/open-apis/bot/v2/hook/...', wide: true },
+      { k: 'secret', label: '加签密钥（可选）', kind: 'secret', ph: '开启签名校验时填写对应密钥', wide: true },
+      PROXY_FIELD,
+    ],
     guide: ['① 飞书群 → 右上角 … → 设置 → 群机器人 → 添加机器人 → 「自定义机器人」。',
-            '② 安全设置勾「自定义关键词」→ 填 LabSentinel。',
+            '② 安全设置可勾选「签名校验」（密钥填到上方「加签密钥」）或「自定义关键词」填 LabSentinel。',
             '③ 复制 Webhook 地址粘贴到这里 → 保存 → 点「发送测试」。'],
   },
   {
     key: 'serverchan', name: 'Server酱（微信）', desc: '通过 Server酱 将告警推送到微信',
-    fields: [{ k: 'sendkey', label: 'SendKey', kind: 'secret', ph: 'SCT...' }],
+    fields: [
+      { k: 'sendkey', label: 'SendKey', kind: 'secret', ph: 'SCT...', wide: true },
+      PROXY_FIELD,
+    ],
     guide: ['① 点下方按钮打开 sct.ftqq.com → 用微信扫码登录（无需注册）。',
             '② 登录后首页即显示 SendKey（SCT 开头）→ 复制粘贴到这里 → 保存。',
             '③ 点「发送测试」——「Server酱」公众号应收到测试消息。',
@@ -40,7 +70,10 @@ const CHANNELS = [
   },
   {
     key: 'pushplus', name: 'PushPlus（微信）', desc: '推送到微信（微信扫码登录官网取 Token）',
-    fields: [{ k: 'token', label: 'Token', kind: 'secret', ph: 'PushPlus token' }],
+    fields: [
+      { k: 'token', label: 'Token', kind: 'secret', ph: 'PushPlus token', wide: true },
+      PROXY_FIELD,
+    ],
     guide: ['① 点下方按钮打开 pushplus.plus → 微信扫码登录。',
             '② 按官网提示关注其公众号（不关注收不到消息）。',
             '③ 「一对一推送」页复制你的 Token → 粘贴到这里 → 保存。',
@@ -50,14 +83,31 @@ const CHANNELS = [
   },
   {
     key: 'qmsg', name: 'Qmsg酱（QQ）', desc: '推送到指定 QQ',
-    fields: [{ k: 'key', label: 'Qmsg Key', kind: 'secret', ph: 'Qmsg key' },
-             { k: 'qq', label: '接收 QQ', kind: 'text', ph: '123456789' }],
+    fields: [
+      { k: 'key', label: 'Qmsg Key', kind: 'secret', ph: 'Qmsg key' },
+      { k: 'qq', label: '接收 QQ', kind: 'text', ph: '123456789' },
+      PROXY_FIELD,
+    ],
     guide: ['① 打开 qmsg.zendee.cn → QQ 授权登录 → 复制你的 Key。',
             '② 「接收 QQ」填你要接收消息的 QQ 号（一般填自己的）→ 与 Key 一起保存。',
             '收不到？Qmsg 机器人需是你的 QQ 好友；官网「消息记录」页可查投递失败原因。'],
   },
   {
-    key: 'email', name: '邮件（SMTP）', desc: 'QQ/163/企业邮箱等',
+    key: 'bark', name: 'Bark（iOS 推送）', desc: '通过 Bark App 推送告警到 iPhone / iPad',
+    fields: [
+      { k: 'server_url', label: 'Bark 服务地址（可选）', kind: 'text', ph: '留空默认 https://api.day.app', wide: true },
+      { k: 'device_key', label: 'Device Key', kind: 'secret', ph: 'Bark App 首页复制的设备密钥', wide: true },
+      { k: 'group', label: '通知分组（可选）', kind: 'text', ph: 'LabSentinel' },
+      { k: 'sound', label: '提示音（可选）', kind: 'text', ph: '如 alarm、bell（留空默认）' },
+      PROXY_FIELD,
+    ],
+    guide: ['① 在 iPhone / iPad 安装官方 Bark App，允许通知权限。',
+            '② 复制首页推送地址中的 Device Key（域名后那串字符）填到上方「Device Key」。',
+            '③ 若使用自建 HTTPS Bark 服务，填写「Bark 服务地址」（强制 HTTPS）；使用官方服务留空即可。',
+            '④ 保存后点「发送测试」，确认设备收到推送通知。'],
+  },
+  {
+    key: 'email', name: '邮件（SMTP）', desc: 'QQ/163/企业邮箱等（支持随邮件附带事件截图）',
     fields: [
       { k: 'smtp_host', label: 'SMTP 服务器', kind: 'text', ph: 'smtp.qq.com' },
       { k: 'smtp_port', label: '端口', kind: 'number', ph: '465' },
@@ -68,21 +118,32 @@ const CHANNELS = [
     guide: ['QQ 邮箱取授权码：电脑登录 mail.qq.com → 设置 → 账户 → 往下翻找到「POP3/IMAP/SMTP…服务」→ 开启「SMTP 服务」→ 按提示发短信 → 得到 16 位授权码。',
             '163 邮箱取授权码：登录 mail.163.com → 设置 → POP3/SMTP/IMAP → 开启 SMTP → 弹窗里生成「授权密码」（只显示一次，务必当场复制）。',
             '填写对照：SMTP 服务器=smtp.qq.com（QQ）或 smtp.163.com（163）；端口 465；发件邮箱=你自己邮箱；SMTP 授权码=刚才那串（不是登录密码！）；收件邮箱=要接收告警的邮箱（可以是自己另一个邮箱）。',
+            '开启下方「推送策略 → 随告警附截图」后，告警邮件会自动附带事件 JPEG 截图（snapshot.jpg）。',
             '保存后点「发送测试」，到收件邮箱查看测试邮件。',
             '遇到 535 或 authentication failed 时，请确认 SMTP 已开启，并检查授权码。连接超时请核对端口与防火墙。发送成功后可到垃圾邮件箱查找。'],
   },
   {
-    key: 'webhook', name: '通用 Webhook', desc: '将告警作为 JSON 推送到自建服务',
+    key: 'webhook', name: '通用 Webhook', desc: '将告警作为 JSON 推送到自建服务（支持自定义请求体模板）',
     fields: [
       { k: 'url', label: 'Webhook URL', kind: 'url', ph: 'https://your-server/hook', wide: true },
       { k: 'secret', label: 'HMAC 密钥（可选）', kind: 'secret', ph: '设置后会为请求签名', wide: true },
+      {
+        k: 'body_template',
+        label: '自定义请求体模板（可选 JSON）',
+        kind: 'textarea',
+        ph: '留空使用内置 JSON；示例：{"title":"{title}","text":"{content}","img":"{image_base64}"}',
+        hint: '可用占位符：{title} / {content} / {event_type} / {severity} / {camera} / {ts} / {image_base64}',
+        wide: true,
+      },
+      PROXY_FIELD,
       { k: 'allow_http', label: '允许 HTTP（仅内网）', kind: 'bool' },
     ],
-    guide: ['服务端会 POST JSON（version/title/text/level/ts/event_id 等）——text 已按「告警文案」模板渲染。',
+    guide: ['服务端默认会 POST JSON（version/title/text/level/ts/event_id 等）——text 已按「告警文案」模板渲染。',
+            '如需对接自定义第三方接口，可在「自定义请求体模板」中编写 JSON 模板，支持 {title}、{content}、{event_type}、{severity}、{camera}、{ts}、{image_base64} 占位符。',
             'OpenClaw（微信 AI bot）：把 openclaw 里配置的 webhook 触发端点填到 URL，告警即转发微信；收到后可在微信里继续问它详情。',
             '微信推送的更简单替代：Server酱 / PushPlus 渠道（扫码即用，无需自建 bot）。',
             '配置密钥后每个请求带 X-LS-Signature: sha256=<hex>；接收端用同一密钥验签。',
-            'HTTP 只建议在可信内网使用，公网请用 HTTPS。',
+            'HTTP 只建议在可信内网使用，公网请用 HTTPS；如需走代理可填写可选代理地址。',
             '收不到？先用浏览器/curl 访问你填的 URL 确认端点活着；本服务所在机器要能访问该地址（公网地址需本机可出网）。'],
   },
 ]
@@ -132,6 +193,8 @@ async function save(ch) {
       payload[ch.key][fd.k] = !!v
     } else if (v !== '' && v !== null && v !== undefined) {
       payload[ch.key][fd.k] = fd.kind === 'number' ? Number(v) : String(v).trim()
+    } else if (fd.kind === 'textarea' && typeof channels[ch.key]?.[fd.k] === 'string' && channels[ch.key][fd.k] !== '') {
+      payload[ch.key][fd.k] = ''
     }
   }
   saving[ch.key] = true
@@ -222,7 +285,11 @@ onMounted(() => { load(); loadPushPolicy() })
 </script>
 
 <template>
-  <section class="panel alert-channels" aria-labelledby="alert-channels-title">
+  <div class="alert-sections" role="group" aria-label="告警功能">
+    <button type="button" :aria-pressed="section === 'channels'" @click="chooseSection('channels')">渠道与策略</button>
+    <button type="button" :aria-pressed="section === 'operations'" @click="chooseSection('operations')">投递与静默</button>
+  </div>
+  <section v-show="section === 'channels'" class="panel alert-channels" aria-labelledby="alert-channels-title">
     <h2 id="alert-channels-title">告警渠道</h2>
     <AsyncState :loading="loading" :error="error" @retry="load">
       <div class="channel-layout">
@@ -264,10 +331,13 @@ onMounted(() => { load(); loadPushPolicy() })
                 <span>{{ field.label }}</span>
                 <input v-if="field.kind === 'number'" type="number" min="1" max="65535"
                        v-model="forms[channel.key][field.k]" :placeholder="field.ph" />
+                <textarea v-else-if="field.kind === 'textarea'" rows="4"
+                          v-model="forms[channel.key][field.k]" :placeholder="field.ph" />
                 <input v-else :type="field.kind === 'secret' ? 'password' : field.kind"
                        v-model="forms[channel.key][field.k]" autocomplete="off"
                        :placeholder="!['secret', 'url'].includes(field.kind) || !channels[channel.key]?.[`has_${field.k}`]
                          ? field.ph : '已配置（留空保持原值）'" />
+                <small v-if="field.hint" class="muted">{{ field.hint }}</small>
                 <small v-if="field.kind === 'url' && channels[channel.key]?.[`has_${field.k}`]" class="muted saved-address">
                   {{ channels[channel.key][field.k] }}
                 </small>
@@ -289,6 +359,7 @@ onMounted(() => { load(); loadPushPolicy() })
           <p v-if="testResult[channel.key]" class="channel-message" role="status"
              :class="testResult[channel.key].ok ? 'st-ok' : 'st-err'">
             {{ testResult[channel.key].ok ? testResult[channel.key].text : `测试失败 · ${testResult[channel.key].text}` }}
+            <a v-if="testResult[channel.key].ok === false" href="#/settings/service" class="diag-link">前往环境诊断与排障导出</a>
           </p>
 
           <details class="channel-guide">
@@ -303,11 +374,11 @@ onMounted(() => { load(); loadPushPolicy() })
     </AsyncState>
   </section>
 
-  <section class="panel push-policy" aria-labelledby="push-policy-title">
+  <section v-show="section === 'channels'" class="panel push-policy" aria-labelledby="push-policy-title">
     <h3 id="push-policy-title">推送策略</h3>
     <label class="field-toggle">
       <input v-model="pushPolicy.send_image" type="checkbox" />
-      <span>随告警附截图（企业微信、Webhook）</span>
+      <span>随告警附截图（企业微信、邮件、Webhook）</span>
     </label>
     <label class="policy-cooldown">
       <span>重复推送冷却</span>
@@ -320,9 +391,20 @@ onMounted(() => { load(); loadPushPolicy() })
       <span v-if="policyMsg" role="status">{{ policyMsg }}</span>
     </div>
   </section>
+  <AlertOperations v-if="openedOperations" v-show="section === 'operations'" />
 </template>
 
 <style scoped>
+.alert-sections {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px;
+}
+.alert-sections button {
+  background: var(--card-bg); border: 1px solid var(--stroke-default);
+  color: var(--text-primary); font-weight: 500;
+}
+.alert-sections button[aria-pressed="true"] {
+  background: var(--ctrl-fill); border-color: var(--accent); font-weight: 600;
+}
 .alert-channels h2 { font-size: 18px; margin-bottom: 12px; }
 .channel-layout { display: grid; grid-template-columns: minmax(170px, 225px) minmax(0, 1fr); gap: 18px; align-items: start; }
 .channel-list { display: grid; gap: 4px; }
@@ -344,9 +426,11 @@ onMounted(() => { load(); loadPushPolicy() })
 .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 13px; }
 .field-wide { grid-column: 1 / -1; }
 .field-toggle { display: flex; flex-direction: row; gap: 8px; align-items: center; min-height: 32px; cursor: pointer; }
-.field input, .channel-select select, .push-policy input { margin: 0; }
-.field input:not([type="checkbox"]) { width: 100%; min-width: 0; min-height: 36px; }
-.field input::placeholder { color: var(--text-secondary); opacity: 1; }
+.field input, .field textarea, .channel-select select, .push-policy input { margin: 0; }
+.field input:not([type="checkbox"]), .field textarea { width: 100%; min-width: 0; min-height: 36px; }
+.field textarea { font-family: var(--font-mono); font-size: 12.5px; resize: vertical; }
+.field input::placeholder, .field textarea::placeholder { color: var(--text-secondary); opacity: 1; }
+.diag-link { margin-left: 8px; color: var(--accent-strong); font-weight: 500; }
 .saved-address, .channel-message, .channel-guide { overflow-wrap: anywhere; }
 .channel-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .channel-actions .ghost:disabled { color: var(--text-disabled); cursor: default; }

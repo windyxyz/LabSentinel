@@ -2,109 +2,9 @@
   "openapi": "3.1.0",
   "info": {
     "title": "LabSentinel",
-    "version": "0.7.5"
+    "version": "0.9.6"
   },
   "paths": {
-    "/api/access/status": {
-      "get": {
-        "summary": "当前浏览器的访问状态",
-        "operationId": "access_status",
-        "responses": {"200": {"description": "密码登录状态、浏览器设备授权与配对过期状态"}}
-      }
-    },
-    "/api/access/settings": {
-      "get": {
-        "summary": "访问策略与浏览器会话列表",
-        "operationId": "access_settings",
-        "responses": {"200": {"description": "本机与局域网策略、代理信任、浏览器会话"}, "401": {"description": "需要管理员权限"}}
-      },
-      "put": {
-        "summary": "保存访问策略或更新密码",
-        "operationId": "access_update_settings",
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {
-          "type": "object", "required": ["local", "lan"], "properties": {
-            "local": {"type": "boolean"}, "lan": {"type": "boolean"}, "trust_proxy": {"type": "boolean"},
-            "password": {"type": "string", "writeOnly": true, "minLength": 12},
-            "current_password": {"type": "string", "writeOnly": true}
-          }
-        }}}},
-        "responses": {"200": {"description": "设置生效，刷新本浏览器 Cookie"}, "401": {"description": "需要有效的管理员权限及当前密码"}, "409": {"description": "设置已被同时更新"}}
-      }
-    },
-    "/api/access/login": {
-      "post": {
-        "summary": "用访问密码登录",
-        "operationId": "access_login",
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {
-          "type": "object", "required": ["password"], "properties": {"password": {"type": "string", "writeOnly": true}}
-        }}}},
-        "responses": {"200": {"description": "返回 HttpOnly 会话 Cookie"}, "401": {"description": "密码无效"}, "403": {"description": "局域网登录要求 HTTPS"}, "429": {"description": "尝试过于频繁"}}
-      }
-    },
-    "/api/access/logout": {
-      "post": {
-        "summary": "注销当前浏览器会话",
-        "operationId": "access_logout",
-        "responses": {"200": {"description": "撤销会话并清除 Cookie"}}
-      }
-    },
-    "/api/access/revoke-others": {
-      "post": {
-        "summary": "撤销其他浏览器会话",
-        "operationId": "access_revoke_others",
-        "responses": {"200": {"description": "保留当前 Cookie 对应的会话"}, "401": {"description": "需要管理员权限"}}
-      }
-    },
-    "/api/access/recover": {
-      "post": {
-        "summary": "用一次性恢复码在本机重设密码",
-        "operationId": "access_recover",
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {
-          "type": "object", "required": ["code", "password"], "properties": {
-            "code": {"type": "string", "writeOnly": true}, "password": {"type": "string", "writeOnly": true, "minLength": 12}
-          }
-        }}}},
-        "responses": {"200": {"description": "恢复码已用，设置新密码并登录"}, "401": {"description": "恢复码无效或过期"}, "403": {"description": "从服务所在电脑访问"}}
-      }
-    },
-    "/api/media/sign": {
-      "get": {
-        "summary": "Sign Media Url",
-        "description": "T-108：给媒体路径签发 5 分钟短期 URL 参数（前端批量签名，令牌不进 URL/日志）。",
-        "operationId": "sign_media_url_api_media_sign_get",
-        "parameters": [
-          {
-            "name": "path",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Path"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/health/live": {
       "get": {
         "summary": "Health Live",
@@ -153,6 +53,7 @@
         "description": "perf.analysis 按摄像头返回采样计数、采集覆盖帧数、重连和阶段延迟百分位。",
         "operationId": "system_api_system_get",
         "responses": {
+          "503": {"$ref": "#/components/responses/ReadPoolBusy"},
           "200": {
             "description": "Successful Response",
             "content": {
@@ -181,47 +82,13 @@
         }
       }
     },
-    "/api/model/status": {
-      "get": {
-        "summary": "Model Status",
-        "description": "模型与推理配置只读状态（不加载 ONNX、不触发推理）。",
-        "operationId": "model_status_api_model_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/config/summary": {
-      "get": {
-        "summary": "Config Summary",
-        "description": "当前生效配置脱敏摘要（任务91）：TOKEN/PASSWORD/SECRET/KEY/PASS/CREDENTIAL 全 ***。",
-        "operationId": "config_summary_api_config_summary_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/backups/status": {
       "get": {
         "summary": "Backups Status",
         "operationId": "backups_status_api_backups_status_get",
         "responses": {
           "200": {
-            "description": "Successful Response",
+            "description": "Latest successful backup and last_error (most recent failed attempt, null after success)",
             "content": {
               "application/json": {
                 "schema": {}
@@ -241,126 +108,6 @@
             "content": {
               "application/json": {
                 "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/pairing": {
-      "post": {
-        "summary": "Create Pairing",
-        "description": "生成一次性配对码，有效期 5 分钟。浏览器可设置只读或处置权限、摄像头与分组范围和设备有效天数。空请求体生成兼容旧版客户端的配对码。",
-        "operationId": "create_pairing_api_pairing_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/pairing/claim": {
-      "post": {
-        "summary": "Claim Pairing",
-        "description": "认领浏览器配对码后设置 HttpOnly 设备 Cookie。旧版配对码返回一次设备令牌。失败会受到按来源与全局限流。",
-        "operationId": "claim_pairing_api_pairing_claim_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ClaimPairingBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/devices": {
-      "get": {
-        "summary": "List Devices",
-        "operationId": "list_devices_api_devices_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/pairing/revoke": {
-      "post": {"summary": "撤销尚未认领的配对码", "operationId": "cancel_pending_pairing",
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {
-          "type": "object", "required": ["code"], "properties": {"code": {"type": "string", "writeOnly": true}}
-        }}}}, "responses": {"200": {"description": "配对码已失效"}}}
-    },
-    "/api/pairing/logout": {
-      "post": {"summary": "退出配对设备", "operationId": "logout_paired_browser",
-        "responses": {"200": {"description": "浏览器设备访问已撤销并清除 Cookie"}}}
-    },
-    "/api/devices/{did}": {
-      "put": {"summary": "修改设备名称、权限、摄像头范围和有效期", "operationId": "edit_paired_device",
-        "parameters": [{"name": "did", "in": "path", "required": true, "schema": {"type": "integer"}}],
-        "responses": {"200": {"description": "设备授权已更新"}, "404": {"description": "设备已撤销或需要重新配对"}}},
-      "delete": {
-        "summary": "Revoke Device",
-        "operationId": "revoke_device_api_devices__did__delete",
-        "parameters": [
-          {
-            "name": "did",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Did"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
               }
             }
           }
@@ -780,6 +527,7 @@
         "summary": "Cameras",
         "operationId": "cameras_api_cameras_get",
         "responses": {
+          "503": {"$ref": "#/components/responses/ReadPoolBusy"},
           "200": {
             "description": "Successful Response",
             "content": {
@@ -834,7 +582,7 @@
     },
     "/api/update/check": {
       "get": {
-        "summary": "Update Check Route",
+        "summary": "Update Check Route (mirror fallback, 403 rate-limit hint, Ed25519 minisig verification)",
         "operationId": "update_check_route_api_update_check_get",
         "parameters": [
           {
@@ -845,217 +593,6 @@
               "type": "integer",
               "default": 0,
               "title": "Refresh"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/plugins": {
-      "get": {
-        "summary": "Plugins List",
-        "operationId": "plugins_list_api_plugins_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/plugins/{pid}/enable": {
-      "post": {
-        "summary": "Plugin Enable",
-        "operationId": "plugin_enable_api_plugins__pid__enable_post",
-        "parameters": [
-          {
-            "name": "pid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Pid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/plugins/{pid}/disable": {
-      "post": {
-        "summary": "Plugin Disable",
-        "operationId": "plugin_disable_api_plugins__pid__disable_post",
-        "parameters": [
-          {
-            "name": "pid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Pid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/plugins/{pid}/start": {
-      "post": {
-        "summary": "Plugin Start",
-        "operationId": "plugin_start_api_plugins__pid__start_post",
-        "parameters": [
-          {
-            "name": "pid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Pid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/plugins/{pid}/stop": {
-      "post": {
-        "summary": "Plugin Stop",
-        "operationId": "plugin_stop_api_plugins__pid__stop_post",
-        "parameters": [
-          {
-            "name": "pid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Pid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/plugins/{pid}/logs": {
-      "get": {
-        "summary": "Plugin Logs",
-        "operationId": "plugin_logs_api_plugins__pid__logs_get",
-        "parameters": [
-          {
-            "name": "pid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Pid"
-            }
-          },
-          {
-            "name": "tail",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 200,
-              "title": "Tail"
             }
           }
         ],
@@ -1250,71 +787,6 @@
         "responses": {"200": {"description": "模型名和向量维数"}, "422": {"description": "未配置或授权向量接入"}, "429": {"description": "达到调用预算"}, "502": {"description": "服务未返回有效向量"}}
       }
     },
-    "/api/genai/status": {
-      "get": {
-        "summary": "Genai Status",
-        "operationId": "genai_status_api_genai_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/discovery/cameras": {
-      "get": {
-        "summary": "Discovery Cameras",
-        "description": "WS-Discovery 组播发现 ONVIF 设备（30s 缓存，refresh=1 强制重发）。\n\n无设备/组播不可用都返回 200 + 可读 error 文案（不 500）。",
-        "operationId": "discovery_cameras_api_discovery_cameras_get",
-        "parameters": [
-          {
-            "name": "timeout",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "number",
-              "default": 3.0,
-              "title": "Timeout"
-            }
-          },
-          {
-            "name": "refresh",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Refresh"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/discovery/probe": {
       "post": {
         "summary": "Discovery Probe",
@@ -1393,22 +865,6 @@
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
                 }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/camera-groups": {
-      "get": {
-        "summary": "Camera Groups",
-        "operationId": "camera_groups_api_camera_groups_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
               }
             }
           }
@@ -1565,6 +1021,9 @@
                 "schema": {}
               }
             }
+          },
+          "503": {
+            "description": "Analysis worker capacity reached, including workers still stopping"
           },
           "422": {
             "description": "Validation Error",
@@ -2216,43 +1675,6 @@
         }
       }
     },
-    "/api/folder-images/{iid}": {
-      "get": {
-        "summary": "Folder Image Detail",
-        "operationId": "folder_image_detail_api_folder_images__iid__get",
-        "parameters": [
-          {
-            "name": "iid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Iid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/folder-images/{iid}/file": {
       "get": {
         "summary": "Folder Image File",
@@ -2525,7 +1947,7 @@
     "/api/detect/config": {
       "get": {
         "summary": "Read detection settings and each active analysis source's loaded person and PPE devices",
-        "responses": {"200": {"description": "Detection settings. Runtime includes backend, gpu_id, vulkan_available, camera_devices and legacy ep."}}
+        "responses": {"200": {"description": "Detection settings. Runtime includes backend, gpu_id, vulkan_available, camera_devices, adapters, compute, hardware_validation, slow_inference and legacy ep."}}
       },
       "put": {
         "summary": "Save detection settings and restart affected analysis sources",
@@ -2541,6 +1963,15 @@
     },
     "/api/detect/local-vlm/stop": {
       "post": {"summary": "Stop the managed loopback visual runtime", "responses": {"200": {"description": "Runtime stopped"}}}
+    },
+    "/api/detect/runtime/cpu-consent": {
+      "post": {"summary": "Approve ephemeral capped CPU fallback for paused tasks when GPU is unavailable", "responses": {"200": {"description": "OS-enforced global CPU cap active for selected tasks"}, "409": {"description": "Invalid selection or OS CPU cap failed; tasks stay paused"}, "422": {"description": "Invalid cap_percent"}}}
+    },
+    "/api/detect/runtime/cpu-cap": {
+      "put": {"summary": "Update the whole-machine CPU rate cap percentage live (10-90%); failure immediately re-pauses degraded tasks", "responses": {"200": {"description": "Updated cap applied"}, "409": {"description": "OS cap failed; degraded tasks revoked and re-paused"}, "422": {"description": "Invalid cap_percent"}}}
+    },
+    "/api/detect/runtime/retry-gpu": {
+      "post": {"summary": "Revoke temporary CPU consent and retry GPU inference on paused/degraded tasks", "responses": {"200": {"description": "Retried GPU startup"}}}
     },
     "/api/telemetry/thermal": {
       "post": {
@@ -3178,6 +2609,7 @@
           }
         ],
         "responses": {
+          "503": {"$ref": "#/components/responses/ReadPoolBusy"},
           "200": {
             "description": "Successful Response",
             "content": {
@@ -3232,148 +2664,6 @@
         "summary":"Set offline search state",
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["enabled"],"properties":{"enabled":{"type":"boolean"}}}}}},
         "responses":{"200":{"description":"Saved"},"409":{"description":"Model files missing"}}
-      }
-    },
-    "/api/events/count": {
-      "get": {
-        "summary": "Events Count",
-        "description": "与 events 相同过滤条件的总数（任务19；分页用；任务84 q 关键词）。",
-        "operationId": "events_count_api_events_count_get",
-        "parameters": [
-          {"name":"category","in":"query","schema":{"enum":["check","alert"]}},
-          {
-            "name": "camera_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Camera Id"
-            }
-          },
-          {
-            "name": "level",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Level"
-            }
-          },
-          {
-            "name": "status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Status"
-            }
-          },
-          {
-            "name": "start_ts",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Start Ts"
-            }
-          },
-          {
-            "name": "end_ts",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "End Ts"
-            }
-          },
-          {
-            "name": "q",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Q"
-            }
-          },
-          {
-            "name": "ai_verdict",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Ai Verdict"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
       }
     },
     "/api/events/{eid}/status": {
@@ -3664,6 +2954,61 @@
       "get": {
         "summary": "列出已授权登记人员和待撤回记录",
         "responses": { "200": { "description": "各模型的人员、样本数和同意有效期" } }
+      },
+      "post": {
+        "summary": "在取得同意后登记人员面部样本",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "subject",
+                  "consent",
+                  "photo"
+                ],
+                "properties": {
+                  "subject": {
+                    "type": "string",
+                    "maxLength": 80
+                  },
+                  "consent": {
+                    "type": "boolean"
+                  },
+                  "photo": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 5,
+                    "items": {
+                      "type": "string",
+                      "format": "binary"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "返回登记结果"
+          },
+          "400": {
+            "description": "参数或同意无效"
+          },
+          "403": {
+            "description": "人脸功能未启用"
+          }
+        }
+      },
+      "delete": {
+        "summary": "撤回全部登记并删除人员模板",
+        "responses": {
+          "200": {
+            "description": "返回已删除数量和待同步数量"
+          }
+        }
       }
     },
     "/api/face/library/{id}": {
@@ -3683,128 +3028,6 @@
         "responses": { "200": { "description": "仍在同意期限内的匹配结果，或空结果" } }
       }
     },
-    "/api/face/status": {
-      "get": {
-        "summary": "Face Status",
-        "description": "人脸功能状态（只读展示用；开关只能改配置重启，不提供界面开关——防误开）。",
-        "operationId": "face_status_api_face_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/face/persons": {
-      "get": {
-        "summary": "Face Persons",
-        "operationId": "face_persons_api_face_persons_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "summary": "Face Register",
-        "description": "注册人员：照片转存 CompreFace，同意记录落本地库。功能关闭时 403。",
-        "operationId": "face_register_api_face_persons_post",
-        "requestBody": {
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/Body_face_register_api_face_persons_post"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/face/persons/all": {
-      "delete": {
-        "summary": "Face Clear All",
-        "description": "一键清除：人员库 + 同意记录（合规要求）。",
-        "operationId": "face_clear_all_api_face_persons_all_delete",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/face/persons/{subject}": {
-      "delete": {
-        "summary": "Face Delete",
-        "operationId": "face_delete_api_face_persons__subject__delete",
-        "parameters": [
-          {
-            "name": "subject",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Subject"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/alerts/status": {
       "get": {
         "summary": "Alerts Status",
@@ -3822,19 +3045,9 @@
         }
       }
     },
-    "/api/alerts/actuator": {
-      "get": {
-        "summary": "Read sound and light actuator configuration and device status",
-        "responses": {"200": {"description": "Configuration and desired/applied alert level. status.reconfiguring means the change is awaiting device handover."}}
-      },
-      "put": {
-        "summary": "Configure one HTTP or Modbus RTU actuator, or disable output with a null target",
-        "responses": {"200": {"description": "Saved"}, "422": {"description": "Invalid configuration"}}
-      }
-    },
     "/api/alerts/config": {
       "get": {
-        "summary": "Alerts Config Get",
+        "summary": "Alerts Config Get (wecom/dingtalk/feishu/serverchan/pushplus/qmsg/bark/email/webhook; encrypted secrets & redacted proxy_url)",
         "operationId": "alerts_config_get_api_alerts_config_get",
         "responses": {
           "200": {
@@ -4066,57 +3279,6 @@
         }
       }
     },
-    "/api/maintenance/cleanup": {
-      "post": {
-        "summary": "Maintenance Cleanup",
-        "description": "手动触发一轮清理（幂等）。返回 {deleted_events, deleted_files, freed_mb, disk_free_gb}。",
-        "operationId": "maintenance_cleanup_api_maintenance_cleanup_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/diagnostics/summary": {
-      "get": {
-        "summary": "Diagnostics Summary",
-        "description": "诊断聚合（任务61）：只读、可公开的聚合信息；错误取自进程内 RingHandler。",
-        "operationId": "diagnostics_summary_api_diagnostics_summary_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/maintenance/preview": {
-      "get": {
-        "summary": "Maintenance Preview",
-        "description": "清理预演（任务68）：只读，返回将删除的事件数/字节与释放预估，绝不删除。",
-        "operationId": "maintenance_preview_api_maintenance_preview_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
     "/mcp": {
       "post": {
         "summary": "LabSentinel MCP Streamable HTTP JSON-RPC",
@@ -4142,7 +3304,7 @@
       "post": {"summary":"Verify a locally signed MCP receipt","responses":{"200":{"description":"Receipt validation result"}}}
     },
     "/api/storage": {
-      "get": {"summary":"Read managed storage usage","responses":{"200":{"description":"Space, categories and retention rules"}}}
+      "get": {"summary":"Read managed storage usage","responses":{"200":{"description":"Space, categories, retention rules and media, sample or export write denials (evidence_writes_denied and last_evidence_denial)"}}}
     },
     "/api/storage/preview": {
       "post": {
@@ -4159,34 +3321,29 @@
       }
     },
     "/api/storage/compact": {
-      "post": {"summary":"Reclaim free SQLite pages during idle operation","responses":{"200":{"description":"Reclaimed bytes"},"409":{"description":"Detection running, storage busy or space insufficient"}}}
+      "post": {"summary":"Reclaim free SQLite pages during idle operation","responses":{"200":{"description":"Reclaimed bytes"},"409":{"description":"Detection running, managed writes or staged downloads active, or insufficient space on the database or SQLite temporary volume"}}}
     },
     "/api/storage/policy": {
       "put": {
-        "summary":"Replace the automatic cleanup rules",
-        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"array","maxItems":7,"items":{"type":"object","required":["category","days"]}}}}},
-        "responses":{"200":{"description":"Saved"},"409":{"description":"Cleanup busy"}}
-      }
-    },
-    "/api/maintenance/status": {
-      "get": {
-        "summary": "Maintenance Status",
-        "description": "维护状态（任务14/68）：清理结果 + 磁盘水位/数据体量/增速预估（估算值已标注）。",
-        "operationId": "maintenance_status_api_maintenance_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
+        "summary":"Atomically update cleanup rules and the managed storage quota",
+        "requestBody":{
+          "required":true,
+          "content":{"application/json":{"schema":{
+            "type":"object","minProperties":1,"additionalProperties":false,
+            "properties":{
+              "policy":{"type":"array","maxItems":7,"description":"Replace configured rules; empty clears overrides","items":{
+                "type":"object","required":["category","days"],"additionalProperties":false,
+                "properties":{"category":{"enum":["logs","cache","vulkan_cache","events","normal_checks","dataset","backups"]},"days":{"type":"integer","minimum":1,"maximum":3650}}
+              }},
+              "max_total_mb":{"type":"integer","minimum":256,"maximum":524288,"description":"Managed storage quota in MiB"}
             }
-          }
-        }
+          }}}
+        },
+        "responses":{"200":{"description":"Validated settings saved atomically"},"400":{"description":"Invalid policy or quota; no settings changed"},"409":{"description":"Cleanup busy"}}
       }
     },
     "/api/export/audit-pack.zip": {
-      "get": {"summary":"Export filtered event evidence and its SHA-256 manifest","responses":{"200":{"description":"Offline ZIP with HTML, CSV, JSON, media, and recorded rule and model settings when available","content":{"application/zip":{"schema":{"type":"string","format":"binary"}}}},"413":{"description":"Narrow the current filter"},"429":{"description":"Concurrent exports are busy"}}}
+      "get": {"summary":"Export filtered event evidence and its SHA-256 manifest","responses":{"503":{"$ref":"#/components/responses/ReadPoolBusy"},"200":{"description":"Offline ZIP with HTML, CSV, JSON, media, and recorded rule and model settings when available","content":{"application/zip":{"schema":{"type":"string","format":"binary"}}}},"413":{"description":"Narrow the current filter"},"429":{"description":"Concurrent exports are busy"},"507":{"description":"Insufficient managed storage for ZIP staging"}}}
     },
     "/api/export/events.csv": {
       "get": {
@@ -4378,44 +3535,6 @@
         }
       }
     },
-    "/api/export/monthly.pdf": {
-      "get": {
-        "summary": "Export Monthly Pdf",
-        "description": "月报 PDF（不含截图/人脸，合规）。month=2026-10。",
-        "operationId": "export_monthly_pdf_api_export_monthly_pdf_get",
-        "parameters": [
-          {
-            "name": "month",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Month"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/events/{eid}/evidence.zip": {
       "get": {
         "summary": "Event Evidence Zip",
@@ -4429,115 +3548,6 @@
             "schema": {
               "type": "integer",
               "title": "Eid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/export/evidence.zip": {
-      "get": {
-        "summary": "Export Evidence Zip",
-        "description": "事件证据包 ZIP（任务33）：events.csv + 截图 + 视频 + README；超限 400。",
-        "operationId": "export_evidence_zip_api_export_evidence_zip_get",
-        "parameters": [
-          {
-            "name": "camera_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Camera Id"
-            }
-          },
-          {
-            "name": "level",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Level"
-            }
-          },
-          {
-            "name": "status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Status"
-            }
-          },
-          {
-            "name": "start_ts",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Start Ts"
-            }
-          },
-          {
-            "name": "end_ts",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "End Ts"
             }
           }
         ],
@@ -4932,43 +3942,6 @@
         }
       }
     },
-    "/api/models/ppe/download": {
-      "post": {
-        "summary": "Ppe Download",
-        "description": "用户确认许可后下载两个资产；逐源 SHA256 校验，失败不留残件。",
-        "operationId": "ppe_download_api_models_ppe_download_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PpeDownloadBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/meta": {
       "get": {
         "summary": "Api Meta",
@@ -4991,22 +3964,22 @@
       "put": {"summary":"更新告警推送策略","responses":{"200":{"description":"已保存推送策略"}}}
     },
     "/api/dataset/export.zip": {
-      "get": {"summary":"按筛选条件导出 YOLO 训练集","responses":{"200":{"description":"含图片、标签、来源台账与排除记录的 ZIP","content":{"application/zip":{"schema":{"type":"string","format":"binary"}}}}}}
+      "get": {"summary":"按筛选条件导出 YOLO 训练集","responses":{"503":{"$ref":"#/components/responses/ReadPoolBusy"},"200":{"description":"含图片、标签、来源台账与排除记录的 ZIP","content":{"application/zip":{"schema":{"type":"string","format":"binary"}}}},"413":{"description":"超出单次 ZIP 大小或标注元数据限制"},"429":{"description":"其他导出正在使用配额"},"507":{"description":"受管临时导出空间不足"}}}
     },
     "/api/dataset/samples": {
-      "get": {"summary":"列出标注池样本","responses":{"200":{"description":"标注样本列表"}}}
+      "get": {"summary":"列出标注池样本","responses":{"503":{"$ref":"#/components/responses/ReadPoolBusy"},"413":{"description":"标注元数据超过单次查询上限"},"200":{"description":"标注样本列表"}}}
     },
     "/api/dataset/samples/capture/{cid}": {
       "parameters": [{"name":"cid","in":"path","required":true,"schema":{"type":"integer","format":"int64"}}],
-      "post": {"summary":"将机位当前画面加入标注池","responses":{"200":{"description":"入库样本"}}}
+      "post": {"summary":"将机位当前画面加入标注池","responses":{"200":{"description":"入库样本"},"507":{"description":"存储空间不足，未入库"}}}
     },
     "/api/dataset/samples/from-event/{eid}": {
       "parameters": [{"name":"eid","in":"path","required":true,"schema":{"type":"integer","format":"int64"}}],
-      "post": {"summary":"将事件截图加入标注池","responses":{"200":{"description":"入库样本"}}}
+      "post": {"summary":"将事件截图加入标注池","responses":{"200":{"description":"入库样本"},"507":{"description":"存储空间不足，未入库"}}}
     },
     "/api/dataset/samples/from-folder/{iid}": {
       "parameters": [{"name":"iid","in":"path","required":true,"schema":{"type":"integer","format":"int64"}}],
-      "post": {"summary":"将文件夹检查图片加入标注池","responses":{"200":{"description":"入库样本"}}}
+      "post": {"summary":"将文件夹检查图片加入标注池","responses":{"200":{"description":"入库样本"},"507":{"description":"存储空间不足，未入库"}}}
     },
     "/api/dataset/samples/{id}": {
       "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"integer","format":"int64"}}],
@@ -5033,13 +4006,10 @@
       "post": {"summary":"启用指定视觉服务档案","responses":{"200":{"description":"启用结果"}}}
     },
     "/api/detect/test": {
-      "post": {"summary":"测试视觉服务配置","responses":{"200":{"description":"连接与响应结果"}}}
-    },
-    "/api/detect/usage": {
-      "get": {"summary":"读取视觉服务请求用量","responses":{"200":{"description":"用量统计"}}}
+      "post": {"summary":"测试视觉服务配置","responses":{"200":{"description":"连接与响应结果"},"503":{"description":"共享视觉并发已满，未发送请求或计入用量"}}}
     },
     "/api/diagnostics/bundle.zip": {
-      "get": {"summary":"导出脱敏诊断包","responses":{"200":{"description":"诊断 ZIP","content":{"application/zip":{"schema":{"type":"string","format":"binary"}}}}}}
+      "get": {"summary":"导出脱敏诊断包（含物理 GPU 枚举、角色级推理设备、算力暂停与 CPU 上限、硬件验证指纹、慢推理健康态、性能摘要、最近 50 条脱敏失败投递与受限 crash.log）","responses":{"200":{"description":"诊断 ZIP","content":{"application/zip":{"schema":{"type":"string","format":"binary"}}}}}}
     },
     "/api/events/{id}/notes": {
       "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"integer","format":"int64"}}],
@@ -5077,9 +4047,6 @@
     "/api/models/ppe/upload": {
       "post": {"summary":"上传本地 PPE 模型","responses":{"200":{"description":"模型上传结果"}}}
     },
-    "/api/plugins/upload": {
-      "post": {"summary":"上传插件 ZIP","responses":{"200":{"description":"插件安装结果"}}}
-    },
     "/api/reports/schedule": {
       "get": {"summary":"读取定时安全报告设置","responses":{"200":{"description":"报告计划"}}},
       "put": {"summary":"更新定时安全报告设置","responses":{"200":{"description":"已保存报告计划"}}}
@@ -5089,17 +4056,6 @@
     },
     "/api/setup/status": {
       "get": {"summary":"读取首次配置引导状态","responses":{"200":{"description":"配置引导状态"}}}
-    },
-    "/api/share-links": {
-      "get": {"summary":"列出只读分享链接","responses":{"200":{"description":"链接清单"}}},
-      "post": {"summary":"创建有时限的只读分享链接","responses":{"200":{"description":"链接及有效期"}}}
-    },
-    "/api/share-links/verify": {
-      "get": {"summary":"核验只读分享链接","responses":{"200":{"description":"有效性结果"}}}
-    },
-    "/api/share-links/{id}": {
-      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"integer","format":"int64"}}],
-      "delete": {"summary":"撤销只读分享链接","responses":{"200":{"description":"撤销结果"}}}
     },
     "/api/stats/compliance": {
       "get": {"summary":"读取防护用品合规统计","responses":{"200":{"description":"合规统计"}}}
@@ -5120,14 +4076,187 @@
       "get": {"summary":"订阅机位实时检测框","responses":{"101":{"description":"升级为 WebSocket"}}}
     },
     "/ws/events": {
-      "get": {"summary":"订阅事件通知并按游标补发","responses":{"101":{"description":"升级为 WebSocket"}}}
+      "get": {"summary":"订阅事件通知并按游标补发","description":"升级前读池繁忙返回 503；重放期间读池繁忙以 1013 关闭，客户端从最后收到的事件编号重连","responses":{"503":{"$ref":"#/components/responses/ReadPoolBusy"},"101":{"description":"升级为 WebSocket"}}}
     },
     "/ws/webrtc/{cid}": {
       "parameters": [{"name":"cid","in":"path","required":true,"schema":{"type":"integer","format":"int64"}}],
       "get": {"summary":"建立机位 WebRTC 信令连接","responses":{"101":{"description":"升级为 WebSocket"}}}
+    },
+    "/api/remote/config": {
+      "get": {
+        "summary": "查询远程访问状态",
+        "responses": {
+          "200": {
+            "description": "启用状态、访问来源及认证状态；本机控制台另返回配对地址及令牌字段"
+          }
+        }
+      },
+      "put": {
+        "summary": "设置远程访问开关",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "enabled"
+                ],
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "开关及配对信息"
+          },
+          "403": {
+            "description": "仅本机控制台可设置"
+          }
+        }
+      }
+    },
+    "/api/remote/auth": {
+      "get": {
+        "summary": "凭手机配对令牌建立页面会话",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "307": {
+            "description": "设置会话 Cookie 并返回主页"
+          },
+          "401": {
+            "description": "远程访问关闭或令牌无效"
+          }
+        }
+      }
+    },
+    "/api/remote/login": {
+      "post": {
+        "summary": "用访问令牌登录手机页面",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "token"
+                ],
+                "properties": {
+                  "token": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "认证成功并设置会话 Cookie"
+          },
+          "401": {
+            "description": "远程访问关闭或令牌无效"
+          }
+        }
+      }
+    },
+    "/api/remote/logout": {
+      "post": {
+        "summary": "清除手机页面会话",
+        "responses": {
+          "200": {
+            "description": "已清除会话 Cookie"
+          }
+        }
+      }
+    },
+    "/api/remote/rotate": {
+      "post": {
+        "summary": "重置手机访问令牌",
+        "responses": {
+          "200": {
+            "description": "返回新令牌及配对地址"
+          },
+          "403": {
+            "description": "仅本机控制台可重置"
+          }
+        }
+      }
+    },
+    "/api/discovery/subnets": {
+      "get": {
+        "summary": "列出本机候选私有网段",
+        "responses": {
+          "200": {
+            "description": "本机 LAN 地址与候选子网列表"
+          }
+        }
+      }
+    },
+    "/api/discovery/scan": {
+      "post": {
+        "summary": "在用户指定的单个私有网段发现相机",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "subnet"
+                ],
+                "properties": {
+                  "subnet": {
+                    "type": "string"
+                  },
+                  "timeout": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "default": 2
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "网段、相机列表、本机地址及提示"
+          },
+          "422": {
+            "description": "缺少网段或网段不符合限制"
+          }
+        }
+      }
     }
   },
   "components": {
+    "responses": {
+      "ReadPoolBusy": {
+        "description": "The bounded SQLite read pool is busy; retry after one second",
+        "headers": {"Retry-After": {"schema": {"type": "integer", "example": 1}}},
+        "content": {"application/json": {"schema": {
+          "type": "object", "required": ["code", "detail"],
+          "properties": {"code": {"type": "string", "enum": ["read_pool_busy"]}, "detail": {"type": "string"}}
+        }}}
+      }
+    },
     "schemas": {
       "AnalyzerBody": {
         "properties": {

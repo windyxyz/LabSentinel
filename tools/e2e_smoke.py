@@ -1,10 +1,10 @@
-"""LabSentinel 端到端冒烟脚本（任务22）：起服务前提下的主链路自动化验证。
+"""LabSentinel 端到端冒烟脚本：起服务前提下的主链路自动化验证。
 
 黑盒：全程走 HTTP API，不 import 服务端内部模块；不启动/停止服务进程——
-请先用 scripts/start-all.bat（或手动 uvicorn）把服务跑起来。
+请先用 scripts/start-all.bat（或 labsentinel-server --launch）把服务跑起来。
 
-用法（m0-venv）:
-    python tools/e2e_smoke.py                       # 默认 http://127.0.0.1:8000
+用法:
+    python tools/e2e_smoke.py --video <视频文件路径>   # 默认 http://127.0.0.1:8000
     python tools/e2e_smoke.py --base-url http://127.0.0.1:8001 --timeout 60 --keep
     python tools/e2e_smoke.py --help
 
@@ -12,15 +12,17 @@
 轮询等待 enter 事件 → 校验字段/截图/计数 → 清理（--keep 保留调试）。
 退出码 0=PASS，1=FAIL。
 
-⚠️ 训练/压测运行期间不要执行本脚本（会触发 DML 推理，违反"重负载一次只跑一个"铁律）。
+⚠️ 训练/压测运行期间不要执行本脚本（会触发 GPU 推理，违反"重负载一次只跑一个"约束）。
 """
 import argparse
+from pathlib import Path
 import sys
 import time
 
 import httpx
 
-VIDEO = r"D:\User\Desktop\TOOLS\监控识别\models\data\lab-walk-24076.mp4"
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_VIDEO = ROOT / "models" / "data" / "lab-walk-24076.mp4"
 ZONE_POLYGON = [[520, 180], [1180, 180], [1180, 620], [520, 620]]
 
 
@@ -33,9 +35,13 @@ def step(name, ok, detail=""):
 def main():
     ap = argparse.ArgumentParser(description="LabSentinel 端到端冒烟（黑盒，服务须已在运行）")
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
+    ap.add_argument("--video", type=Path, default=DEFAULT_VIDEO, help="测试视频路径（默认 models/data/lab-walk-24076.mp4）")
     ap.add_argument("--timeout", type=int, default=40, help="等待事件的最长秒数（默认 40）")
     ap.add_argument("--keep", action="store_true", help="保留测试摄像头/安全区/规则（调试用）")
     args = ap.parse_args()
+    if not args.video.is_file():
+        print(f"[FAIL] 测试视频不存在：{args.video}（请通过 --video 指定本地测试视频）")
+        return 2
 
     base = args.base_url.rstrip("/")
     c = httpx.Client(base_url=base, timeout=15)
@@ -55,7 +61,7 @@ def main():
     try:
         # 2. 注册文件摄像头（不自动启动）
         r = c.post("/api/cameras", json={
-            "name": f"e2e-smoke-{int(time.time())}", "source": VIDEO,
+            "name": f"e2e-smoke-{int(time.time())}", "source": str(args.video.resolve()),
             "type": "file", "autostart": False})
         r.raise_for_status()
         cam_id = r.json()["id"]

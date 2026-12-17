@@ -193,7 +193,11 @@ fn read_model_imgsz(model_path: &Path) -> Option<u32> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
+    /// Infer the orientation of raw scores, never the meaning of six columns.
     Yolo,
+    YoloRawRows,
+    YoloRawChannels,
+    YoloXyxy,
     RtdetrScores,
     RtdetrTopk,
 }
@@ -203,6 +207,9 @@ impl OutputFormat {
         Ok(match value {
             "auto" => None,
             "yolo" => Some(Self::Yolo),
+            "yolo_raw_rows" => Some(Self::YoloRawRows),
+            "yolo_raw_channels" => Some(Self::YoloRawChannels),
+            "yolo_xyxy" => Some(Self::YoloXyxy),
             "rtdetr_scores" => Some(Self::RtdetrScores),
             "rtdetr_topk" => Some(Self::RtdetrTopk),
             _ => return Err(format!("未知的模型输出格式: {value}")),
@@ -212,9 +219,19 @@ impl OutputFormat {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Yolo => "yolo",
+            Self::YoloRawRows => "yolo_raw_rows",
+            Self::YoloRawChannels => "yolo_raw_channels",
+            Self::YoloXyxy => "yolo_xyxy",
             Self::RtdetrScores => "rtdetr_scores",
             Self::RtdetrTopk => "rtdetr_topk",
         }
+    }
+
+    fn is_yolo(self) -> bool {
+        matches!(
+            self,
+            Self::Yolo | Self::YoloRawRows | Self::YoloRawChannels | Self::YoloXyxy
+        )
     }
 
     #[cfg(feature = "ort")]
@@ -237,6 +254,13 @@ impl OutputFormat {
                 .any(|prefix| description.starts_with(prefix))
         }) {
             return Ok(Self::RtdetrScores);
+        }
+        if meta.custom("task").as_deref() == Some("detect")
+            && meta
+                .custom("end2end")
+                .is_some_and(|flag| flag.eq_ignore_ascii_case("true"))
+        {
+            return Ok(Self::YoloXyxy);
         }
         Ok(Self::Yolo)
     }
@@ -372,6 +396,7 @@ pub struct YoloModel {
     device: InferenceDevice,
     fallback: Option<std::path::PathBuf>,
     output_format: OutputFormat,
+    output_override: Option<OutputFormat>,
     input_w: u32,
     input_h: u32,
     person_class: usize,
@@ -464,22 +489,32 @@ pub fn set_ep_used(val: impl Into<String>) {
 impl YoloModel {
     #[cfg(feature = "vulkan-spike")]
     pub fn spike_backend(backend: Box<dyn InferBackend>) -> Self {
+        Self::from_backend(backend, OutputFormat::Yolo, 0.25, 0.45)
+    }
+
+    /// Build a model around an injected backend (for unit tests and custom adapters).
+    pub fn from_backend(
+        backend: Box<dyn InferBackend>,
+        output_format: OutputFormat,
+        conf: f32,
+        iou: f32,
+    ) -> Self {
         Self {
             backend,
             device: InferenceDevice::new("Probe"),
             fallback: None,
-            output_format: OutputFormat::Yolo,
+            output_format,
+            output_override: None,
             input_w: 640,
             input_h: 640,
             person_class: 0,
-            conf: 0.25,
-            iou: 0.45,
+            conf,
+            iou,
             min_box_area: 0.0,
         }
     }
 
-    /// Open the locked 640×640 Vulkan version of a packaged ONNX model. The caller
-    /// chooses the DirectML/CPU fallback if the optional SDK or device is unavailable.
+    /// Open the locked 640×640 Vulkan version of a packaged ONNX model.
     #[cfg(all(windows, feature = "vulkan-cv"))]
     pub fn load_vulkan(
         onnx: &Path,
@@ -499,6 +534,11 @@ impl YoloModel {
             adapter,
             crate::ncnn::Precision::Fp16Storage,
         )?;
+        let output_format = if files.coat_head {
+            OutputFormat::YoloXyxy
+        } else {
+            OutputFormat::YoloRawChannels
+        };
         let backend: Box<dyn InferBackend> = if files.coat_head {
             Box::new(crate::ncnn::CoatHead(model))
         } else {
@@ -513,7 +553,8 @@ impl YoloModel {
             backend,
             device: InferenceDevice::new("Vulkan(GPU)"),
             fallback: None,
-            output_format: OutputFormat::Yolo,
+            output_format,
+            output_override: None,
             input_w: 640,
             input_h: 640,
             person_class,
@@ -527,8 +568,8 @@ impl YoloModel {
         self.device.clone()
     }
 
-    /// With gray-test Vulkan enabled, try the matching packaged model, then ONNX.
-    /// A GPU execution failure retries the same frame on the next backend.
+    /// Try the matching Vulkan GPU asset and then the ONNX GPU session.
+    /// An explicit CPU request does not try either GPU backend.
     pub fn load_cv(
         path: &Path,
         imgsz: u32,
@@ -538,6 +579,17 @@ impl YoloModel {
         use_gpu: bool,
         vulkan: Option<&VulkanCv>,
     ) -> Result<Self, String> {
+        let load_onnx = || {
+            Self::load(
+                path,
+                imgsz,
+                conf,
+                iou,
+                min_box_area,
+                vulkan.is_some().then_some(Backend::Ort),
+                use_gpu,
+            )
+        };
         #[cfg(all(windows, feature = "vulkan-cv"))]
         if let Some(config) = vulkan.filter(|_| use_gpu) {
             let filename = path.file_name().and_then(|name| name.to_str());
@@ -546,7 +598,7 @@ impl YoloModel {
                 Some("yolo11n.onnx" | "yolo11n_ppe.onnx" | "labcoat-confirm.onnx")
             ) && model_format_override(path)?.is_none_or(|format| format == OutputFormat::Yolo)
             {
-                match Self::load_vulkan(
+                return match Self::load_vulkan(
                     path,
                     &config.install_root,
                     &config.cache,
@@ -557,34 +609,22 @@ impl YoloModel {
                 ) {
                     Ok(mut model) => {
                         model.fallback = Some(path.to_owned());
-                        return Ok(model);
+                        Ok(model)
                     }
-                    Err(error) => eprintln!(
-                        "[ls-infer] Vulkan 初始化失败，切换 ONNX（{}）: {error}",
-                        path.display()
-                    ),
-                }
+                    Err(error) => {
+                        eprintln!("[ls-infer] Vulkan 初始化失败，尝试 DirectML: {error}");
+                        load_onnx().map_err(|onnx| format!("Vulkan 初始化失败: {error}；{onnx}"))
+                    }
+                };
             }
         }
-        let try_ort = vulkan.is_some();
-        let mut model = Self::load(
-            path,
-            imgsz,
-            conf,
-            iou,
-            min_box_area,
-            try_ort.then_some(Backend::Ort),
-            use_gpu,
-        )?;
-        if try_ort && model.device.label() == "DirectML(GPU)" {
-            model.fallback = Some(path.to_owned());
-        }
-        Ok(model)
+        load_onnx()
     }
 
     pub fn use_output_format(&mut self, format: Option<OutputFormat>) {
         if let Some(format) = format {
             self.output_format = format;
+            self.output_override = Some(format);
         }
     }
 
@@ -596,9 +636,7 @@ impl YoloModel {
         (self.input_w, self.input_h)
     }
 
-    /// 加载模型。`backend=None` 时按 `LS_INFER_BACKEND` 解析（缺省 tract）。
-    /// `use_gpu=true` 时注册 DirectML EP（DX12 统一层——N 卡/A 卡/Intel i 卡/
-    /// 核显全通吃），**失败自动回落 CPU**（任意设备鲁棒；实际生效设备见日志）。
+    /// `backend=None` uses `LS_INFER_BACKEND`. A requested GPU is never replaced by a CPU session.
     pub fn load(
         path: &Path,
         imgsz: u32,
@@ -617,6 +655,9 @@ impl YoloModel {
             match backend {
                 #[cfg(feature = "tract")]
                 Backend::Tract => {
+                    if use_gpu {
+                        return Err("tract 仅支持 CPU，不能用于 GPU 推理".into());
+                    }
                     let mut graph = tract_onnx::onnx()
                         .model_for_path(path)
                         .map_err(|e| format!("加载模型失败: {e}"))?;
@@ -693,6 +734,7 @@ impl YoloModel {
             device: InferenceDevice::new(device),
             fallback: None,
             output_format,
+            output_override: None,
             input_w,
             input_h,
             person_class: read_model_roles(path)
@@ -752,7 +794,7 @@ impl YoloModel {
             return Ok(Vec::new());
         }
         let (data, geom) = match self.output_format {
-            OutputFormat::Yolo => {
+            format if format.is_yolo() => {
                 let (data, geom) = letterbox_nchw_wh(bgr, w, h, self.input_w, self.input_h)?;
                 (data, BoxGeometry::Letterbox(geom))
             }
@@ -761,51 +803,35 @@ impl YoloModel {
                 BoxGeometry::Normalized { w, h },
             ),
         };
-        let output =
-            self.backend
-                .run(data, self.input_w, self.input_h)
-                .and_then(|(shape, flat)| {
-                    let rows = OutputRows::new(self.output_format, &shape, &flat)?;
-                    Ok(specs
-                        .iter()
-                        .map(|&(cid, conf, min_area)| {
-                            rows.decode(&geom, cid, conf, min_area, self.iou)
-                        })
-                        .collect())
-                });
-        let error = match output {
-            Ok(detections) => return Ok(detections),
+        let error = match self.backend.run(data, self.input_w, self.input_h) {
+            Ok((shape, flat)) => {
+                let rows = OutputRows::new(self.output_format, &shape, &flat)?;
+                return Ok(specs
+                    .iter()
+                    .map(|&(cid, conf, min_area)| rows.decode(&geom, cid, conf, min_area, self.iou))
+                    .collect());
+            }
             Err(error) => error,
         };
-        let Some(path) = self.fallback.take() else {
+        let old_device = self.device.label();
+        let ("Vulkan(GPU)", Some(path)) = (old_device, self.fallback.take()) else {
             return Err(error);
         };
-        let old_device = self.device.label();
-        let load = |gpu| {
-            Self::load(
-                &path,
-                self.input_w,
-                self.conf,
-                self.iou,
-                self.min_box_area,
-                Some(Backend::Ort),
-                gpu,
-            )
-        };
-        let mut next = if old_device == "Vulkan(GPU)" {
-            load(true).or_else(|_| load(false))
-        } else {
-            load(false)
-        }
-        .map_err(|fallback| format!("{old_device}: {error}，回退失败: {fallback}"))?;
-        if next.device.label() == "DirectML(GPU)" {
-            next.fallback = Some(path);
-        }
+        let mut next = Self::load(
+            &path,
+            self.input_w,
+            self.conf,
+            self.iou,
+            self.min_box_area,
+            Some(Backend::Ort),
+            true,
+        )
+        .map_err(|fallback| format!("{old_device}: {error}；接手失败: {fallback}"))?;
         eprintln!(
             "[ls-infer] {old_device} 推理失败，切换 {}: {error}",
             next.device.label()
         );
-        next.use_output_format(Some(self.output_format));
+        next.use_output_format(self.output_override);
         self.device.set(next.device.label());
         next.device = self.device.clone();
         *self = next;
@@ -849,15 +875,24 @@ impl<'a> OutputRows<'a> {
         let [1, dim1, dim2] = *shape else {
             return Err(format!("输出维度异常: {shape:?}"));
         };
-        let yolo_nms_free = format == OutputFormat::Yolo && dim2 == 6;
-        let channel_major = format == OutputFormat::Yolo && !yolo_nms_free && dim1 <= dim2;
+        if format == OutputFormat::Yolo && dim2 == 6 {
+            return Err(format!(
+                "YOLO 输出 {shape:?} 含六列，不能仅凭维度判断格式；请为模型声明 \
+                 yolo_raw_rows（候选框在前的类别分数）、yolo_raw_channels（类别在前）\
+                 或 yolo_xyxy（已解码的角点、置信度和类别编号）"
+            ));
+        }
+        let yolo_nms_free = format == OutputFormat::YoloXyxy;
+        let channel_major = format == OutputFormat::YoloRawChannels
+            || (format == OutputFormat::Yolo && dim1 <= dim2);
         let (channels, anchors) = if channel_major {
             (dim1, dim2)
         } else {
             (dim2, dim1)
         };
         if channels < 5
-            || (format == OutputFormat::RtdetrTopk && channels != 6)
+            || (matches!(format, OutputFormat::RtdetrTopk | OutputFormat::YoloXyxy)
+                && channels != 6)
             || channels.checked_mul(anchors) != Some(values.len())
         {
             return Err(format!("输出维度与模型格式 {format:?} 不符: {shape:?}"));
@@ -884,8 +919,13 @@ impl<'a> OutputRows<'a> {
     fn class_score(&self, row: usize, class: usize) -> Option<f32> {
         if self.yolo_nms_free || self.format == OutputFormat::RtdetrTopk {
             let id = self.get(row, 5);
-            return (id >= 0.0 && id.is_finite() && id.round() as usize == class)
-                .then(|| self.get(row, 4));
+            let score = self.get(row, 4);
+            if self.format == OutputFormat::YoloXyxy
+                && (id.fract() != 0.0 || !(0.0..=1.0).contains(&score))
+            {
+                return None;
+            }
+            return (id >= 0.0 && id.is_finite() && id.round() as usize == class).then_some(score);
         }
         let col = class.checked_add(4).filter(|&c| c < self.channels)?;
         let score = self.get(row, col);
@@ -947,7 +987,7 @@ impl<'a> OutputRows<'a> {
                 dets.push(Det { box_, score });
             }
         }
-        if self.format == OutputFormat::Yolo && !self.yolo_nms_free {
+        if self.format.is_yolo() && !self.yolo_nms_free {
             return post::nms(dets, iou);
         }
         if self.format == OutputFormat::RtdetrScores {
@@ -979,9 +1019,9 @@ fn letterbox_nchw_wh(
     let g = post::letterbox_geom_wh(w, h, in_w, in_h);
     let nw = ((w as f32 * g.r).floor() as u32).max(1).min(in_w);
     let nh = ((h as f32 * g.r).floor() as u32).max(1).min(in_h);
-    let resized = resize_u8_linear_cv2(bgr, w, h, nw, nh, 3);
-    let data = rgb_nchw(
-        &resized,
+    let data = resized_rgb_nchw(
+        bgr,
+        (w, h),
         (nw, nh),
         (in_w, in_h),
         (g.dx as usize, g.dy as usize),
@@ -991,8 +1031,13 @@ fn letterbox_nchw_wh(
 
 fn stretch_nchw(bgr: &[u8], w: u32, h: u32, in_w: u32, in_h: u32) -> Result<Vec<f32>, String> {
     validate_image(bgr, w, h, in_w, in_h)?;
-    let resized = resize_u8_linear_cv2(bgr, w, h, in_w, in_h, 3);
-    Ok(rgb_nchw(&resized, (in_w, in_h), (in_w, in_h), (0, 0)))
+    Ok(resized_rgb_nchw(
+        bgr,
+        (w, h),
+        (in_w, in_h),
+        (in_w, in_h),
+        (0, 0),
+    ))
 }
 
 fn validate_image(bgr: &[u8], w: u32, h: u32, in_w: u32, in_h: u32) -> Result<(), String> {
@@ -1004,6 +1049,21 @@ fn validate_image(bgr: &[u8], w: u32, h: u32, in_w: u32, in_h: u32) -> Result<()
         ));
     }
     Ok(())
+}
+
+fn resized_rgb_nchw(
+    bgr: &[u8],
+    (w, h): (u32, u32),
+    resized: (u32, u32),
+    input: (u32, u32),
+    padding: (usize, usize),
+) -> Vec<f32> {
+    if (w, h) == resized {
+        // No interpolation is needed. Convert directly from the caller's pixels.
+        return rgb_nchw(bgr, resized, input, padding);
+    }
+    let pixels = resize_u8_linear_cv2(bgr, w, h, resized.0, resized.1, 3);
+    rgb_nchw(&pixels, resized, input, padding)
 }
 
 fn rgb_nchw(
@@ -1212,6 +1272,22 @@ mod tests {
     }
 
     #[test]
+    fn equal_scaled_size_preserves_letterbox_padding_and_channel_values() {
+        let mut source = resize_fixture(5, 3, 3);
+        // Extra bytes (such as caller-side buffer slack) must not enter the tensor.
+        source.extend_from_slice(&[251; 19]);
+        let resized = resize_u8_linear_cv2(&source, 5, 3, 5, 3, 3);
+        let (input, geometry) = letterbox_nchw_wh(&source, 5, 3, 5, 7).unwrap();
+        assert_eq!(geometry.r, 1.0);
+        assert_eq!(geometry.dy, 2.0);
+        assert_eq!(input, rgb_nchw(&resized, (5, 3), (5, 7), (0, 2)));
+        assert_eq!(
+            stretch_nchw(&source, 5, 3, 5, 3).unwrap(),
+            rgb_nchw(&resized, (5, 3), (5, 3), (0, 0))
+        );
+    }
+
+    #[test]
     fn half_bgr_resize_is_identical_to_fixed_point_reference() {
         for (w, h) in [(2, 2), (2, 18), (10, 2), (18, 24), (1280, 720)] {
             let src = resize_fixture(w, h, 3);
@@ -1270,7 +1346,7 @@ mod tests {
     #[cfg(feature = "ort")]
     #[test]
     #[ignore = "uses the packaged ONNX model and ORT runtime"]
-    fn failed_gpu_inference_retries_on_cpu_and_updates_the_device_handle() {
+    fn failed_directml_frame_does_not_boot_cpu() {
         struct FailingGpu;
         impl InferBackend for FailingGpu {
             fn run(
@@ -1302,10 +1378,20 @@ mod tests {
         assert!(model.detect(&[], 32, 32).is_err());
         assert_eq!(observed.label(), "DirectML(GPU)");
         let frame = vec![0; 32 * 32 * 3];
-        assert!(model.detect(&frame, 32, 32).unwrap().is_empty());
-        assert_eq!(observed.label(), "CPU");
+        let error = model.detect(&frame, 32, 32).unwrap_err();
+        assert!(error.contains("injected GPU execution error"), "{error}");
+        assert_eq!(observed.label(), "DirectML(GPU)");
         assert!(model.fallback.is_none());
-        assert!(model.detect(&frame, 32, 32).unwrap().is_empty());
+
+        // The same failed frame can still be retried on the configured DirectML GPU.
+        #[cfg(windows)]
+        {
+            model.fallback = Some(std::env::var_os("LS_BENCH_PERSON_MODEL").unwrap().into());
+            model.device.set("Vulkan(GPU)");
+            model.detect(&frame, 32, 32).unwrap();
+            assert_eq!(observed.label(), "DirectML(GPU)");
+            assert!(model.fallback.is_none());
+        }
     }
 
     #[test]
@@ -1323,14 +1409,153 @@ mod tests {
     }
 
     #[test]
+    fn explicit_yolo_six_column_outputs_are_not_inferred_from_shape() {
+        let parse = |name| OutputFormat::parse(name).unwrap().unwrap();
+        let geometry = BoxGeometry::Letterbox(LetterboxGeom {
+            r: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+        });
+        let raw = [
+            30.0, 40.0, 20.0, 20.0, 0.9, 0.1, 30.0, 40.0, 20.0, 20.0, 0.8, 0.2,
+        ];
+        let rows = parse("yolo_raw_rows");
+        let channels = parse("yolo_raw_channels");
+        assert_eq!(rows.as_str(), "yolo_raw_rows");
+        let columns: [f32; 12] = std::array::from_fn(|i| raw[(i % 2) * 6 + i / 2]);
+        let expected = [Det {
+            box_: [20.0, 30.0, 40.0, 50.0],
+            score: 0.9,
+        }];
+        for tensor in [
+            OutputRows::new(rows, &[1, 2, 6], &raw).unwrap(),
+            OutputRows::new(channels, &[1, 6, 2], &columns).unwrap(),
+        ] {
+            assert_eq!(tensor.decode(&geometry, 0, 0.5, 0.0, 0.45), expected);
+        }
+
+        let first = [20., 30., 40., 50., 0.9, 0.];
+        let second = [20., 30., 40., 50., 0.8, 0.];
+        let end = parse("yolo_xyxy");
+        assert!(OutputRows::new(end, &[1, 2, 5], &[0.; 10]).is_err());
+        let e2e = [first, second].concat();
+        let rows = OutputRows::new(end, &[1, 2, 6], &e2e).unwrap();
+        let result = rows.decode(&geometry, 0, 0.5, 0.0, 0.45);
+        assert_eq!(
+            result.len(),
+            2,
+            "end-to-end boxes must not get a second NMS pass"
+        );
+        assert_eq!(result[0], expected[0]);
+
+        let invalid = [20., 30., 40., 50., 0.9, 0.25];
+        let rows = OutputRows::new(end, &[1, 1, 6], &invalid).unwrap();
+        assert!(
+            rows.decode(&geometry, 0, 0.5, 0.0, 0.45).is_empty(),
+            "fractional class id must not round to a known class"
+        );
+    }
+
+    #[test]
+    fn undeclared_yolo_six_columns_are_rejected() {
+        let raw = [30.0, 40.0, 20.0, 20.0, 0.9, 0.1];
+        let error = OutputRows::new(OutputFormat::Yolo, &[1, 1, 6], &raw)
+            .err()
+            .expect("six columns cannot distinguish scores from xyxy/conf/class_id");
+        assert!(error.contains("yolo_raw_rows") && error.contains("yolo_xyxy"));
+    }
+
+    #[cfg(feature = "vulkan-spike")]
+    #[test]
+    fn tensor_contract_error_is_not_a_device_failure() {
+        struct SixColumns;
+        impl InferBackend for SixColumns {
+            fn run(
+                &mut self,
+                _: Vec<f32>,
+                _: u32,
+                _: u32,
+            ) -> Result<(Vec<usize>, Vec<f32>), String> {
+                Ok((vec![1, 1, 6], vec![30.0, 40.0, 20.0, 20.0, 0.9, 0.1]))
+            }
+        }
+        let mut model = YoloModel::spike_backend(Box::new(SixColumns));
+        model.device.set("Vulkan(GPU)");
+        model.fallback = Some("must-not-open.onnx".into());
+        let frame = [0; 3 * 8 * 8];
+        let error = model.detect(&frame, 8, 8).unwrap_err();
+        assert!(error.contains("yolo_raw_rows"), "{error}");
+        assert_eq!(model.device().label(), "Vulkan(GPU)");
+        assert!(model.fallback.is_some());
+
+        model.use_output_format(Some(OutputFormat::YoloRawRows));
+        assert_eq!(model.detect(&frame, 8, 8).unwrap().len(), 1);
+    }
+
+    #[cfg(all(windows, feature = "vulkan-cv"))]
+    #[test]
+    #[ignore = "requires the installed ORT DLL, locked package, a fixture and a physical Vulkan GPU"]
+    fn packaged_models_resolve_output_contract_on_ort_and_vulkan() {
+        let root = std::path::PathBuf::from(std::env::var_os("LS_TEST_VULKAN_PACKAGE").unwrap());
+        let frame = std::fs::read(std::env::var_os("LS_TEST_PERSON_BGR").unwrap()).unwrap();
+        assert_eq!(frame.len(), 640 * 640 * 3);
+        let cache = tempfile::tempdir().unwrap();
+        for (filename, ort_format, vk_format) in [
+            (
+                "yolo11n.onnx",
+                OutputFormat::Yolo,
+                OutputFormat::YoloRawChannels,
+            ),
+            (
+                "yolo11n_ppe.onnx",
+                OutputFormat::Yolo,
+                OutputFormat::YoloRawChannels,
+            ),
+            (
+                "labcoat-confirm.onnx",
+                OutputFormat::YoloXyxy,
+                OutputFormat::YoloXyxy,
+            ),
+        ] {
+            let path = root.join("models").join(filename);
+            let mut ort =
+                YoloModel::load(&path, 640, 0.4, 0.5, 0.0, Some(Backend::Ort), false).unwrap();
+            let mut vulkan = YoloModel::load_vulkan(
+                &path,
+                &root,
+                cache.path(),
+                VulkanAdapter::Auto,
+                0.4,
+                0.5,
+                0.0,
+            )
+            .unwrap();
+            assert_eq!(ort.output_format(), ort_format, "{filename} (ORT)");
+            assert_eq!(vulkan.output_format(), vk_format, "{filename} (Vulkan)");
+            let a = ort.detect(&frame, 640, 640).unwrap();
+            let b = vulkan.detect(&frame, 640, 640).unwrap();
+            assert_eq!(vulkan.device().label(), "Vulkan(GPU)");
+            if filename == "yolo11n.onnx" {
+                assert!(!a.is_empty() && !b.is_empty());
+                assert!(a.iter().any(|left| {
+                    b.iter()
+                        .any(|right| crate::post::iou(&left.box_, &right.box_) >= 0.90)
+                }));
+            }
+            eprintln!(
+                "{filename}: ORT {ort_format:?} ({}), Vulkan {vk_format:?} ({})",
+                a.len(),
+                b.len()
+            );
+        }
+    }
+
+    #[test]
     fn rows_keep_legacy_yolo_layouts() {
         let values = std::array::from_fn::<_, 42, _>(|i| i as f32);
         let channel_major = OutputRows::new(OutputFormat::Yolo, &[1, 6, 7], &values).unwrap();
         assert!(!channel_major.yolo_nms_free);
         assert_eq!(channel_major.get(1, 4), 29.0);
-        let row_major = OutputRows::new(OutputFormat::Yolo, &[1, 7, 6], &values).unwrap();
-        assert!(row_major.yolo_nms_free);
-        assert_eq!(row_major.get(1, 4), 10.0);
         let row_major = OutputRows::new(OutputFormat::Yolo, &[1, 7, 5], &values[..35]).unwrap();
         assert!(!row_major.yolo_nms_free);
         assert_eq!(row_major.get(1, 4), 9.0);

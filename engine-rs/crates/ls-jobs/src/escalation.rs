@@ -105,14 +105,11 @@ pub fn mark_escalated(store: &Store, eid: i64, ts: &str) -> JobResult<()> {
     Ok(())
 }
 
-fn type_text(t: &str) -> &str {
-    match t {
-        "enter" => "进入安全区",
-        "enter_no_ppe" => "进入安全区未穿实验服",
-        "exit" => "离开安全区",
-        "occupancy_over" => "在场人数超限",
-        "stranger" => "陌生人进入",
-        _ => t,
+fn level_severity(level: i64) -> &'static str {
+    match level {
+        3.. => "严重",
+        2 => "警告",
+        _ => "提示",
     }
 }
 
@@ -159,19 +156,26 @@ pub fn render_template(template: &str, vals: &[(&str, String)]) -> String {
     out
 }
 
-/// 告警文案（Python `render_alert` 等价，默认模板逐字一致）。
+/// 告警文案（与 `ls_dispatch::DEFAULT_ALERT_TEMPLATE` 及默认模板兼容，提供 `severity`/`camera` 并复用 `ls_dispatch::type_text`）。
 pub fn render_alert(row: &EscalationRow, template: &str) -> String {
+    let camera = format!("#{}", row.camera_id);
+    render_alert_with_camera(row, &camera, template)
+}
+
+pub fn render_alert_with_camera(row: &EscalationRow, camera: &str, template: &str) -> String {
     let track_part = if row.type_ == "occupancy_over" {
         String::new()
     } else {
         format!(" · track {}", row.track_id)
     };
     let vals = vec![
+        ("severity", level_severity(row.level).to_string()),
         ("icon", level_icon(row.level).to_string()),
         ("level", row.level.to_string()),
         ("type", row.type_.clone()),
-        ("type_text", type_text(&row.type_).to_string()),
+        ("type_text", ls_dispatch::type_text(&row.type_)),
         ("ts", row.ts.clone()),
+        ("camera", camera.to_string()),
         ("camera_id", row.camera_id.to_string()),
         ("track_id", row.track_id.to_string()),
         ("track_part", track_part),
@@ -206,9 +210,16 @@ pub fn run_once(
         let waited = parse_ts(&r.ts)
             .map(|t| ls_time::diff_minutes(now, t).max(0))
             .unwrap_or(0);
+        let camera = store
+            .camera(r.camera_id)
+            .ok()
+            .flatten()
+            .map(|c| c.name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("#{}", r.camera_id));
         let text = format!(
             "⏰ 未处置提醒（已 {waited} 分钟）\n{}",
-            render_alert(r, &cfg.template_text)
+            render_alert_with_camera(r, &camera, &cfg.template_text)
         );
         let ok = send.map(|f| f(r, &text)).unwrap_or(false);
         mark_escalated(store, r.id, &ts)?;

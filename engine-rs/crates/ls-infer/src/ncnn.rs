@@ -7,7 +7,7 @@ use libloading::os::windows::{
     Library, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
     LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ macro_rules! api {
             get_gpu_info: unsafe extern "C" fn(i32) -> Handle,
             broken_pipeline_cache: unsafe extern "C" fn(Handle) -> bool,
             device_identities: OnceLock<Vec<Option<DeviceIdentity>>>,
-            pipeline_caches: Mutex<HashMap<i32, CachedPipelines>>,
+            pipeline_caches: Mutex<HashMap<i32, PipelineSlot>>,
             library_path: PathBuf,
             _library: Library,
         }
@@ -241,12 +241,13 @@ impl Api {
         Ok(count)
     }
 
-    fn pipeline_cache(&self, gpu: i32) -> Option<Handle> {
-        let mut caches = self.pipeline_caches.lock().ok()?;
-        if let Some(cache) = caches.get(&gpu) {
-            return Some(cache.handle.ptr());
-        }
+    fn pipeline_cache(&self, gpu: i32) -> Option<Arc<Mutex<CachedPipelines>>> {
         self.validate_adapter(gpu).ok()?;
+        let mut caches = self.pipeline_caches.lock().ok()?;
+        let slot = caches.entry(gpu).or_default();
+        if let Some(cache) = slot.active.upgrade() {
+            return Some(cache);
+        }
         // The checked device index refers to the pinned SDK's process-wide device.
         let cache = unsafe {
             let info = (self.get_gpu_info)(gpu);
@@ -287,24 +288,40 @@ impl Api {
                 eprintln!("[ls-infer] ignored Vulkan pipeline cache on GPU {gpu}: {error}")
             }
         }
-        caches.insert(
-            gpu,
-            CachedPipelines {
-                handle: cache,
-                path,
-                fingerprint,
-            },
-        );
-        Some(handle)
+        {
+            let mut saved = slot.saved.lock().ok()?;
+            if saved.fingerprint != fingerprint {
+                saved.fingerprint = fingerprint;
+                saved.profiles.clear();
+            }
+        }
+        let cache = Arc::new(Mutex::new(CachedPipelines {
+            handle: cache,
+            path,
+            saved: Arc::clone(&slot.saved),
+        }));
+        slot.active = Arc::downgrade(&cache);
+        Some(cache)
     }
 
-    fn save_pipeline_cache(&self, gpu: i32) {
-        let Ok(mut caches) = self.pipeline_caches.lock() else {
+    fn save_pipeline_cache(
+        &self,
+        gpu: i32,
+        cache: &Mutex<CachedPipelines>,
+        profile: (PathBuf, Precision),
+    ) {
+        let Ok(cache) = cache.lock() else {
             return;
         };
-        let Some(cache) = caches.get_mut(&gpu) else {
+        let Ok(mut saved) = cache.saved.lock() else {
             return;
         };
+        // A profile is reusable only after this service has verified that the
+        // recovered disk generation already includes it. Native pipeline counts
+        // do not describe the persisted shader and driver sections.
+        if saved.profiles.contains(&profile) {
+            return;
+        }
         let handle = cache.handle.ptr();
         let started = Instant::now();
         let mut size = 0;
@@ -321,12 +338,14 @@ impl Api {
         }
         data.truncate(size);
         let fingerprint = cache_file::fingerprint(&data);
-        if cache.fingerprint == Some(fingerprint) {
+        if saved.fingerprint == Some(fingerprint) {
+            saved.record(profile);
             return;
         }
         match cache_file::write(&cache.path, &data, fingerprint) {
             Ok(()) => {
-                cache.fingerprint = Some(fingerprint);
+                saved.fingerprint = Some(fingerprint);
+                saved.record(profile);
                 eprintln!(
                     "[ls-infer] saved Vulkan pipelines on GPU {gpu}: {size} bytes in {} ms",
                     started.elapsed().as_millis()
@@ -341,14 +360,35 @@ impl Api {
 
 struct OwnedHandle(NonNull<c_void>, Destroy);
 
+#[derive(Default)]
+struct PipelineSlot {
+    active: Weak<Mutex<CachedPipelines>>,
+    saved: Arc<Mutex<SavedProfiles>>,
+}
+
+#[derive(Default)]
+struct SavedProfiles {
+    fingerprint: Option<[u8; 32]>,
+    profiles: HashSet<(PathBuf, Precision)>,
+}
+
+impl SavedProfiles {
+    fn record(&mut self, profile: (PathBuf, Precision)) {
+        // Hot reuse metadata only; the GPU and model handles do not live here.
+        if self.profiles.len() < 16 {
+            self.profiles.insert(profile);
+        }
+    }
+}
+
 struct CachedPipelines {
     handle: OwnedHandle,
     path: PathBuf,
-    fingerprint: Option<[u8; 32]>,
+    saved: Arc<Mutex<SavedProfiles>>,
 }
 
-// The API owns the cache until all borrowing models release their Arc<Api>.
-// ncnn locks its pipeline creation and lookup, and no Rust caller clears the cache.
+// The cache stays owned by its borrowing nets. ncnn synchronizes native lookup
+// and creation; this mutex also serializes Rust's cache snapshots.
 unsafe impl Send for CachedPipelines {}
 
 impl OwnedHandle {
@@ -371,7 +411,9 @@ impl Drop for OwnedHandle {
 }
 
 pub struct Model {
+    // Rust drops fields in order: destroy the native net before its borrowed cache.
     net: OwnedHandle,
+    pipeline_cache: Option<Arc<Mutex<CachedPipelines>>>,
     api: Arc<Api>,
     has_run: bool,
 }
@@ -414,7 +456,10 @@ impl Model {
         shared: bool,
     ) -> Result<Self, String> {
         let setup_started = Instant::now();
-        let cache = shared.then(|| api.pipeline_cache(gpu)).flatten();
+        let pipeline_cache = shared.then(|| api.pipeline_cache(gpu)).flatten();
+        let cache = pipeline_cache
+            .as_ref()
+            .and_then(|cache| cache.lock().ok().map(|cache| cache.handle.ptr()));
         let wide = |suffix| {
             let mut filename = base.as_os_str().to_owned();
             filename.push(suffix);
@@ -469,6 +514,7 @@ impl Model {
             }
             Ok(Self {
                 net,
+                pipeline_cache,
                 api,
                 has_run: false,
             })
@@ -572,13 +618,7 @@ impl SharedModel {
         }
         models.retain(|_, model| model.strong_count() != 0);
         let started = Instant::now();
-        let model = Arc::new(Mutex::new(Model::load_inner(
-            Arc::clone(&api),
-            base,
-            gpu,
-            precision,
-            true,
-        )?));
+        let model = Model::load_inner(Arc::clone(&api), base, gpu, precision, true)?;
         eprintln!(
             "[ls-infer] initialized Vulkan model {} on GPU {gpu} in {} ms",
             base.file_name()
@@ -586,7 +626,10 @@ impl SharedModel {
                 .to_string_lossy(),
             started.elapsed().as_millis()
         );
-        api.save_pipeline_cache(gpu);
+        if let Some(cache) = &model.pipeline_cache {
+            api.save_pipeline_cache(gpu, cache, (base.to_owned(), precision));
+        }
+        let model = Arc::new(Mutex::new(model));
         models.insert(key, Arc::downgrade(&model));
         Ok(Self(model))
     }
@@ -760,6 +803,18 @@ mod tests {
         let mut second = load();
         assert!(Arc::ptr_eq(&first.0, &second.0));
         let net = Arc::downgrade(&first.0);
+        let pipeline = first
+            .0
+            .lock()
+            .unwrap()
+            .pipeline_cache
+            .as_ref()
+            .map(|cache| {
+                let cache_state = cache.lock().unwrap();
+                let size = unsafe { (api.ncnn_pipelinecache_get_size)(cache_state.handle.ptr()) };
+                assert!(size > 0);
+                (Arc::downgrade(cache), size, cache_state.path.clone())
+            });
 
         let make_input = |fill| vec![fill; 3 * 640 * 640];
         let expected_a = independent.run(make_input(0.0), 640, 640).unwrap();
@@ -779,18 +834,89 @@ mod tests {
         assert_eq!(a, expected_a);
         assert_eq!(b, expected_b);
         assert!(net.upgrade().is_some());
+        if let Some((cache, _, _)) = &pipeline {
+            assert!(cache.upgrade().is_some());
+        }
         drop(second);
         assert!(net.upgrade().is_none());
-        let pipelines = api.pipeline_cache(gpu).map(|cache| {
-            let size = unsafe { (api.ncnn_pipelinecache_get_size)(cache) };
-            assert!(size > 0);
-            (cache, size)
-        });
+        if let Some((cache, _, path)) = &pipeline {
+            assert!(cache.upgrade().is_none());
+            assert!(cache_file::read(path).unwrap().is_some());
+            eprintln!("pipeline cache alive after last model stopped: false");
+        }
         let mut reloaded = load();
         assert_eq!(reloaded.run(make_input(0.0), 640, 640).unwrap(), expected_a);
-        if let Some((cache, size)) = pipelines {
-            assert_eq!(api.pipeline_cache(gpu), Some(cache));
-            assert_eq!(unsafe { (api.ncnn_pipelinecache_get_size)(cache) }, size);
+        if let Some((old, size, _)) = pipeline {
+            let reloaded = reloaded.0.lock().unwrap();
+            let cache = reloaded.pipeline_cache.as_ref().unwrap();
+            assert!(!Weak::ptr_eq(&old, &Arc::downgrade(cache)));
+            let native_handle = cache.lock().unwrap().handle.ptr();
+            assert_eq!(
+                unsafe { (api.ncnn_pipelinecache_get_size)(native_handle) },
+                size
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod repeated_pipeline_writes {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires verified Windows Vulkan assets and AMD-style persistent cache support"]
+    fn repeated_profiles_preserve_sealed_file_and_deleted_cache_is_recreated() {
+        let root = PathBuf::from(std::env::var_os("LS_TEST_VULKAN_PACKAGE").unwrap());
+        let cache = tempfile::tempdir().unwrap();
+        let prepared: Vec<_> = ["yolo11n_ppe.onnx", "labcoat-confirm.onnx", "yolo11n.onnx"]
+            .iter()
+            .map(|model| {
+                crate::vulkan_assets::prepare(&root, cache.path(), &root.join("models").join(model))
+                    .unwrap()
+            })
+            .collect();
+        let api = Api::load(&prepared[0].dll).unwrap();
+        let gpu = api.resolve_adapter(VulkanAdapter::Auto).unwrap();
+        let load = |base: &Path| {
+            SharedModel::load(Arc::clone(&api), base, gpu, Precision::Fp16Storage).unwrap()
+        };
+        let mut session = vec![load(&prepared[0].model_base)];
+        let path = session[0]
+            .0
+            .lock()
+            .unwrap()
+            .pipeline_cache
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .path
+            .clone();
+        let first = std::fs::read(&path).unwrap();
+        for model in &prepared[1..] {
+            session.push(load(&model.model_base));
+        }
+        let complete = std::fs::read(&path).unwrap();
+        assert!(
+            complete.len() > first.len(),
+            "additional model did not expand the persistent cache"
+        );
+        drop(session);
+        let second: Vec<_> = prepared
+            .iter()
+            .map(|model| load(&model.model_base))
+            .collect();
+        let reread = std::fs::read(&path).unwrap();
+        let identical = complete == reread;
+        eprintln!("same-profile restart preserved sealed bytes: {identical}");
+        assert!(
+            identical,
+            "repeat of known profiles rewrote the sealed cache"
+        );
+        drop(second);
+        std::fs::remove_file(&path).unwrap();
+        let _rebuilt = load(&prepared[0].model_base);
+        assert!(cache_file::read(&path).unwrap().is_some());
+        eprintln!("additional profile grows cache; missing disk cache rebuilt");
     }
 }

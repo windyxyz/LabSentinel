@@ -4,12 +4,10 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ls_jobs::backup::{self, BackupConfig};
 use ls_jobs::escalation::{self, EscalationConfig, EscalationRow};
-use ls_jobs::retention::{self, RetentionConfig};
 use ls_store::Store;
 use rusqlite::Connection;
 
@@ -19,6 +17,7 @@ fn make_db(dir: &Path) -> PathBuf {
     let c = Connection::open(&path).unwrap();
     for stmt in [
         "CREATE TABLE schema_version(version INTEGER PRIMARY KEY, applied_at TEXT)",
+        "CREATE TABLE app_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         "INSERT INTO schema_version VALUES(13,'2026-01-01T00:00:00')",
         "CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, camera_id INTEGER, \
          type TEXT, level INTEGER, track_id INTEGER, detail TEXT, snapshot TEXT, video TEXT, \
@@ -70,209 +69,6 @@ fn touch_old(path: &Path, age_s: u64) {
     let f = fs::OpenOptions::new().write(true).open(path).unwrap();
     f.set_modified(SystemTime::now() - Duration::from_secs(age_s))
         .unwrap();
-}
-
-const GB100: f64 = 100.0;
-
-#[test]
-fn retention_deletes_expired_events_and_files_only_inside_data_dir() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = make_db(dir.path());
-    let data = dir.path().join("data");
-    let snaps = data.join("snapshots");
-    fs::create_dir_all(&snaps).unwrap();
-    let inside = snaps.join("a.jpg");
-    fs::write(&inside, b"12345").unwrap();
-    let outside = dir.path().join("outside.jpg");
-    fs::write(&outside, b"xyz").unwrap();
-    let kept = snaps.join("keep.jpg");
-    fs::write(&kept, b"keep").unwrap();
-
-    insert_event(
-        &db,
-        "2000-01-01T00:00:00",
-        "enter",
-        2,
-        Some(inside.to_str().unwrap()),
-        Some(outside.to_str().unwrap()),
-        "new",
-    );
-    insert_event(
-        &db,
-        "2999-01-01T00:00:00",
-        "enter",
-        2,
-        Some(kept.to_str().unwrap()),
-        None,
-        "new",
-    );
-
-    let store = Store::open(db.to_str().unwrap()).unwrap();
-    let cfg = RetentionConfig::for_data_dir(&data);
-    let stats = retention::run_cleanup_with(&store, &cfg, &|_| GB100).unwrap();
-
-    assert_eq!(stats.deleted_events, 1);
-    assert!(!inside.exists(), "data_dir 内的过期证据应删除");
-    assert!(outside.exists(), "data_dir 外的文件绝不能删");
-    assert!(kept.exists(), "未过期事件的证据应保留");
-    assert_eq!(store.count_events().unwrap(), 1);
-}
-
-#[test]
-fn retention_orphan_grace_reference_and_limit() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = make_db(dir.path());
-    let data = dir.path().join("data");
-    let snaps = data.join("snapshots");
-    fs::create_dir_all(&snaps).unwrap();
-    let orphan = snaps.join("orphan.jpg");
-    let fresh = snaps.join("fresh.jpg");
-    let referenced = snaps.join("referenced.jpg");
-    for p in [&orphan, &fresh, &referenced] {
-        fs::write(p, b"jpegdata").unwrap();
-    }
-    touch_old(&orphan, 7200);
-    touch_old(&referenced, 7200);
-    insert_event(
-        &db,
-        "2999-01-01T00:00:00",
-        "enter",
-        2,
-        Some(referenced.to_str().unwrap()),
-        None,
-        "new",
-    );
-
-    let store = Store::open(db.to_str().unwrap()).unwrap();
-    let cfg = RetentionConfig::for_data_dir(&data);
-    let stats = retention::run_cleanup_with(&store, &cfg, &|_| GB100).unwrap();
-
-    assert_eq!(stats.deleted_orphans, 1);
-    assert!(!orphan.exists(), "1h 宽限外的无引用媒体应删除");
-    assert!(fresh.exists(), "宽限期内新文件必须保留");
-    assert!(referenced.exists(), "仍被事件引用的媒体必须保留");
-}
-
-#[test]
-fn retention_keeps_referenced_suppression_evidence_until_its_audit_expires() {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
-    let snapshot = data.join("snapshots/suppression.jpg");
-    fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
-    fs::write(&snapshot, b"fixture").unwrap();
-    touch_old(&snapshot, 7200);
-    let db = data.join("labsentinel.db");
-    let store = Store::open(db.to_str().unwrap()).unwrap();
-    store.ensure_schema().unwrap();
-    let (id, _) = store
-        .add_suppression(1, "filter_mask", 1, "no_mask", "2999-01-01T00:00:00")
-        .unwrap();
-    store
-        .attach_suppression_snapshot(id, snapshot.to_str().unwrap())
-        .unwrap();
-    let cfg = RetentionConfig::for_data_dir(data);
-    retention::run_cleanup_with(&store, &cfg, &|_| GB100).unwrap();
-    assert!(snapshot.exists());
-    store
-        .conn()
-        .execute(
-            "UPDATE suppression_audit SET ts='2000-01-01T00:00:00' WHERE id=?",
-            [id],
-        )
-        .unwrap();
-    let cleanup = retention::run_cleanup_with(&store, &cfg, &|_| GB100).unwrap();
-    assert_eq!(cleanup.deleted_orphans, 1);
-    assert!(!snapshot.exists());
-}
-
-#[test]
-fn retention_preview_is_read_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = make_db(dir.path());
-    let data = dir.path().join("data");
-    let snaps = data.join("snapshots");
-    fs::create_dir_all(&snaps).unwrap();
-    let f = snaps.join("old.jpg");
-    fs::write(&f, b"1234").unwrap();
-    insert_event(
-        &db,
-        "2000-01-01T00:00:00",
-        "enter",
-        2,
-        Some(f.to_str().unwrap()),
-        None,
-        "new",
-    );
-    let store = Store::open(db.to_str().unwrap()).unwrap();
-    let cfg = RetentionConfig::for_data_dir(&data);
-    let preview = retention::preview_cleanup_with(&store, &cfg, &|_| GB100).unwrap();
-    assert_eq!(preview["events"]["count"], 1);
-    assert_eq!(preview["events"]["bytes"], 4);
-    assert!(!preview["would_emergency_clean"].as_bool().unwrap());
-    assert!(f.exists(), "预演绝不删除文件");
-    assert_eq!(store.count_events().unwrap(), 1);
-}
-
-#[test]
-fn retention_emergency_tier1_clears_handled_video_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = make_db(dir.path());
-    let data = dir.path().join("data");
-    let videos = data.join("videos");
-    let snaps = data.join("snapshots");
-    fs::create_dir_all(&videos).unwrap();
-    fs::create_dir_all(&snaps).unwrap();
-    let video = videos.join("v.mp4");
-    let snap = snaps.join("s.jpg");
-    fs::write(&video, b"video").unwrap();
-    fs::write(&snap, b"snap").unwrap();
-    let handled = insert_event(
-        &db,
-        "2999-01-01T00:00:00",
-        "enter",
-        2,
-        Some(snap.to_str().unwrap()),
-        Some(video.to_str().unwrap()),
-        "acked",
-    );
-    let pending = insert_event(&db, "2999-01-01T00:00:01", "enter", 3, None, None, "new");
-
-    let calls = AtomicUsize::new(0);
-    let free = |_p: &Path| -> f64 {
-        if calls.fetch_add(1, Ordering::SeqCst) < 2 {
-            0.0
-        } else {
-            GB100
-        }
-    };
-    let store = Store::open(db.to_str().unwrap()).unwrap();
-    let cfg = RetentionConfig::for_data_dir(&data);
-    let stats = retention::run_cleanup_with(&store, &cfg, &free).unwrap();
-    assert_eq!(stats.deleted_events, 0, "档①只删文件，不删行");
-
-    let (video_path, snapshot_path): (Option<String>, Option<String>) = store
-        .conn()
-        .query_row(
-            "SELECT video,snapshot FROM events WHERE id=?",
-            [handled],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert!(video_path.is_none(), "已处置事件的 video 引用应置 NULL");
-    assert!(snapshot_path.is_some(), "同一轮不应删 snapshot（档②）");
-    assert!(!video.exists());
-    assert!(snap.exists());
-    assert!(
-        store
-            .conn()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE id=?)",
-                [pending],
-                |row| row.get::<_, bool>(0)
-            )
-            .unwrap(),
-        "未处置事件不受影响"
-    );
 }
 
 #[test]
@@ -373,6 +169,77 @@ fn backup_auto_prune_keeps_latest() {
 }
 
 #[test]
+fn triggered_backup_shares_write_budget_and_preserves_last_good_zip() {
+    use ls_jobs::{disk_budget, Jobs, JobsConfig};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = root.join("custom-file.db");
+    let store = Store::open(db.to_str().unwrap()).unwrap();
+    store.ensure_schema().unwrap();
+    store.setting_set("storage.max_total_mb", "256").unwrap();
+    let mut cfg = JobsConfig::default_for_db(&db);
+    cfg.backup.keep = 1;
+    let backup_root = backup::backup_dir(&cfg.backup);
+    let jobs = Arc::new(Jobs::new(db, cfg));
+    let wait = || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = jobs.backup_status();
+            if status["running"] == false {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "backup did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert!(jobs.trigger_backup());
+    assert!(wait()["last_error"].is_null());
+    let first = jobs.backup_last().unwrap();
+    let old_path = backup_root.join("auto-20000101-000000.zip");
+    fs::rename(first.path, &old_path).unwrap();
+    touch_old(&old_path, 86_400);
+    let backup_contents = fs::read(&old_path).unwrap();
+
+    let limit = disk_budget::quota_bytes(&store);
+    let other_writer = jobs
+        .write_budget()
+        .reserve(root, limit, 1..=limit, ls_jobs::paths::disk_free_bytes)
+        .unwrap();
+    assert!(jobs.trigger_backup());
+    let error = wait()["last_error"].as_str().unwrap().to_owned();
+    assert!(error.contains("存储配额不足"), "{error}");
+    assert_eq!(fs::read(&old_path).unwrap(), backup_contents);
+    assert_eq!(fs::read_dir(&backup_root).unwrap().count(), 1);
+    assert!(!fs::read_dir(root).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("backup-snapshot-")));
+    drop(other_writer);
+
+    assert!(jobs.trigger_backup());
+    assert!(wait()["last_error"].is_null());
+    assert!(!old_path.exists());
+    let latest = jobs.backup_last().unwrap();
+    assert_eq!(
+        backup::verify_zip(Path::new(&latest.path))
+            .unwrap()
+            .integrity_check,
+        "ok"
+    );
+    assert_eq!(jobs.write_budget().stats().reserved, 0);
+    println!(
+        "shared quota rejected the backup without rotating; retry published {} bytes",
+        latest.zip_bytes
+    );
+}
+
+#[test]
 fn backup_restore_is_conservative() {
     let dir = tempfile::tempdir().unwrap();
     let db = make_db(dir.path());
@@ -448,7 +315,7 @@ fn escalation_only_unhandled_high_level_once() {
     assert_eq!(out.escalated, 1);
     let texts = seen.lock().unwrap();
     assert!(texts[0].contains("⏰ 未处置提醒（已 120 分钟）"));
-    assert!(texts[0].contains("进入安全区"));
+    assert!(texts[0].contains("有人进入监控区"));
 
     let c = Connection::open(&db).unwrap();
     let escalated: Option<String> = c
@@ -495,7 +362,7 @@ fn render_alert_matches_python_default_template() {
     };
     assert_eq!(
         escalation::render_alert(&row, escalation::DEFAULT_TEMPLATE),
-        "⚠️ L2 进入安全区 · 2026-01-01T00:00:00\n摄像头 #3 · track 7\n张三进入 A 区"
+        "⚠️ L2 有人进入监控区 · 2026-01-01T00:00:00\n摄像头 #3 · track 7\n张三进入 A 区"
     );
     let occ = EscalationRow {
         type_: "occupancy_over".into(),
@@ -505,16 +372,66 @@ fn render_alert_matches_python_default_template() {
 }
 
 #[test]
+fn escalation_renders_default_dispatch_template_and_modern_event_types() {
+    let row = EscalationRow {
+        id: 2,
+        ts: "2026-12-07T10:00:00".into(),
+        camera_id: 5,
+        type_: "ppe_policy".into(),
+        level: 3,
+        track_id: 9,
+        detail: "未按区域穿戴要求佩戴护目镜".into(),
+    };
+    let rendered = escalation::render_alert_with_camera(
+        &row,
+        "有机合成间",
+        ls_dispatch::DEFAULT_ALERT_TEMPLATE,
+    );
+    assert_eq!(
+        rendered,
+        "【LabSentinel·严重】防护穿戴不符合当前区域策略\n摄像头：有机合成间\n未按区域穿戴要求佩戴护目镜"
+    );
+    assert!(!rendered.contains("{severity}"));
+    assert!(!rendered.contains("{camera}"));
+}
+
+#[test]
+fn disk_budget_reserve_does_not_hold_lock_during_free_space_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = ls_jobs::disk_budget::DiskBudget::default();
+    let limit = ls_jobs::disk_budget::DATABASE_HEADROOM + 1024 * 1024;
+    let lease = budget
+        .reserve(dir.path(), limit, 1024..=4096, |_| {
+            // 若在持有互斥锁时调用 free_space，此处调用 stats() 将直接死锁
+            let snap = budget.stats();
+            assert_eq!(snap.reserved, 0);
+            Ok(ls_jobs::disk_budget::DATABASE_HEADROOM + 1024 * 1024)
+        })
+        .unwrap();
+    assert_eq!(lease.maximum(), 4096);
+    drop(lease);
+    assert_eq!(budget.stats().reserved, 0);
+}
+
+#[test]
 fn jobs_scheduler_starts_and_stops() {
     let dir = tempfile::tempdir().unwrap();
-    let db = make_db(dir.path());
+    let db = dir.path().join("labsentinel.db");
+    let store = Store::open(db.to_str().unwrap()).unwrap();
+    store.ensure_schema().unwrap();
+    store.migrate().unwrap();
     let cfg = ls_jobs::JobsConfig::default_for_db(&db);
     let jobs = std::sync::Arc::new(ls_jobs::Jobs::new(db.clone(), cfg));
     jobs.start();
-    std::thread::sleep(Duration::from_millis(300));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if jobs.backup_last().is_some() && jobs.backup_status()["running"] == false {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     jobs.stop();
-    // 首轮 retention 已执行（空库 → 统计存在）
-    assert!(jobs.retention_last().is_some());
+    assert!(jobs.backup_last().is_some(), "调度器已运行首次自动备份");
 }
 
 // ---- LS-053：重试退避 / 日报调度纯函数 ----

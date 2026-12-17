@@ -248,7 +248,7 @@ impl Go2rtcSupervisor {
                 }
                 tokio::select! {
                     _ = supervisor.wake.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {},
                 }
             }
         });

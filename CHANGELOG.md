@@ -1,16 +1,15 @@
 # Changelog
 
 本文件记录 LabSentinel 的用户可见变更。格式参照
-[Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号遵循 SemVer
-（决策 77-Q-05：下一版 0.2.0；构建元数据 `+<YYYYMMDD>.<shortsha>`）。
+[Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号遵循 SemVer。
 
 ## [0.9.6] - 本地候选
 
-- 可选 Vulkan 推理增加跨重启管线缓存，保留 DirectML 和 CPU 回退。
+- 可选 Vulkan 推理增加跨重启管线缓存，保留 DirectML；无可用 GPU 时默认暂停受影响任务，仅在用户当次知情确认并应用整机 CPU 占用上限后允许兜底。
 - 实验服裁剪再检按原画面核对人员归属，避免把相邻人员或裁剪边缘的衣物记到当前人员名下。
 - 保留多路分析、大屏和事件触发片段。存储管理可按类别预览占用与清理结果。
 - 本地 MCP 提供逐工具授权、凭证撤销和操作审计。AI 视觉复核与本地自然语言问答继续可用。
-- 增加原生 Windows 服务、可离线复核的审计包和外部设备联动。联动重启后会继续确认上次设备是否复位。
+- 增加原生 Windows 服务与可离线复核的审计包（物理声光/外部执行器联动已退役移除）。
 
 ## [0.8.5] - 本地测试
 

@@ -8,50 +8,39 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use serde_json::{json, Value};
 
-pub(crate) async fn cameras(
-    State(st): State<Shared>,
-    axum::Extension(browser): axum::Extension<crate::access::BrowserAccess>,
-) -> Response {
-    let s = match ls_store::Store::open(&st.db_path) {
-        Ok(s) => s,
-        Err(_) => return server_err(),
-    };
-    match s.cameras() {
-        Ok(rows) => Json(
+pub(crate) async fn cameras(State(st): State<Shared>) -> Response {
+    with_read_store(&st, |s| {
+        let rows = s.cameras()?;
+        Ok(Json(
             rows.iter()
-                .filter(|camera| browser.device.as_ref().is_none_or(|device| device.allows_camera(camera.id)))
                 .map(|c| {
-                    let mut value = json!({"id": c.id, "name": c.name, "type": c.type_, "status": c.status,
-                        "group_name": c.group_name, "analyzer": c.analyzer,
-                        "image_health": st.workers.image_health(c.id)});
-                    if browser.device.is_none() && !browser.share {
-                        value["source"] = json!(redact_camera_source(&c.source));
-                        value["analysis_mode"] = json!(if !c.analysis_source.is_empty() {
+                    let mut value = json!({
+                        "id": c.id,
+                        "name": c.name,
+                        "type": c.type_,
+                        "status": c.status,
+                        "group_name": c.group_name,
+                        "analyzer": c.analyzer,
+                        "image_health": st.workers.image_health(c.id),
+                        "source": redact_camera_source(&c.source),
+                        "analysis_mode": if !c.analysis_source.is_empty() {
                             "substream"
                         } else if c.analysis_shared {
                             "relay"
                         } else {
                             "main"
-                        });
-                        if c.type_ == "rtsp" {
-                            value["capture_preference"] = json!(if s.camera_uses_retina(c.id).unwrap_or(false) {
-                                "retina"
-                            } else {
-                                "ffmpeg"
-                            });
-                            value["capture_backend"] = json!(st.workers.get(c.id).and_then(|worker| {
-                                let backend = worker.performance.lock().ok()?.capture_backend;
-                                (!backend.is_empty()).then_some(backend)
-                            }));
-                        }
+                        },
+                    });
+                    if c.type_ == "rtsp" {
+                        value["capture_preference"] = json!("ffmpeg");
+                        value["capture_backend"] = json!("ffmpeg");
                     }
                     value
                 })
                 .collect::<Vec<_>>(),
         )
-        .into_response(),
-        Err(_) => server_err(),
-    }
+        .into_response())
+    })
 }
 
 fn redact_camera_source(source: &str) -> String {
@@ -80,16 +69,18 @@ pub(crate) async fn set_analysis_source(
     AxPath(cid): AxPath<i64>,
     Json(body): Json<Value>,
 ) -> Response {
-    with_store(&st, |store| {
+    let saved = st.pool.with_write(|store| {
         let Some(camera) = store.camera(cid)? else {
-            return Ok(detail_err(StatusCode::NOT_FOUND, "摄像头不存在").into_response());
+            return Ok(Err(
+                detail_err(StatusCode::NOT_FOUND, "摄像头不存在").into_response()
+            ));
         };
         if camera.type_ != "rtsp" {
-            return Ok(detail_err(
+            return Ok(Err(detail_err(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "分析码流设置适用于 RTSP 摄像头",
             )
-            .into_response());
+            .into_response()));
         }
         let (mode, source, shared) = match body.get("mode").and_then(Value::as_str) {
             Some("main") => ("main", "", false),
@@ -102,43 +93,40 @@ pub(crate) async fn set_analysis_source(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&camera.analysis_source);
                 if !valid_substream(source) {
-                    return Ok(detail_err(
+                    return Ok(Err(detail_err(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "请填写有效的 RTSP 或 RTSPS 子码流地址",
                     )
-                    .into_response());
+                    .into_response()));
                 }
                 ("substream", source, false)
             }
             _ => {
-                return Ok(detail_err(
+                return Ok(Err(detail_err(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "请选择主码流、共享中继或子码流",
                 )
-                .into_response())
+                .into_response()))
             }
         };
-        let use_retina = match body.get("capture_backend") {
-            None => store.camera_uses_retina(cid)?,
-            Some(v) if v == "retina" => true,
-            Some(v) if v == "ffmpeg" => false,
-            _ => {
-                return Ok(
-                    detail_err(StatusCode::UNPROCESSABLE_ENTITY, "请选择 FFmpeg 或 Retina")
-                        .into_response(),
-                )
-            }
-        };
-        let tx = store.conn().unchecked_transaction()?;
         if store.set_camera_analysis_source(cid, source, shared)? == 0 {
-            return Ok(detail_err(StatusCode::NOT_FOUND, "摄像头不存在").into_response());
+            return Ok(Err(
+                detail_err(StatusCode::NOT_FOUND, "摄像头不存在").into_response()
+            ));
         }
-        store.set_camera_retina(cid, use_retina)?;
-        tx.commit()?;
-        let restarted = crate::worker::restart_camera_if_running(&st, store, cid);
-        let backend = if use_retina { "retina" } else { "ffmpeg" };
-        Ok(Json(json!({"id": cid, "analysis_mode": mode, "capture_preference": backend, "restarted": restarted})).into_response())
-    })
+        Ok(Ok(mode))
+    });
+    let mode = match saved {
+        Ok(Ok(mode)) => mode,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return server_err(),
+    };
+    let st2 = st.clone();
+    let restarted =
+        tokio::task::spawn_blocking(move || crate::worker::restart_camera_unlocked(&st2, cid))
+            .await
+            .unwrap_or(false);
+    Json(json!({"id": cid, "analysis_mode": mode, "capture_preference": "ffmpeg", "restarted": restarted})).into_response()
 }
 
 pub(crate) async fn camera_status(State(st): State<Shared>, AxPath(id): AxPath<i64>) -> Response {
@@ -316,7 +304,10 @@ pub(crate) async fn add_camera(State(st): State<Shared>, Json(body): Json<Value>
         let is_digits = !source.is_empty() && source.chars().all(|c| c.is_ascii_digit());
         if is_digits {
             let idx: usize = source.parse().unwrap_or(usize::MAX);
-            match ls_ingest::list_usb_devices() {
+            let listed = tokio::task::spawn_blocking(ls_ingest::list_usb_devices)
+                .await
+                .unwrap_or_else(|_| Err("USB 设备枚举任务异常".into()));
+            match listed {
                 Ok(ds) => match ds.get(idx) {
                     Some(d) => source = d.source.clone(),
                     None => {
@@ -430,33 +421,45 @@ pub(crate) async fn set_camera_analyzer(
         )
         .into_response();
     }
-    with_store(&st, |s| {
+    let updated = st.pool.with_write(|s| {
         let cam = match s.camera(cid)? {
             Some(c) => c,
             None => {
-                return Ok(detail_err(StatusCode::NOT_FOUND, "camera not found").into_response())
+                return Ok(Err(
+                    detail_err(StatusCode::NOT_FOUND, "camera not found").into_response()
+                ))
             }
         };
         if cam.analyzer == normalized {
-            return Ok(
-                Json(json!({"id": cid, "analyzer": normalized, "restarted": false}))
-                    .into_response(),
-            );
+            return Ok(Ok(false));
         }
         s.set_camera_analyzer(cid, &normalized)?;
-        // UX2：运行中的相机软重启即时生效（不再要求手工重启该路）
-        let restarted = crate::worker::restart_camera_if_running(&st, s, cid);
-        Ok(
-            Json(json!({"id": cid, "analyzer": normalized, "restarted": restarted}))
-                .into_response(),
-        )
-    })
+        Ok(Ok(true))
+    });
+    let changed = match updated {
+        Ok(Ok(changed)) => changed,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return server_err(),
+    };
+    // UX2：运行中的相机软重启即时生效（锁外停机并等待退出，不阻塞 SQLite 写锁）
+    let restarted = if changed {
+        let st2 = st.clone();
+        tokio::task::spawn_blocking(move || crate::worker::restart_camera_unlocked(&st2, cid))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    Json(json!({"id": cid, "analyzer": normalized, "restarted": restarted})).into_response()
 }
 
 pub(crate) async fn start_camera(State(st): State<Shared>, AxPath(cid): AxPath<i64>) -> Response {
     with_store(&st, |store| match start_camera_worker(&st, store, cid) {
         Ok(Some(_)) => Ok(Json(json!({"ok": true})).into_response()),
         Ok(None) => Ok(detail_err(StatusCode::NOT_FOUND, "camera not found")),
+        Err(e) if e == crate::worker::ANALYSIS_CAPACITY_REACHED => {
+            Ok(detail_err(StatusCode::SERVICE_UNAVAILABLE, &e))
+        }
         Err(e) => Ok(detail_err(StatusCode::INTERNAL_SERVER_ERROR, &e)),
     })
 }
@@ -472,22 +475,58 @@ pub(crate) fn start_camera_worker(
         return Ok(None);
     };
     #[cfg(windows)]
-    crate::service::remember_camera(store, cid, &config.spec.type_, true)
-        .map_err(|err| format!("保存机位启动状态失败: {err}"))?;
-    match crate::worker::start_worker(st, config) {
+    let kind = config.spec.type_.clone();
+    let remember = || {
+        #[cfg(windows)]
+        crate::service::remember_camera(store, cid, &kind, true)
+            .map_err(|err| format!("保存机位启动状态失败: {err}"))?;
+        Ok(())
+    };
+    match crate::worker::start_worker_with_intent(st, config, remember) {
         Ok(()) => Ok(Some(true)),
-        Err(error) if error == "已在运行" => Ok(Some(false)),
+        Err(error) if error == "已在运行" => {
+            remember()?;
+            Ok(Some(false))
+        }
         Err(error) => Err(error),
     }
 }
 
 pub(crate) async fn stop_camera(State(st): State<Shared>, AxPath(cid): AxPath<i64>) -> Response {
-    with_store(&st, |store| match stop_camera_worker(&st, store, cid)? {
-        Some(was_running) => {
-            Ok(Json(json!({"ok": true, "was_running": was_running})).into_response())
+    tokio::task::spawn_blocking(move || match stop_camera_unlocked(&st, cid) {
+        Ok(Some(was_running)) => {
+            Json(json!({"ok": true, "was_running": was_running})).into_response()
         }
-        None => Ok(detail_err(StatusCode::NOT_FOUND, "camera not found")),
+        Ok(None) => detail_err(StatusCode::NOT_FOUND, "camera not found"),
+        Err(_) => server_err(),
     })
+    .await
+    .unwrap_or_else(|_| server_err())
+}
+
+pub(crate) fn stop_camera_unlocked(st: &Shared, cid: i64) -> rusqlite::Result<Option<bool>> {
+    let prev_status = st.pool.with_write(|store| {
+        #[cfg(windows)]
+        let _intent = crate::service::camera_intent_guard();
+        let Some(camera) = store.camera(cid)? else {
+            return Ok(None);
+        };
+        #[cfg(windows)]
+        crate::service::remember_camera(store, cid, &camera.type_, false)?;
+        Ok(Some(camera.status))
+    })?;
+    let Some(prev_status) = prev_status else {
+        return Ok(None);
+    };
+    let stopped = crate::worker::stop_worker(st, cid);
+    if !stopped && prev_status == "gpu_paused" {
+        let _ = st.pool.with_write(|store| {
+            let _ = store.set_camera_status(cid, "stopped");
+            Ok(())
+        });
+    }
+    st.compute.clear_paused(&format!("camera:{cid}"));
+    Ok(Some(stopped || prev_status == "gpu_paused"))
 }
 
 pub(crate) fn stop_camera_worker(
@@ -502,16 +541,20 @@ pub(crate) fn stop_camera_worker(
     };
     #[cfg(windows)]
     crate::service::remember_camera(store, cid, &_camera.type_, false)?;
-    Ok(Some(crate::worker::stop_worker(st, cid)))
+    let stopped = crate::worker::stop_worker(st, cid);
+    if !stopped && _camera.status == "gpu_paused" {
+        let _ = store.set_camera_status(cid, "stopped");
+    }
+    st.compute.clear_paused(&format!("camera:{cid}"));
+    Ok(Some(stopped || _camera.status == "gpu_paused"))
 }
 
 pub(crate) async fn camera_webrtc(
     State(st): State<Shared>,
     AxPath(cid): AxPath<i64>,
-    axum::Extension(browser): axum::Extension<crate::access::BrowserAccess>,
-    headers: axum::http::HeaderMap,
+    axum::Extension(client): axum::Extension<crate::remote_access::ClientAccess>,
 ) -> Response {
-    with_store(&st, |s| match s.camera(cid)? {
+    with_read_store(&st, |s| match s.camera(cid)? {
         None => Ok(detail_err(StatusCode::NOT_FOUND, "camera not found").into_response()),
         Some(c) if c.type_ == "folder" => Ok(detail_err(
             StatusCode::BAD_REQUEST,
@@ -519,14 +562,8 @@ pub(crate) async fn camera_webrtc(
         )
         .into_response()),
         Some(c) => {
-            // 为可撤销的浏览器会话和访客保留服务端媒体连接。
-            let token = crate::middleware::provided_token(&headers);
-            let direct =
-                browser.device.is_none() && crate::middleware::is_api_admin(&st, token.as_deref());
-            let (mode, suffix) = match (
-                c.type_ == "rtsp" && st.go2rtc.address_for_camera(cid).is_some(),
-                direct,
-            ) {
+            let has_go2rtc = c.type_ == "rtsp" && st.go2rtc.address_for_camera(cid).is_some();
+            let (mode, suffix) = match (has_go2rtc, !client.is_remote) {
                 (true, false) => ("mse", "?transport=mse"),
                 (true, true) => ("webrtc", ""),
                 (false, _) => ("snapshot", ""),
@@ -541,22 +578,17 @@ pub(crate) async fn camera_webrtc(
     })
 }
 
-/// GET /ws/webrtc/:cid——WebRTC 信令代理到本机 go2rtc（LS-042 决策 A）。
-/// go2rtc 不可用时返回 503（前端应先看 /api/cameras/:cid/webrtc 的 mode 字段自动降级快照轮播）。
 pub(crate) async fn ws_webrtc(
     State(st): State<Shared>,
+    axum::Extension(client): axum::Extension<crate::remote_access::ClientAccess>,
     AxPath(cid): AxPath<i64>,
     Query(query): Query<std::collections::HashMap<String, String>>,
-    axum::Extension(browser): axum::Extension<crate::access::BrowserAccess>,
     headers: axum::http::HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
-    let token = crate::middleware::ws_token(&headers);
-    let mse = query.get("transport").is_some_and(|mode| mode == "mse");
-    if !mse && (browser.device.is_some() || !crate::middleware::is_api_admin(&st, token.as_deref()))
-    {
-        return detail_err(StatusCode::FORBIDDEN, "此会话需使用中继播放").into_response();
-    }
+    let mse = query.get("transport").map(String::as_str) == Some("mse");
+    let cookie_hash =
+        crate::remote_access::cookie_value(&headers, crate::remote_access::COOKIE_NAME);
     let Some(addr) = st.go2rtc.address_for_camera(cid) else {
         return detail_err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -564,10 +596,13 @@ pub(crate) async fn ws_webrtc(
         )
         .into_response();
     };
-    let exists = ls_store::Store::open(&st.db_path)
-        .ok()
-        .and_then(|s| s.camera(cid).ok().flatten())
-        .is_some_and(|c| c.type_ == "rtsp");
+    let exists = match st
+        .pool
+        .with_read(|s| Ok(s.camera(cid)?.is_some_and(|c| c.type_ == "rtsp")))
+    {
+        Ok(exists) => exists,
+        Err(error) => return read_store_err(error),
+    };
     if !exists {
         return detail_err(StatusCode::NOT_FOUND, "camera not found").into_response();
     }
@@ -646,30 +681,9 @@ pub(crate) async fn ws_webrtc(
             tokio::select! {
                 _ = c2u => {},
                 _ = u2c => {},
-                _ = super::events::socket_revoked(&st, &browser, token.as_deref()) => {},
+                _ = super::events::socket_revoked(&st, client, cookie_hash) => {},
             }
         })
-}
-
-pub(crate) async fn camera_groups(State(st): State<Shared>) -> Response {
-    with_store(&st, |s| {
-        let cams = s.cameras()?;
-        let mut by_group: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
-        for c in &cams {
-            let e = by_group.entry(c.group_name.clone()).or_insert((0, 0));
-            e.0 += 1;
-            if c.status == "running" {
-                e.1 += 1;
-            }
-        }
-        let groups: Vec<Value> = by_group
-            .into_iter()
-            .map(|(name, (count, running))| {
-                json!({"name": name, "count": count, "running": running})
-            })
-            .collect();
-        Ok(Json(json!({"groups": groups})))
-    })
 }
 
 pub(crate) async fn cameras_bulk(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
@@ -694,35 +708,41 @@ pub(crate) async fn cameras_bulk(State(st): State<Shared>, Json(body): Json<Valu
         )
         .into_response();
     }
-    with_store(&st, |s| {
+    tokio::task::spawn_blocking(move || {
         let mut missing = Vec::new();
         let mut failed = Vec::new();
         let mut ok: Vec<i64> = Vec::new();
         for cid in &ids {
-            if s.camera(*cid)?.is_none() {
-                missing.push(*cid);
-                continue;
-            }
-            // RA1.2：start/stop 走进程内 worker（Python bulk 契约：ok/missing/failed）
-            let res = if action == "start" {
-                match start_camera_worker(&st, s, *cid) {
-                    Err(e) => Err(e),
-                    Ok(None) => Err("camera disappeared".into()),
-                    Ok(Some(false)) => Err("已在运行".into()),
-                    Ok(Some(true)) => Ok(()),
+            if action == "start" {
+                let res = st.pool.with_write(|s| {
+                    if s.camera(*cid)?.is_none() {
+                        return Ok(None);
+                    }
+                    Ok(Some(match start_camera_worker(&st, s, *cid) {
+                        Err(e) => Err(e),
+                        Ok(None) => Err("camera disappeared".into()),
+                        Ok(Some(false)) => Err("已在运行".into()),
+                        Ok(Some(true)) => Ok(()),
+                    }))
+                });
+                match res {
+                    Ok(None) => missing.push(*cid),
+                    Ok(Some(Ok(()))) => ok.push(*cid),
+                    Ok(Some(Err(e))) => failed.push(json!({"id": cid, "error": e})),
+                    Err(e) => failed.push(json!({"id": cid, "error": e.to_string()})),
                 }
             } else {
-                stop_camera_worker(&st, s, *cid)
-                    .map(|_| ())
-                    .map_err(|err| err.to_string())
-            };
-            match res {
-                Ok(()) => ok.push(*cid),
-                Err(e) => failed.push(json!({"id": cid, "error": e})),
+                match stop_camera_unlocked(&st, *cid) {
+                    Ok(None) => missing.push(*cid),
+                    Ok(Some(_)) => ok.push(*cid),
+                    Err(e) => failed.push(json!({"id": cid, "error": e.to_string()})),
+                }
             }
         }
-        Ok(Json(json!({"ok": ok, "missing": missing, "failed": failed})).into_response())
+        Json(json!({"ok": ok, "missing": missing, "failed": failed})).into_response()
     })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
 pub(crate) async fn usb_devices() -> Response {
@@ -730,7 +750,10 @@ pub(crate) async fn usb_devices() -> Response {
     // 零新依赖）——本机摄像头自动列出，不再要求手填索引。
     // source = `video=<设备名>`（ffmpeg dshow 原生语法），worker build_cmd 识别
     // 该前缀自动加 `-f dshow` 取流；枚举失败保留原错误文案（前端回退手填）。
-    match ls_ingest::list_usb_devices() {
+    let listed = tokio::task::spawn_blocking(ls_ingest::list_usb_devices)
+        .await
+        .unwrap_or_else(|_| Err("USB 设备枚举任务异常".into()));
+    match listed {
         Ok(devices) => Json(json!({
             "devices": devices.iter().map(|d| json!({
                 "index": d.index, "name": d.name, "source": d.source,
@@ -975,18 +998,24 @@ pub(crate) async fn camera_snapshot(
 /// Python 契约：manager.stop_camera → 级联清理（区域/规则）→ `{"ok": true}`；
 /// 文件夹派生图/缩略图清理属 Python 文件系统语义，Rust 侧仅 DB 级联（ls-store 同口径）。
 pub(crate) async fn delete_camera(State(st): State<Shared>, AxPath(cid): AxPath<i64>) -> Response {
-    with_store(&st, |s| {
+    tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
-        let _intent = crate::service::camera_intent_guard();
-        #[cfg(windows)]
-        if let Some(camera) = s.camera(cid)? {
-            crate::service::remember_camera(s, cid, &camera.type_, false)?;
-        }
+        let _ = st.pool.with_write(|s| {
+            let _intent = crate::service::camera_intent_guard();
+            if let Some(camera) = s.camera(cid)? {
+                crate::service::remember_camera(s, cid, &camera.type_, false)?;
+            }
+            Ok(())
+        });
         crate::worker::stop_worker(&st, cid);
-        s.delete_camera(cid)?;
+        if st.pool.with_write(|s| s.delete_camera(cid)).is_err() {
+            return server_err();
+        }
         st.go2rtc.refresh();
-        Ok(Json(json!({"ok": true})).into_response())
+        Json(json!({"ok": true})).into_response()
     })
+    .await
+    .unwrap_or_else(|_| server_err())
 }
 
 // ==== R2-309 批次 3：配置导入/存证打包/插件占位/face 分支/告警自检/PPE 下载 ====

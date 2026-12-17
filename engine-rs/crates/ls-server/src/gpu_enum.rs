@@ -15,10 +15,62 @@ pub(crate) struct Adapter {
     local_memory_bytes: u64,
     budget_bytes: Option<u64>,
     usage_bytes: Option<u64>,
+    pub eligible: bool,
+    pub ineligible_reason: Option<&'static str>,
+    pub vendor: &'static str,
+    pub verification: &'static str,
     #[serde(skip)]
     luid: Option<[u8; 8]>,
     #[serde(skip)]
     uuid: Option<[u8; 16]>,
+}
+
+#[cfg(windows)]
+pub(crate) fn vendor_key(vendor_id: u32) -> &'static str {
+    match vendor_id {
+        0x1002 => "amd",
+        0x8086 => "intel",
+        0x10de => "nvidia",
+        0x106b => "apple",
+        _ => "other",
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn vendor_verification_status(vendor: &str) -> &'static str {
+    match vendor {
+        "amd" => "verified",
+        _ => "unverified",
+    }
+}
+
+#[cfg(windows)]
+fn qualify_adapter(adapter: &mut Adapter) {
+    adapter.vendor = vendor_key(adapter.vendor_id);
+    adapter.verification = vendor_verification_status(adapter.vendor);
+    let lower = adapter.name.to_ascii_lowercase();
+    let is_virtual = adapter.vendor_id == 0x1414
+        || adapter.device_type == Some("virtual")
+        || lower.contains("microsoft basic render")
+        || lower.contains("virtual display")
+        || lower.contains("indirect display")
+        || lower.contains("dummy");
+    if is_virtual {
+        adapter.eligible = false;
+        adapter.ineligible_reason = Some("虚拟显示适配器不支持硬件推理");
+    } else if adapter.dxgi_index.is_none() && adapter.vulkan_index.is_none() {
+        adapter.eligible = false;
+        adapter.ineligible_reason = Some("缺少可用的硬件计算接口");
+    } else if adapter.local_memory_bytes == 0
+        && adapter.budget_bytes.unwrap_or(0) == 0
+        && adapter.device_type == Some("other")
+    {
+        adapter.eligible = false;
+        adapter.ineligible_reason = Some("显存信息不可用或不支持硬件计算");
+    } else {
+        adapter.eligible = true;
+        adapter.ineligible_reason = None;
+    }
 }
 
 pub(crate) fn by_luid(adapters: &[Adapter], luid: [u8; 8]) -> Option<&Adapter> {
@@ -35,8 +87,91 @@ pub(crate) fn by_physical_id(adapters: &[Adapter], id: VulkanAdapter) -> Option<
             let found = matches.next()?;
             matches.next().is_none().then_some(found)
         }
-        _ => None,
+        VulkanAdapter::Index(index) => {
+            let idx = usize::try_from(index).ok()?;
+            let mut matches = adapters
+                .iter()
+                .filter(|adapter| adapter.vulkan_index == Some(idx));
+            let found = matches.next()?;
+            matches.next().is_none().then_some(found)
+        }
+        VulkanAdapter::Auto => None,
     }
+}
+
+/// 按 DXGI 索引（或默认首张可用硬件卡）解析 DirectML 实际对应的物理显卡名称。
+pub(crate) fn directml_adapter_name(
+    adapters: &[Adapter],
+    dxgi_index: Option<i32>,
+) -> Option<String> {
+    if let Some(idx) = dxgi_index {
+        if let Some(found) = adapters.iter().find(|a| a.dxgi_index == Some(idx)) {
+            return Some(found.name.clone());
+        }
+    }
+    adapters
+        .iter()
+        .find(|a| a.dxgi_index.is_some() && a.eligible)
+        .or_else(|| adapters.iter().find(|a| a.dxgi_index.is_some()))
+        .map(|a| a.name.clone())
+}
+
+/// 读取当前运行目录中 `onnxruntime.dll` / `DirectML.dll` 的轻量元数据指纹（大小+修改时间），
+/// 避免冷启动重复对数十 MB DLL 全盘哈希，驱动/DLL 升级即可触发验证指纹失效重验。
+pub(crate) fn runtime_dll_fingerprint() -> String {
+    let root = crate::deploy::default_install_root();
+    let mut parts = Vec::new();
+    for name in ["onnxruntime.dll", "DirectML.dll"] {
+        let p = root.join(name);
+        let desc = std::fs::metadata(&p)
+            .ok()
+            .map(|m| {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("{name}:{}:{mtime}", m.len())
+            })
+            .unwrap_or_else(|| format!("{name}:missing"));
+        parts.push(desc);
+    }
+    parts.join("|")
+}
+
+/// LS-012：计算跨厂商 GPU 验证指纹 `sha256(app_version | gpu_uuid_or_luid | vendor_device_id | runtime_dll_ver)`。
+pub(crate) fn compute_hardware_signature_with_dll(
+    app_version: &str,
+    adapters: &[Adapter],
+    dll_ver: &str,
+) -> String {
+    let mut items: Vec<&Adapter> = adapters.iter().collect();
+    items.sort_by(|a, b| {
+        b.eligible
+            .cmp(&a.eligible)
+            .then(a.dxgi_index.cmp(&b.dxgi_index))
+            .then(a.vulkan_index.cmp(&b.vulkan_index))
+            .then(a.vendor_id.cmp(&b.vendor_id))
+            .then(a.device_id.cmp(&b.device_id))
+    });
+    let gpu_desc = if let Some(primary) = items.first() {
+        let id = primary
+            .uuid
+            .map(|u| VulkanAdapter::Uuid(u).id())
+            .or_else(|| primary.luid.map(|l| VulkanAdapter::Luid(l).id()))
+            .or_else(|| primary.gpu_id.clone())
+            .unwrap_or_else(|| primary.name.clone());
+        format!("{id}|{:04x}:{:04x}", primary.vendor_id, primary.device_id)
+    } else {
+        "no_gpu|0000:0000".to_string()
+    };
+    let raw = format!("{app_version}|{gpu_desc}|{dll_ver}");
+    crate::util::sha256_hex(raw.as_bytes())
+}
+
+pub(crate) fn compute_hardware_signature(app_version: &str, adapters: &[Adapter]) -> String {
+    compute_hardware_signature_with_dll(app_version, adapters, &runtime_dll_fingerprint())
 }
 
 pub(crate) fn persistable_id(adapters: &[Adapter], selection: VulkanAdapter) -> VulkanAdapter {
@@ -116,6 +251,10 @@ mod tests {
             local_memory_bytes: 0,
             budget_bytes: None,
             usage_bytes: None,
+            eligible: true,
+            ineligible_reason: None,
+            vendor: "other",
+            verification: "unverified",
             luid: Some(luid),
             uuid: None,
         }
@@ -167,6 +306,52 @@ mod tests {
         assert!(by_physical_id(&after_restart, saved).is_none());
         let live_luid = VulkanAdapter::Luid([2; 8]);
         assert_eq!(persistable_id(&after_restart, live_luid), live_luid);
+    }
+
+    #[test]
+    fn vulkan_index_resolves_aligned_dxgi_adapter() {
+        let mut adapters = vec![adapter([1; 8], 2, 0), adapter([2; 8], 0, 3)];
+        assert_eq!(
+            by_physical_id(&adapters, VulkanAdapter::Index(2))
+                .unwrap()
+                .dxgi_index,
+            Some(0)
+        );
+        assert_eq!(
+            by_physical_id(&adapters, VulkanAdapter::Index(0))
+                .unwrap()
+                .dxgi_index,
+            Some(3)
+        );
+        assert!(by_physical_id(&adapters, VulkanAdapter::Index(9)).is_none());
+        assert!(by_physical_id(&adapters, VulkanAdapter::Index(-1)).is_none());
+        adapters.push(adapter([3; 8], 0, 4));
+        assert!(by_physical_id(&adapters, VulkanAdapter::Index(0)).is_none());
+    }
+
+    #[test]
+    fn hardware_signature_changes_on_version_or_adapter_or_dll_change() {
+        let a1 = vec![Adapter {
+            uuid: Some([1; 16]),
+            vendor_id: 0x1002,
+            device_id: 0x150e,
+            ..adapter([1; 8], 0, 0)
+        }];
+        let s1 = compute_hardware_signature_with_dll("0.9.6", &a1, "ort:100:1");
+        let s1_same = compute_hardware_signature_with_dll("0.9.6", &a1, "ort:100:1");
+        let s_ver = compute_hardware_signature_with_dll("1.0.0", &a1, "ort:100:1");
+        let s_dll = compute_hardware_signature_with_dll("0.9.6", &a1, "ort:200:2");
+        let a2 = vec![Adapter {
+            uuid: Some([2; 16]),
+            vendor_id: 0x10de,
+            device_id: 0x2684,
+            ..adapter([2; 8], 0, 0)
+        }];
+        let s_gpu = compute_hardware_signature_with_dll("0.9.6", &a2, "ort:100:1");
+        assert_eq!(s1, s1_same);
+        assert_ne!(s1, s_ver);
+        assert_ne!(s1, s_dll);
+        assert_ne!(s1, s_gpu);
     }
 }
 
@@ -234,6 +419,7 @@ mod windows_gpu {
             .collect::<Vec<_>>();
         for (adapter, id) in dxgi.iter_mut().zip(ids) {
             adapter.gpu_id = id;
+            super::qualify_adapter(adapter);
         }
         dxgi
     }
@@ -283,6 +469,10 @@ mod windows_gpu {
                 local_memory_bytes: desc.DedicatedVideoMemory as u64,
                 budget_bytes: memory.map(|info| info.Budget),
                 usage_bytes: memory.map(|info| info.CurrentUsage),
+                eligible: false,
+                ineligible_reason: None,
+                vendor: "other",
+                verification: "unverified",
                 luid: (luid != [0; 8]).then_some(luid),
                 uuid: None,
             });
@@ -388,6 +578,10 @@ mod windows_gpu {
             local_memory_bytes: total,
             budget_bytes: with_budget.then_some(headroom),
             usage_bytes: with_budget.then_some(usage),
+            eligible: false,
+            ineligible_reason: None,
+            vendor: "other",
+            verification: "unverified",
             luid,
             uuid: (id.device_uuid != [0; 16]).then_some(id.device_uuid),
         })

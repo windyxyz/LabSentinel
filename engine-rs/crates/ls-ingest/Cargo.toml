@@ -8,11 +8,8 @@ license.workspace = true
 
 [dependencies]
 serde = { workspace = true }
-ls-core = { path = "../ls-core" }  # R2-301: unified ffmpeg lookup
-futures-util = "0.3"
-percent-encoding = "2"
-retina = "0.4.22"
-tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+ls-core = { path = "../ls-core" }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 url = "2"
 
 [dev-dependencies]
@@ -20,7 +17,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 # UX 追加：Job Object 孤儿 ffmpeg 治理（winjob.rs FFI 收口）
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

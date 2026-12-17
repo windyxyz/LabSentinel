@@ -4,45 +4,62 @@ use serde::{de::DeserializeOwned, Serialize};
 
 use crate::Store;
 
+/// v33 consolidated laboratory rules table (replaces identical ref_lines + camera_ppe_policies + camera_vlm_sop).
 pub(crate) const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS ref_lines (
+CREATE TABLE IF NOT EXISTS camera_lab_rules (
     camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('ref_line','ppe_policy','vlm_sop')),
     idx INTEGER NOT NULL,
     zone_id INTEGER REFERENCES zones(id) ON DELETE CASCADE,
     config_json TEXT NOT NULL CHECK(json_valid(config_json)),
-    PRIMARY KEY(camera_id,idx)
+    PRIMARY KEY(camera_id, kind, idx)
 );
-CREATE TABLE IF NOT EXISTS camera_ppe_policies (
-    camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
-    idx INTEGER NOT NULL,
-    zone_id INTEGER REFERENCES zones(id) ON DELETE CASCADE,
-    config_json TEXT NOT NULL CHECK(json_valid(config_json)),
-    PRIMARY KEY(camera_id,idx)
-);
-CREATE TABLE IF NOT EXISTS camera_vlm_sop (
-    camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
-    idx INTEGER NOT NULL,
-    zone_id INTEGER REFERENCES zones(id) ON DELETE CASCADE,
-    config_json TEXT NOT NULL CHECK(json_valid(config_json)),
-    PRIMARY KEY(camera_id,idx)
-);
-CREATE TRIGGER IF NOT EXISTS delete_camera_lab_configuration AFTER DELETE ON cameras BEGIN
-    DELETE FROM ref_lines WHERE camera_id=OLD.id;
-    DELETE FROM camera_ppe_policies WHERE camera_id=OLD.id;
-    DELETE FROM camera_vlm_sop WHERE camera_id=OLD.id;
-END;
-CREATE TRIGGER IF NOT EXISTS delete_zone_lab_configuration AFTER DELETE ON zones BEGIN
-    DELETE FROM ref_lines WHERE zone_id=OLD.id;
-    DELETE FROM camera_ppe_policies WHERE zone_id=OLD.id;
-END;";
+CREATE INDEX IF NOT EXISTS idx_camera_lab_rules_zone ON camera_lab_rules(zone_id);";
+
+pub(crate) fn migrate_v33(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    for (old_table, kind) in [
+        ("ref_lines", "ref_line"),
+        ("camera_ppe_policies", "ppe_policy"),
+        ("camera_vlm_sop", "vlm_sop"),
+    ] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+            [old_table],
+            |r| r.get(0),
+        )?;
+        if exists {
+            conn.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO camera_lab_rules(camera_id, kind, idx, zone_id, config_json)
+                     SELECT r.camera_id, ?1, r.idx,
+                            CASE WHEN r.zone_id IS NOT NULL AND EXISTS(SELECT 1 FROM zones z WHERE z.id=r.zone_id)
+                                 THEN r.zone_id ELSE NULL END,
+                            r.config_json
+                     FROM {old_table} r
+                     JOIN cameras c ON c.id = r.camera_id"
+                ),
+                [kind],
+            )?;
+            conn.execute(&format!("DROP TABLE IF EXISTS {old_table}"), [])?;
+        }
+    }
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS delete_camera_lab_configuration;
+         DROP TRIGGER IF EXISTS delete_zone_lab_configuration;",
+    )?;
+    Ok(())
+}
 
 fn rows<T: DeserializeOwned>(
     conn: &Connection,
-    sql: &str,
     camera: i64,
+    kind: &str,
 ) -> rusqlite::Result<Vec<T>> {
-    let mut stmt = conn.prepare(sql)?;
-    let items = stmt.query_map([camera], |row| {
+    let mut stmt = conn.prepare_cached(
+        "SELECT config_json FROM camera_lab_rules WHERE camera_id=?1 AND kind=?2 ORDER BY idx",
+    )?;
+    let items = stmt.query_map(params![camera, kind], |row| {
         let payload: String = row.get(0)?;
         serde_json::from_str(&payload).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
@@ -57,11 +74,13 @@ fn rows<T: DeserializeOwned>(
 
 fn write_rows<T: Serialize>(
     connection: &Connection,
-    sql: &str,
     camera: i64,
+    kind: &str,
     rules: impl IntoIterator<Item = (Option<i64>, T)>,
 ) -> rusqlite::Result<()> {
-    let mut statement = connection.prepare_cached(sql)?;
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO camera_lab_rules(camera_id, kind, idx, zone_id, config_json) VALUES(?1,?2,?3,?4,?5)",
+    )?;
     for (index, (zone, rule)) in rules.into_iter().enumerate() {
         if let Some(zone) = zone {
             let allowed: bool = connection.query_row(
@@ -77,7 +96,7 @@ fn write_rows<T: Serialize>(
         }
         let payload = serde_json::to_string(&rule)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        statement.execute(params![camera, index as i64, zone, payload])?;
+        statement.execute(params![camera, kind, index as i64, zone, payload])?;
     }
     Ok(())
 }
@@ -85,21 +104,9 @@ fn write_rows<T: Serialize>(
 impl Store {
     pub fn lab_rules(&self, camera: i64) -> rusqlite::Result<LabRules> {
         Ok(LabRules {
-            reference_lines: rows(
-                self.conn(),
-                "SELECT config_json FROM ref_lines WHERE camera_id=? ORDER BY idx",
-                camera,
-            )?,
-            ppe_policies: rows(
-                self.conn(),
-                "SELECT config_json FROM camera_ppe_policies WHERE camera_id=? ORDER BY idx",
-                camera,
-            )?,
-            fixed_checks: rows(
-                self.conn(),
-                "SELECT config_json FROM camera_vlm_sop WHERE camera_id=? ORDER BY idx",
-                camera,
-            )?,
+            reference_lines: rows(self.conn(), camera, "ref_line")?,
+            ppe_policies: rows(self.conn(), camera, "ppe_policy")?,
+            fixed_checks: rows(self.conn(), camera, "vlm_sop")?,
         })
     }
 
@@ -118,17 +125,11 @@ impl Store {
         let _id: i64 = conn.query_row("SELECT id FROM cameras WHERE id=?", [camera], |row| {
             row.get(0)
         })?;
-        for sql in [
-            "DELETE FROM ref_lines WHERE camera_id=?",
-            "DELETE FROM camera_ppe_policies WHERE camera_id=?",
-            "DELETE FROM camera_vlm_sop WHERE camera_id=?",
-        ] {
-            conn.execute(sql, [camera])?;
-        }
+        conn.execute("DELETE FROM camera_lab_rules WHERE camera_id=?", [camera])?;
         write_rows(
             conn,
-            "INSERT INTO ref_lines(camera_id,idx,zone_id,config_json) VALUES(?,?,?,?)",
             camera,
+            "ref_line",
             rules
                 .reference_lines
                 .iter()
@@ -136,14 +137,14 @@ impl Store {
         )?;
         write_rows(
             conn,
-            "INSERT INTO camera_ppe_policies(camera_id,idx,zone_id,config_json) VALUES(?,?,?,?)",
             camera,
+            "ppe_policy",
             rules.ppe_policies.iter().map(|rule| (rule.zone_id, rule)),
         )?;
         write_rows(
             conn,
-            "INSERT INTO camera_vlm_sop(camera_id,idx,zone_id,config_json) VALUES(?,?,?,?)",
             camera,
+            "vlm_sop",
             rules.fixed_checks.iter().map(|rule| (None, rule)),
         )
     }

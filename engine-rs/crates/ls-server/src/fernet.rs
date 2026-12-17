@@ -59,8 +59,22 @@ impl Fernet {
         Some(Self { sign_key, enc_key })
     }
 
-    /// 读 `<data_dir>/secret.key`；不存在则生成（Python _fernet 同语义，POSIX 0600）。
+    /// 读 `<data_dir>/secret.key`；不存在则生成，并按目录路径内存缓存避免每次加解密读盘。
     pub fn load_or_create(data_dir: &std::path::Path) -> Option<Self> {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, [u8; 32]>>,
+        > = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let key_dir = data_dir.to_path_buf();
+        if let Ok(guard) = cache.lock() {
+            if let Some(raw) = guard.get(&key_dir) {
+                let mut sign_key = [0u8; 16];
+                let mut enc_key = [0u8; 16];
+                sign_key.copy_from_slice(&raw[..16]);
+                enc_key.copy_from_slice(&raw[16..]);
+                return Some(Self { sign_key, enc_key });
+            }
+        }
         let p = data_dir.join("secret.key");
         let text = match std::fs::read_to_string(&p) {
             Ok(t) if !t.trim().is_empty() => t,
@@ -80,7 +94,14 @@ impl Fernet {
                 key_b64
             }
         };
-        Self::from_key_str(&text)
+        let f = Self::from_key_str(&text)?;
+        if let Ok(mut guard) = cache.lock() {
+            let mut raw = [0u8; 32];
+            raw[..16].copy_from_slice(&f.sign_key);
+            raw[16..].copy_from_slice(&f.enc_key);
+            guard.insert(key_dir, raw);
+        }
+        Some(f)
     }
 
     fn unix_now() -> u64 {

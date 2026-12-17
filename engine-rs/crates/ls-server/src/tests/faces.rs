@@ -101,14 +101,14 @@ async fn api_faces_obey_consent_selection_and_pending_removal() {
 
     let invalid = app
         .clone()
-        .oneshot(photo_input("/api/face/persons", "Fixture A", false))
+        .oneshot(photo_input("/api/face/library", "Fixture A", false))
         .await
         .unwrap();
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert_eq!(remote.lock().unwrap().enrolls, 0);
     let save = app
         .clone()
-        .oneshot(photo_input("/api/face/persons", "Fixture A", true))
+        .oneshot(photo_input("/api/face/library", "Fixture A", true))
         .await
         .unwrap();
     assert_eq!(save.status(), StatusCode::OK);

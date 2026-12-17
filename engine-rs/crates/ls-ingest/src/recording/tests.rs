@@ -22,12 +22,13 @@ fn after(base: Arrival, elapsed: Duration) -> Arrival {
 
 #[test]
 fn cold_start_resets_on_discontinuity_and_releases_request_slots() {
-    let recorder = Recorder::new();
+    let recorder = Recorder::new(BufferBudget::default());
     let base = arrival();
     let push = |secs, keyframe| {
         recorder.0.state.lock().unwrap().push(
             Fragment::synthetic(secs as i64 * TIMESCALE, TIMESCALE, keyframe, 32),
             &recorder.0.bytes,
+            &recorder.0.total,
             after(base, Duration::from_secs(secs)),
         );
     };
@@ -62,16 +63,17 @@ fn cold_start_resets_on_discontinuity_and_releases_request_slots() {
 
 #[test]
 fn evicts_whole_gops_under_byte_pressure_including_pinned_fragments() {
-    let recorder = Recorder::new();
+    let recorder = Recorder::new(BufferBudget::default());
     let mut state = recorder.0.state.lock().unwrap();
     let base = arrival();
     let push = |state: &mut State, frame: i64, keyframe| {
         state.push(
             Fragment::synthetic(frame * 100, 100, keyframe, 3 * 1024 * 1024),
             &recorder.0.bytes,
+            &recorder.0.total,
             base,
         );
-        assert!(recorder.0.bytes.load(Ordering::Relaxed) <= BUFFER_BYTES);
+        assert!(recorder.0.bytes.used.load(Ordering::Relaxed) <= BUFFER_BYTES);
         assert!(state.groups.iter().all(|group| group[0].sample.keyframe));
     };
     for f in 0..4 {
@@ -83,16 +85,46 @@ fn evicts_whole_gops_under_byte_pressure_including_pinned_fragments() {
     }
     assert!(state.groups.is_empty(), "discard the incomplete second GOP");
     assert_eq!(state.count, 0);
-    assert!(recorder.0.bytes.load(Ordering::Relaxed) >= 12 * 1024 * 1024);
+    assert!(recorder.0.bytes.used.load(Ordering::Relaxed) >= 12 * 1024 * 1024);
     drop(pinned);
-    assert_eq!(recorder.0.bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(recorder.0.bytes.used.load(Ordering::Relaxed), 0);
     push(&mut state, 8, true);
     assert_eq!(state.count, 1);
 }
 
 #[test]
+fn cameras_share_payload_limit_even_while_a_disconnected_clip_is_pinned() {
+    let budget = BufferBudget::new(1024);
+    let first = Recorder::new(budget.clone());
+    let second = Recorder::new(budget.clone());
+    first.feed(Fragment::synthetic(0, 100, true, 640));
+    let pinned = {
+        let mut state = first.0.state.lock().unwrap();
+        let pinned = Arc::clone(&state.groups[0][0]);
+        state.reset(RecordingError::SourceEnded);
+        pinned
+    };
+    drop(first);
+    second.feed(Fragment::synthetic(0, 100, true, 640));
+    assert_eq!(
+        second.0.state.lock().unwrap().gap,
+        RecordingError::BufferLimit
+    );
+    assert_eq!(second.0.state.lock().unwrap().count, 0);
+    assert!(budget.try_reserve(1024).is_none());
+    drop(pinned);
+    second.feed(Fragment::synthetic(100, 100, true, 640));
+    assert_eq!(second.0.state.lock().unwrap().count, 1);
+    drop(second);
+    assert!(budget.try_reserve(1024).is_some());
+    println!(
+        "shared fMP4 budget denied a second camera until the last pinned fragment was released"
+    );
+}
+
+#[test]
 fn bounds_fragment_count_and_source_time() {
-    let recorder = Recorder::new();
+    let recorder = Recorder::new(BufferBudget::default());
     let mut state = recorder.0.state.lock().unwrap();
     let base = arrival();
     let budget = &recorder.0.bytes;
@@ -100,6 +132,7 @@ fn bounds_fragment_count_and_source_time() {
         state.push(
             Fragment::synthetic(index * 100, 100, index % 100 == 0, 32),
             budget,
+            &recorder.0.total,
             base,
         );
     }
@@ -114,6 +147,7 @@ fn bounds_fragment_count_and_source_time() {
         state.push(
             Fragment::synthetic(secs as i64 * TIMESCALE, TIMESCALE, secs % 2 == 0, 32),
             budget,
+            &recorder.0.total,
             after(base, Duration::from_secs(secs)),
         );
     }
@@ -203,7 +237,7 @@ fn capture_file(path: &Path, slot: &ChildSlot) -> Recorder {
         },
         Arc::clone(slot),
         false,
-        false,
+        BufferBudget::default(),
     )
     .unwrap();
     let mut decoded = 0;
@@ -260,7 +294,9 @@ fn exercise_real_clip(dir: &Path, source: &Path, codec: VideoCodec) {
         .unwrap();
     let clip = pending.wait(Duration::ZERO).unwrap();
     let output = dir.join("事件片段.mp4");
+    let expected_bytes = clip.output_bytes();
     let coverage = clip.write_mp4(&output).unwrap();
+    assert_eq!(std::fs::metadata(&output).unwrap().len(), expected_bytes);
     assert_eq!(coverage.codec, codec);
     if ls_core::bin::available("ffprobe") {
         let probe = run(media_command("ffprobe")
@@ -433,7 +469,8 @@ fn live_trigger_waits_for_post_samples_without_blocking_decoded_frames() {
         .stderr(Stdio::piped());
     add_ffmpeg_output(&mut cmd);
     let mut producer = cmd.spawn().unwrap();
-    let (recorder, recorder_thread) = Recorder::start(producer.stderr.take().unwrap()).unwrap();
+    let (recorder, recorder_thread) =
+        Recorder::start(producer.stderr.take().unwrap(), BufferBudget::default()).unwrap();
     let mut raw = producer.stdout.take().unwrap();
     let (send, received) = mpsc::channel();
     let consumer = thread::spawn(move || {
@@ -500,7 +537,8 @@ fn materializes_ten_seconds_of_720p_video_on_demand() {
         .stderr(Stdio::piped());
     add_ffmpeg_output(&mut cmd);
     let mut child = cmd.spawn().unwrap();
-    let (recorder, thread) = Recorder::start(child.stderr.take().unwrap()).unwrap();
+    let (recorder, thread) =
+        Recorder::start(child.stderr.take().unwrap(), BufferBudget::default()).unwrap();
     assert!(child.wait().unwrap().success());
     thread.join().unwrap();
     let state = recorder.0.state.lock().unwrap();

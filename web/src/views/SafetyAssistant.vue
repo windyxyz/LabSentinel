@@ -47,6 +47,13 @@ function cameraValue(value) { return Number.isSafeInteger(Number(value)) && Numb
 function periodText(value) { return periods[value] || '安全报告' }
 function markEvidence(message) {
   if (message?.evidence_mode === 'images') return '记录和原图'
+  switch (message?.facts?.evidence_status) {
+    case 'no_records': return '范围内暂无可核查记录'
+    case 'model_unavailable': return '模型不可用 · 本地记录摘要'
+    case 'budget_blocked': return '模型额度受限 · 本地记录摘要'
+    case 'model_failed': return '模型调用失败 · 本地记录摘要'
+    case 'image_unavailable': return '原图不可用 · 仅记录'
+  }
   return message?.model ? '仅记录' : '本地记录摘要'
 }
 function count(source, field) {
@@ -227,7 +234,7 @@ onMounted(async () => {
       <button type="button" :disabled="busy" :class="{ ghost: mode !== 'reports' }" :aria-pressed="mode === 'reports'" @click="selectMode('reports')">安全报告</button>
       <button type="button" :disabled="busy" :class="{ ghost: mode !== 'roles' }" :aria-pressed="mode === 'roles'" @click="selectMode('roles')">模型分配</button>
     </div>
-    <p v-if="error" role="alert" class="status-error">{{ error }}</p>
+    <p v-if="error" role="alert" class="st-err">{{ error }}</p>
     <p v-if="notice" role="status">{{ notice }}</p>
     <section v-if="mode === 'chat'" class="workspace">
       <aside class="card history" aria-label="会话历史">

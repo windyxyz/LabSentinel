@@ -1,86 +1,60 @@
-// LS-053：网络与运维（日报调度保存 / 局域网令牌 / 自启开关）。
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { api } from '../src/api'
+import ReportsView from '../src/views/ReportsView.vue'
 import Settings from '../src/views/Settings.vue'
 
-function mockFetch(responses) {
-  const fn = vi.fn().mockImplementation((url, opts = {}) => {
-    const key = `${opts.method || 'GET'} ${url.split('?')[0]}`
-    const body = responses[key]
-    if (body === undefined) return Promise.resolve({ ok: false, status: 404, json: async () => ({}) })
-    return Promise.resolve({ ok: true, status: 200, json: async () => (typeof body === 'function' ? body() : body) })
-  })
-  vi.stubGlobal('fetch', fn)
-  return fn
-}
+enableAutoUnmount(afterEach)
+afterEach(() => {
+  vi.restoreAllMocks()
+  history.replaceState(null, '', '/')
+})
 
-const BASE = {
-  'GET /api/alerts/status': { channels: [] },
-  'GET /api/plugins': { plugins: [] },
-  'GET /api/cameras': [],
-  'GET /api/alert-deliveries': [],
-  'GET /api/alert-silences': [],
-  'GET /api/alert-template': { title: '', body: '' },
-  'GET /api/go2rtc/status': { enabled: false, running: false },
-  'GET /api/system/network': { lan: false, host: '127.0.0.1', port: 8000, trusted_hosts: '', admin_token_set: false },
-  'GET /api/system/autostart': { supported: true, enabled: false },
-  'GET /api/reports/schedule': {
-    daily_enabled: true, daily_time: '18:00', weekly_enabled: false,
-    weekly_day: 1, weekly_time: '18:00', last_daily_date: '',
-  },
-}
-
-afterEach(() => { vi.unstubAllGlobals() })
-
-describe('Settings 网络与运维（LS-053）', () => {
-  it('保存日报调度 PUT /api/reports/schedule', async () => {
-    const fn = mockFetch({ ...BASE, 'PUT /api/reports/schedule': { ok: true } })
-    const w = mount(Settings)
+describe('网络设置与报表推送分开', () => {
+  it('保存网络设置不会加载报表调度', async () => {
+    history.replaceState(null, '', '#/settings/network')
+    vi.spyOn(api, 'networkConfig').mockResolvedValue({ lan: false, port: 8000, trusted_hosts: '' })
+    vi.spyOn(api, 'autostartStatus').mockResolvedValue({ supported: true, enabled: false })
+    const schedule = vi.spyOn(api, 'reportSchedule').mockResolvedValue({})
+    const save = vi.spyOn(api, 'saveNetworkConfig').mockResolvedValue({ ok: true })
+    const view = mount(Settings, { global: { stubs: { DetectPanel: true } } })
     await flushPromises()
-    // 切到网络分区（sections 按钮按文字定位）
-    const nav = w.findAll('.settings-item').find((b) => b.text().includes('网络与运维'))
-    await nav.trigger('click')
+    const control = view.findAll('label').find(node => node.text().includes('监听局域网网卡'))
+    await control.get('input').setValue(true)
+    await view.findAll('button').find(node => node.text() === '保存网络配置').trigger('click')
     await flushPromises()
-    const btn = w.findAll('button').find((b) => b.text() === '保存调度')
-    await btn.trigger('click')
-    await flushPromises()
-    const put = fn.mock.calls.find((c) => c[1]?.method === 'PUT' && c[0].includes('/api/reports/schedule'))
-    expect(put).toBeTruthy()
-    expect(JSON.parse(put[1].body).daily_time).toBe('18:00')
+    expect(save).toHaveBeenCalledWith({ lan: true, port: 8000, trusted_hosts: '' })
+    expect(schedule).not.toHaveBeenCalled()
+    expect(view.text()).not.toContain('保存调度')
   })
 
-  it('生成强随机令牌并回显一次', async () => {
-    const fn = mockFetch({
-      ...BASE,
-      'PUT /api/system/network': { ok: true, token: 'a'.repeat(64) },
+  it('报表折叠区按需加载，保存调度并按同一入口发送测试', async () => {
+    for (const method of ['cameras', 'statsSummary', 'statsHourly', 'statsDaily', 'statsHotspots', 'statsQuality']) {
+      vi.spyOn(api, method).mockResolvedValue([])
+    }
+    const schedule = vi.spyOn(api, 'reportSchedule').mockResolvedValue({
+      daily_enabled: true, daily_time: '18:00', weekly_enabled: false,
+      weekly_day: 1, weekly_time: '18:00', last_daily_date: '',
     })
-    const w = mount(Settings)
+    const save = vi.spyOn(api, 'saveReportSchedule').mockResolvedValue({ ok: true })
+    const send = vi.spyOn(api, 'reportSendNow').mockResolvedValue({ sent: 1, channels: 1, errors: [] })
+    const view = mount(ReportsView)
     await flushPromises()
-    const nav = w.findAll('.settings-item').find((b) => b.text().includes('网络与运维'))
-    await nav.trigger('click')
+    expect(schedule).not.toHaveBeenCalled()
+    const details = view.get('details.report-schedule')
+    details.element.open = true
+    await details.trigger('toggle')
     await flushPromises()
-    const btn = w.findAll('button').find((b) => b.text() === '生成强随机令牌')
-    await btn.trigger('click')
+    expect(schedule).toHaveBeenCalledTimes(1)
+    await details.get('input[aria-label="日报时间"]').setValue('19:30')
+    await details.get('form').trigger('submit')
     await flushPromises()
-    const put = fn.mock.calls.find((c) => c[1]?.method === 'PUT' && c[0].includes('/api/system/network'))
-    expect(JSON.parse(put[1].body).generate_token).toBe(true)
-    expect(w.text()).toContain('a'.repeat(64))
-  })
-
-  it('局域网开关保存 lan=true', async () => {
-    const fn = mockFetch({ ...BASE, 'PUT /api/system/network': { ok: true } })
-    const w = mount(Settings)
+    expect(save).toHaveBeenCalledExactlyOnceWith({
+      daily_enabled: true, daily_time: '19:30', weekly_enabled: false, weekly_day: 1, weekly_time: '18:00',
+    })
+    await details.findAll('button').find(node => node.text() === '立即发送测试').trigger('click')
     await flushPromises()
-    const nav = w.findAll('.settings-item').find((b) => b.text().includes('网络与运维'))
-    await nav.trigger('click')
-    await flushPromises()
-    const cb = w.findAll('input[type="checkbox"]').find((c) => c.element.closest('label')?.textContent.includes('允许局域网访问'))
-    cb.element.checked = true
-    await cb.trigger('change')
-    const btn = w.findAll('button').find((b) => b.text() === '保存网络配置')
-    await btn.trigger('click')
-    await flushPromises()
-    const put = fn.mock.calls.find((c) => c[1]?.method === 'PUT' && c[0].includes('/api/system/network'))
-    expect(JSON.parse(put[1].body).lan).toBe(true)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(details.text()).toContain('已发送 1/1 个渠道')
   })
 })

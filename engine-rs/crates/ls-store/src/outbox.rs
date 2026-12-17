@@ -65,7 +65,9 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_delivery_idempotency
-         ON alert_deliveries(idempotency_key) WHERE idempotency_key IS NOT NULL;",
+         ON alert_deliveries(idempotency_key) WHERE idempotency_key IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_alert_deliveries_status_next
+         ON alert_deliveries(status, next_attempt_ts);",
     )
 }
 
@@ -125,29 +127,6 @@ pub(crate) fn recover_reviews(conn: &Connection) -> rusqlite::Result<usize> {
 }
 
 impl Store {
-    /// Highest approved alert still active. A closed episode can never drive an output.
-    pub fn actuator_level(&self, now: &str, pulse_start: &str) -> rusqlite::Result<u8> {
-        self.conn().query_row(
-            "WITH candidates AS (
-                SELECT e.id, e.camera_id, e.type, e.level, e.status, e.vlm_suppressed, e.resolved_ts
-                FROM violation_episodes ep JOIN events e ON e.episode_id=ep.id
-                WHERE ep.closed_ts IS NULL
-                UNION ALL
-                SELECT id, camera_id, type, level, status, vlm_suppressed, resolved_ts FROM events
-                WHERE episode_id IS NULL AND ts BETWEEN ?2 AND ?1
-             )
-             SELECT COALESCE(MAX(e.level), 0) FROM candidates e
-             WHERE e.level BETWEEN 1 AND 3 AND e.resolved_ts IS NULL AND e.type<>'alert_resolved'
-               AND COALESCE(e.vlm_suppressed,0)=0 AND e.status IN ('new','acked')
-               AND EXISTS (SELECT 1 FROM alert_outbox o WHERE o.event_id=e.id AND o.status IN ('pending','planned'))
-               AND NOT EXISTS (SELECT 1 FROM alert_silences s WHERE s.until_ts>?1 AND (
-                  s.scope IN ('global','all') OR (s.scope='camera' AND s.target=CAST(e.camera_id AS TEXT))
-                  OR (s.scope='type' AND s.target=e.type) OR (s.scope='level' AND s.target=CAST(e.level AS TEXT))))",
-            params![now, pulse_start],
-            |row| row.get(0),
-        )
-    }
-
     pub fn alert_on_cooldown(
         &self,
         event: &crate::Event,
@@ -259,83 +238,6 @@ impl Store {
 mod tests {
     use super::*;
     use crate::{EventEvidence, NewEvent};
-
-    #[test]
-    fn actuator_prioritizes_ready_alerts_and_resets_after_recovery() {
-        use crate::{EpisodeEvidence, NewEpisode};
-
-        let store = Store::open(":memory:").unwrap();
-        store.ensure_schema().unwrap();
-        let at = "2026-11-25T01:00:15";
-        let now = "2026-11-25T01:00:20";
-        let pulse_start = "2026-11-25T01:00:05";
-        let make_event = |camera_id, level, dispatch, episode_id, ts| {
-            store
-                .add_event_with_outbox(
-                    &NewEvent {
-                        camera_id,
-                        type_: "no_mask",
-                        level,
-                        track_id: 1,
-                        detail: "fixture",
-                        snapshot: None,
-                        ts,
-                    },
-                    EventEvidence {
-                        episode_id,
-                        ..Default::default()
-                    },
-                    None,
-                    Some(dispatch),
-                )
-                .unwrap()
-        };
-        let episode_id = store
-            .add_episode(&NewEpisode {
-                camera_id: 1,
-                rule_id: 1,
-                zone_id: None,
-                track_id: 1,
-                behavior: "no_mask",
-                evidence: EpisodeEvidence {
-                    first_ts: at,
-                    last_ts: at,
-                    duration_s: 1.0,
-                    hits: 1,
-                    peak_conf: 0.9,
-                    tier: "alert",
-                },
-            })
-            .unwrap();
-        let _warning = make_event(1, 2, AlertDispatchKind::Initial, Some(episode_id), at);
-        let awaiting = make_event(2, 3, AlertDispatchKind::AwaitReview, None, at);
-        let pulse = make_event(3, 3, AlertDispatchKind::Initial, None, at);
-        make_event(
-            4,
-            3,
-            AlertDispatchKind::Initial,
-            None,
-            "2026-11-25T00:00:00",
-        );
-        assert_eq!(store.actuator_level(now, pulse_start).unwrap(), 3);
-        store
-            .set_event_status(pulse, "false_positive", None, None)
-            .unwrap();
-        assert_eq!(store.actuator_level(now, pulse_start).unwrap(), 2);
-        store
-            .finish_event_vlm(awaiting, "{}", at, true, true)
-            .unwrap();
-        let silence = store
-            .add_silence("camera", Some("1"), None, "2026-11-25T01:00:30")
-            .unwrap();
-        assert_eq!(store.actuator_level(now, pulse_start).unwrap(), 0);
-        store.delete_silence(silence).unwrap();
-        assert_eq!(store.actuator_level(now, pulse_start).unwrap(), 2);
-        store
-            .close_episode(episode_id, now, "recovered", None)
-            .unwrap();
-        assert_eq!(store.actuator_level(now, pulse_start).unwrap(), 0);
-    }
 
     #[test]
     fn event_and_alert_intent_commit_together() {

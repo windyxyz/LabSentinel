@@ -1,83 +1,55 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Seek, Write};
+use std::io::{Error, ErrorKind, Read};
 use std::path::Path;
 
-use axum::body::Body;
 use axum::extract::{Query, State};
-use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Extension;
-use futures_util::StreamExt;
+use axum::http::StatusCode;
+use axum::response::Response;
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
-use tokio_util::io::ReaderStream;
 use zip::write::SimpleFileOptions;
 
 use super::{event_json, EventsQuery};
-use crate::access::BrowserAccess;
 use crate::state::Shared;
-use crate::util::{csv_escape, detail_err, rooted_file, server_err};
+use crate::util::{copy_sha256, csv_escape, detail_err, rooted_file, server_err};
 
 const MAX_EVENTS: i64 = 2_000;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const SIZE_ERROR: &str = "audit pack size limit";
-static EXPORT_SLOTS: Semaphore = Semaphore::const_new(2);
 
-pub(crate) async fn export(
-    State(st): State<Shared>,
-    Extension(browser): Extension<BrowserAccess>,
-    Query(query): Query<EventsQuery>,
-) -> Response {
-    let Ok(slot) = EXPORT_SLOTS.try_acquire() else {
-        return detail_err(StatusCode::TOO_MANY_REQUESTS, "审计包正在导出，请稍后再试");
-    };
-    let result = tokio::task::spawn_blocking(move || (build(&st, &browser, &query), slot)).await;
-    let (file, slot) = match result {
-        Ok((Ok(file), slot)) => (file, slot),
-        Ok((Err(error), _)) if error.to_string() == SIZE_ERROR => {
-            return detail_err(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "审计包超过 2000 条或 256 MiB，请缩小筛选范围",
-            );
-        }
-        _ => return server_err(),
-    };
-    let stream = ReaderStream::new(tokio::fs::File::from_std(file)).map(move |chunk| {
-        let _ = &slot;
-        chunk
-    });
-    (
-        [
-            (header::CONTENT_TYPE, "application/zip"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"labsentinel-audit.zip\"",
-            ),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        Body::from_stream(stream),
-    )
-        .into_response()
+pub(crate) async fn export(State(st): State<Shared>, Query(query): Query<EventsQuery>) -> Response {
+    let result = tokio::task::spawn_blocking(move || build(&st, &query)).await;
+    match result {
+        Ok(Ok(archive)) => archive
+            .into_download("labsentinel-audit.zip")
+            .unwrap_or_else(|error| crate::storage::archive_write_error(&error)),
+        Ok(Err(error)) if error.to_string() == SIZE_ERROR => detail_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "审计包超过 2000 条，请缩小筛选范围",
+        ),
+        Ok(Err(error)) => crate::storage::archive_write_error(error.as_ref()),
+        Err(_) => server_err(),
+    }
 }
 
 type BuildResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn build(st: &Shared, browser: &BrowserAccess, query: &EventsQuery) -> BuildResult<File> {
-    let store = ls_store::Store::open(&st.db_path)?;
+fn build(st: &Shared, query: &EventsQuery) -> BuildResult<crate::storage::StagedArchive> {
     let today = ls_core::time::local_today_iso();
-    let rows = store.events_query(&ls_store::EventsFilter {
-        limit: MAX_EVENTS + 1,
-        offset: 0,
-        ..query.filter(browser, &today)
+    let rows = st.pool.with_read(|store| {
+        store.events_query(&ls_store::EventsFilter {
+            limit: MAX_EVENTS + 1,
+            offset: 0,
+            ..query.filter(&today)
+        })
     })?;
     if rows.len() > MAX_EVENTS as usize {
         return Err(limit());
     }
     let mut archive = Archive {
-        zip: zip::ZipWriter::new(tempfile::tempfile()?),
-        remaining: MAX_BYTES,
+        zip: zip::ZipWriter::new(std::io::BufWriter::new(crate::storage::StagedArchive::new(
+            st, MAX_BYTES,
+        )?)),
         manifest: String::new(),
     };
     let root = Path::new(&st.data_dir);
@@ -86,6 +58,14 @@ fn build(st: &Shared, browser: &BrowserAccess, query: &EventsQuery) -> BuildResu
     let mut csv = String::from("\u{feff}id,time,camera,type,level,status,detail\r\n");
     let mut html = String::from("<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>LabSentinel 审计包</title><h1>事件审计</h1><p><a href=\"events.csv\">CSV</a> · <a href=\"events.json\">JSON</a> · <a href=\"manifest.sha256\">SHA-256</a></p><table><thead><tr><th>事件</th><th>时间</th><th>机位</th><th>类型</th><th>内容</th><th>证据</th></tr></thead><tbody>");
     for event in rows {
+        // Keep neither the database lease nor unbounded batches of provenance
+        // snapshots while copying and hashing large evidence files.
+        let (recording, provenance) = st.pool.with_read(|store| {
+            Ok((
+                store.event_recording(event.id)?,
+                store.event_provenance(event.id)?,
+            ))
+        })?;
         // 只归档本应用留存的媒介。文件夹的用户原始文件留在原处。
         let mut media = json!({});
         let mut links = String::new();
@@ -141,9 +121,9 @@ fn build(st: &Shared, browser: &BrowserAccess, query: &EventsQuery) -> BuildResu
         }
         let mut entry = event_json(&event);
         entry["media"] = media;
-        entry["recording"] = json!(store.event_recording(event.id)?);
+        entry["recording"] = json!(recording);
         entry["provenance_hash"] = json!(null);
-        if let Some((recorded, settings)) = store.event_provenance(event.id)? {
+        if let Some((recorded, settings)) = provenance {
             let sha = crate::util::sha256_hex(settings.as_bytes());
             let name = format!("provenance/{sha}.json");
             if archived_settings.insert(sha.clone()) {
@@ -193,38 +173,25 @@ fn build(st: &Shared, browser: &BrowserAccess, query: &EventsQuery) -> BuildResu
     )?;
     let manifest = std::mem::take(&mut archive.manifest);
     archive.add("manifest.sha256", manifest.as_bytes())?;
-    let mut file = archive.zip.finish()?;
-    file.rewind()?;
-    Ok(file)
+    Ok(archive
+        .zip
+        .finish()?
+        .into_inner()
+        .map_err(|error| error.into_error())?)
 }
 
 struct Archive {
-    zip: zip::ZipWriter<File>,
-    remaining: u64,
+    zip: zip::ZipWriter<std::io::BufWriter<crate::storage::StagedArchive>>,
     manifest: String,
 }
 
 impl Archive {
-    fn add(&mut self, name: &str, mut reader: impl Read) -> BuildResult<String> {
+    fn add(&mut self, name: &str, reader: impl Read) -> BuildResult<String> {
         self.zip.start_file(
             name,
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
         )?;
-        let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let length = reader.read(&mut buffer)?;
-            if length == 0 {
-                break;
-            }
-            self.remaining = self
-                .remaining
-                .checked_sub(length as u64)
-                .ok_or_else(limit)?;
-            hasher.update(&buffer[..length]);
-            self.zip.write_all(&buffer[..length])?;
-        }
-        let hash = format!("{:x}", hasher.finalize());
+        let hash = copy_sha256(reader, &mut self.zip)?;
         use std::fmt::Write as _;
         let _ = writeln!(self.manifest, "{hash}  {name}");
         Ok(hash)

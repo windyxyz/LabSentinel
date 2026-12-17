@@ -120,10 +120,10 @@ onBeforeUnmount(() => { live = false; request += 1; clearPreview() })
 </template>
 
 <style scoped>
-.suppression-review { border-top: 1px solid var(--border); padding-block: 10px; }
+.suppression-review { border-top: 1px solid var(--divider); padding-block: 10px; }
 summary { cursor: pointer; font-weight: 600; }
 .review-controls { margin-block: 8px; }
 ul { padding: 0; list-style: none; }
-li { border-bottom: 1px solid var(--border); padding-block: 8px; }
+li { border-bottom: 1px solid var(--divider); padding-block: 8px; }
 img { display: block; margin-top: 8px; max-width: min(100%, 480px); border-radius: var(--overlay-radius); }
 </style>

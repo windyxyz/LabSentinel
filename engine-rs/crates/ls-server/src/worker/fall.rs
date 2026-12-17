@@ -87,6 +87,13 @@ impl Transition {
     }
 }
 
+pub(super) struct PoseOutcome {
+    pub events: Vec<Candidate>,
+    pub gpu_pause: Option<String>,
+    pub failed: bool,
+    pub executed: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Falls {
     model: Option<PoseModel>,
@@ -101,7 +108,13 @@ impl Falls {
         pipe: &CameraPipeline,
         sample: &EpisodeFrame<'_>,
         gpu: bool,
-    ) -> Vec<Candidate> {
+    ) -> PoseOutcome {
+        let empty = PoseOutcome {
+            events: Vec::new(),
+            gpu_pause: None,
+            failed: false,
+            executed: false,
+        };
         let active: Vec<_> = policy
             .rules
             .iter()
@@ -115,10 +128,10 @@ impl Falls {
         });
         if active.is_empty() {
             self.model = None;
-            return Vec::new();
+            return empty;
         }
         if sample.time < self.next_sample || pipe.last_tracks().is_empty() {
-            return Vec::new();
+            return empty;
         }
         self.next_sample = sample.time + SAMPLE_INTERVAL;
         if self.model.is_none() {
@@ -130,7 +143,14 @@ impl Falls {
                 Err(error) => {
                     self.next_sample = sample.time + Duration::from_secs(30);
                     crate::logger::error(&format!("[pose] cam-{} {error}", sample.camera_id));
-                    return Vec::new();
+                    return PoseOutcome {
+                        events: Vec::new(),
+                        gpu_pause: (gpu
+                            && !crate::compute::is_model_format_or_contract_error(&error))
+                        .then(|| format!("姿态模型 GPU 加载失败（未自动切换 CPU）：{error}")),
+                        failed: true,
+                        executed: false,
+                    };
                 }
             }
         }
@@ -146,7 +166,13 @@ impl Falls {
                 Err(error) => {
                     self.next_sample = sample.time + Duration::from_secs(5);
                     crate::logger::error(&format!("[pose] cam-{} {error}", sample.camera_id));
-                    return Vec::new();
+                    return PoseOutcome {
+                        events: Vec::new(),
+                        gpu_pause: gpu
+                            .then(|| format!("姿态模型 GPU 推理失败（未自动切换 CPU）：{error}")),
+                        failed: true,
+                        executed: false,
+                    };
                 }
             };
         let mut events = Vec::new();
@@ -201,7 +227,12 @@ impl Falls {
                 }
             }
         }
-        events
+        PoseOutcome {
+            events,
+            gpu_pause: None,
+            failed: false,
+            executed: true,
+        }
     }
 }
 

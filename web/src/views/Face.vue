@@ -8,7 +8,6 @@ const LOCAL_PROFILE = 'local-sface'
 const NEW_PROFILE = { name: '', url: '', api_key: '', threshold: 0.75, timeout_s: 5, enabled: true }
 const config = ref(null)
 const people = ref([])
-const legacyPeople = ref([])
 const loading = ref(true)
 const busy = ref(false)
 const error = ref('')
@@ -41,13 +40,6 @@ function setConfig(value) {
 async function loadPeople() {
   const result = await api.faceLibrary()
   people.value = Array.isArray(result) ? result : []
-  legacyPeople.value = []
-  if (selectedApi.value?.id.startsWith('legacy-') && activeMode.value === 'api') {
-    try {
-      const old = await api.facePersons()
-      legacyPeople.value = Array.isArray(old) ? old.filter(person => person && !person.id) : []
-    } catch { /* 继续展示本机登记与撤回状态 */ }
-  }
 }
 
 async function load() {
@@ -229,12 +221,11 @@ function recognizePhoto() {
   })
 }
 
-function removePerson(person, legacy = false) {
+function removePerson(person) {
   if (!person.removing && !confirm(`撤回「${person.subject}」的录入并删除人脸模板？`)) return
   return run(async () => {
     try {
-      if (legacy) await api.faceDeletePerson(person.subject)
-      else await api.removeFacePerson(person.id)
+      await api.removeFacePerson(person.id)
       notice.value = '登记已撤回'
     } finally { await loadPeople() }
   })
@@ -395,8 +386,8 @@ onBeforeUnmount(() => {
           <button v-if="people.length" type="button" class="ghost" :disabled="busy" @click="clearLibrary">撤回全部登记</button>
         </div>
         <p v-if="config.pending_remote_cleanup" class="muted">{{ config.pending_remote_cleanup }} 项旧远程样本待清理，服务会重试。</p>
-        <p v-if="!people.length && !legacyPeople.length" class="muted">暂无人员登记。</p>
-        <div v-if="people.length || legacyPeople.length" class="people-table">
+        <p v-if="!people.length" class="muted">暂无人员登记。</p>
+        <div v-if="people.length" class="people-table">
           <table>
             <thead><tr><th>人员</th><th>模型</th><th>样本</th><th>登记日期</th><th>到期日期</th><th>操作</th></tr></thead>
             <tbody>
@@ -406,11 +397,6 @@ onBeforeUnmount(() => {
                 <td><button type="button" class="ghost" :disabled="busy" @click="removePerson(person)">
                   {{ person.removing ? '重试远程删除' : '撤回并删除' }}
                 </button></td>
-              </tr>
-              <tr v-for="person in legacyPeople" :key="person.subject">
-                <td>{{ person.subject }}</td><td>旧版 CompreFace</td><td>—</td>
-                <td>{{ person.consent_ts?.slice(0, 10) || '—' }}</td><td>需重新录入</td>
-                <td><button type="button" class="ghost" :disabled="busy" @click="removePerson(person, true)">删除</button></td>
               </tr>
             </tbody>
           </table>

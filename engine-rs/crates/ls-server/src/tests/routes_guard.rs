@@ -7,52 +7,32 @@ use serde_json::json;
 use tower::ServiceExt;
 
 #[tokio::test]
-async fn actuator_config_requires_admin_and_rejects_public_endpoints() {
+async fn retired_actuator_returns_not_found() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("actuator.db");
     let db = path.to_str().unwrap();
     ls_store::Store::open(db).unwrap().ensure_schema().unwrap();
     let app = build_router(test_state_cfg_dir(
         db,
-        "admin-test",
-        true,
+        "",
+        false,
         temp.path().to_str().unwrap(),
     ));
     let endpoint = "/api/alerts/actuator";
-    let headers = [("x-admin-token", "admin-test")];
-    let valid =
-        json!({"target": {"type": "http", "url": "http://192.168.1.9/signal"}, "minimum_level": 2});
     assert_eq!(
         req(&app, "GET", endpoint, None).await.status(),
-        StatusCode::UNAUTHORIZED
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
-        req(&app, "PUT", endpoint, Some(valid.clone()))
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    let bad = json!({"target": {"type": "http", "url": "http://8.8.8.8/"}});
-    assert_eq!(
-        req_hdr(&app, "PUT", endpoint, Some(bad), &headers)
-            .await
-            .status(),
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
-    assert_eq!(
-        req_hdr(&app, "PUT", endpoint, Some(valid.clone()), &headers)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    let response = req_hdr(&app, "GET", endpoint, None, &headers).await;
-    let bytes = http_body_util::BodyExt::collect(response.into_body())
+        req(
+            &app,
+            "PUT",
+            endpoint,
+            Some(json!({"target": {"type": "http", "url": "http://192.168.1.9/signal"}}))
+        )
         .await
-        .unwrap()
-        .to_bytes();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["config"],
-        valid
+        .status(),
+        StatusCode::NOT_FOUND
     );
 }
 
@@ -66,40 +46,60 @@ async fn audit_pack_exports_filtered_evidence_and_verifiable_manifest() {
     let db = path.to_str().unwrap();
     let store = ls_store::Store::open(db).unwrap();
     store.ensure_schema().unwrap();
-    let add = |camera_id, detail, snapshot| {
+    let add = |camera_id, detail, snapshot, provenance| {
         store
-            .add_event(&ls_store::NewEvent {
-                camera_id,
-                type_: "no_mask",
-                level: 2,
-                track_id: 1,
-                detail,
-                snapshot,
-                ts: "2026-11-25T12:00:00",
-            })
+            .add_event_with_provenance(
+                &ls_store::NewEvent {
+                    camera_id,
+                    type_: "no_mask",
+                    level: 2,
+                    track_id: 1,
+                    detail,
+                    snapshot,
+                    ts: "2026-11-25T12:00:00",
+                },
+                ls_store::EventEvidence::default(),
+                provenance,
+            )
             .unwrap()
     };
     let cid = store.conn_add_camera("Local", "fixture", "rtsp").unwrap();
     let other = store.conn_add_camera("Other", "fixture", "rtsp").unwrap();
     std::fs::write(root.join("photo.jpg"), b"\xff\xd8\xffsafe-fixture").unwrap();
     std::fs::write(temp.path().join("outside.mp4"), b"not-in-export").unwrap();
-    let first = add(cid, "=HYPERLINK(\"<script>\")", Some("photo.jpg"));
-    let second = add(other, "out of filter", None);
+    let settings = r#"{"model":"fixture"}"#;
+    let provenance = crate::util::sha256_hex(settings.as_bytes());
+    let first = add(
+        cid,
+        "=HYPERLINK(\"<script>\")",
+        Some("photo.jpg"),
+        Some((provenance.as_str(), settings)),
+    );
+    let second = add(other, "out of filter", None, None);
+    assert!(store.start_event_recording(first).unwrap());
+    store
+        .event_recording_failed(first, "fixture_no_video")
+        .unwrap();
     store.set_event_video(first, "../outside.mp4").unwrap();
-    let app = build_router(test_state_cfg_dir(db, "", false, root.to_str().unwrap()));
-    let response = req(
-        &app,
-        "GET",
-        &format!("/api/export/audit-pack.zip?camera_id={cid}"),
-        None,
-    )
-    .await;
+    let st = test_state_cfg_dir(db, "", false, root.to_str().unwrap());
+    let app = build_router(st.clone());
+    let url = format!("/api/export/audit-pack.zip?camera_id={cid}");
+    let full = HeldReadPool::fill(&st);
+    let busy = req(&app, "GET", &url, None).await;
+    println!("audit status with four leased readers: {}", busy.status());
+    drop(full);
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()["retry-after"], "1");
+    let response = req(&app, "GET", &url, None).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "application/zip");
+    // A staged download retains disk space, not the database reader.
+    let readers_while_downloading = HeldReadPool::fill(&st);
     let bytes = http_body_util::BodyExt::collect(response.into_body())
         .await
         .unwrap()
         .to_bytes();
+    drop(readers_while_downloading);
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     fn entry(zip: &mut zip::ZipArchive<Cursor<axum::body::Bytes>>, name: &str) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -109,6 +109,15 @@ async fn audit_pack_exports_filtered_evidence_and_verifiable_manifest() {
     let index: serde_json::Value = serde_json::from_slice(&entry(&mut zip, "events.json")).unwrap();
     assert_eq!(index["events"].as_array().unwrap().len(), 1);
     assert_eq!(index["events"][0]["id"], first);
+    assert_eq!(
+        index["events"][0]["recording"]["reason"],
+        "fixture_no_video"
+    );
+    assert_eq!(index["events"][0]["provenance"]["integrity"], "verified");
+    assert_eq!(
+        entry(&mut zip, &format!("provenance/{provenance}.json")),
+        settings.as_bytes()
+    );
     assert_eq!(index["events"][0]["media"]["video"]["state"], "unavailable");
     assert!(!zip
         .file_names()
@@ -481,6 +490,70 @@ async fn mcp_is_disabled_by_default_and_uses_only_its_own_bearer_credentials() {
 }
 
 #[tokio::test]
+async fn event_thumbnail_remains_available_without_cache_space() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("thumb.db");
+    seed_schema(&db);
+    let db = db.to_str().unwrap();
+    let store = ls_store::Store::open(db).unwrap();
+    let camera = store
+        .conn_add_camera("camera", "fixture.mp4", "file")
+        .unwrap();
+    let snapshot =
+        ls_jobs::media::encode_jpeg(&image::DynamicImage::new_rgb8(640, 360), 82).unwrap();
+    std::fs::create_dir(temp.path().join("snapshots")).unwrap();
+    std::fs::write(temp.path().join("snapshots/event.jpg"), &snapshot).unwrap();
+    let id = store
+        .add_event(&ls_store::NewEvent {
+            camera_id: camera,
+            type_: "no_mask",
+            level: 2,
+            track_id: 1,
+            detail: "fixture",
+            snapshot: Some("snapshots/event.jpg"),
+            ts: "2026-12-05T12:00:00",
+        })
+        .unwrap();
+    store.setting_set("storage.max_total_mb", "256").unwrap();
+    // Simulate a tight quota without writing allocated blocks to the host's disk.
+    let filler = temp.path().join("existing.bin");
+    std::fs::File::create(&filler)
+        .unwrap()
+        .set_len(192 * 1024 * 1024)
+        .unwrap();
+    let uri = format!("/api/events/{id}/thumb");
+    let query = |app: Router, uri: String| async move {
+        let response = req(&app, "GET", &uri, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "image/jpeg");
+        http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes()
+    };
+    let cache = temp.path().join(format!("thumbs/ev_{id}.jpg"));
+    let app = build_router(test_state_cfg_dir(
+        db,
+        "",
+        false,
+        temp.path().to_str().unwrap(),
+    ));
+    let limited = query(app.clone(), uri.clone()).await;
+    let image = ls_jobs::media::decode_image(&limited).unwrap();
+    assert_eq!((image.width(), image.height()), (320, 180));
+    assert!(!cache.exists());
+    store.setting_set("storage.max_total_mb", "512").unwrap();
+    let persisted = query(app, uri).await;
+    assert_eq!(std::fs::read(&cache).unwrap(), persisted.as_ref());
+    assert_eq!(limited, persisted);
+    assert_eq!(
+        std::fs::read(temp.path().join("snapshots/event.jpg")).unwrap(),
+        snapshot
+    );
+    println!("thumbnail HTTP 200 in both cases; no cache at 256 MiB, cached at 512 MiB");
+}
+
+#[tokio::test]
 async fn event_video_supports_bounded_range_playback() {
     use axum::{body::Body, http::Request};
 
@@ -671,36 +744,28 @@ async fn analysis_source_settings_persist_without_exposing_stream_credentials() 
             &app,
             "PUT",
             &endpoint,
-            Some(json!({"mode":"substream","source":substream,"capture_backend":"retina"})),
+            Some(json!({"mode":"substream","source":substream,"capture_backend":"ffmpeg"})),
         )
         .await,
     )
     .await;
     assert_eq!(saved["analysis_mode"], "substream");
-    assert_eq!(saved["capture_preference"], "retina");
-    assert!(store.camera_uses_retina(cid).unwrap());
+    assert_eq!(saved["capture_preference"], "ffmpeg");
     assert_eq!(
         store.camera(cid).unwrap().unwrap().analysis_source,
         substream
     );
     let visible = body_json(req(&app, "GET", "/api/cameras", None).await).await;
     assert_eq!(visible[0]["analysis_mode"], "substream");
-    assert_eq!(visible[0]["capture_preference"], "retina");
-    assert!(visible[0]["capture_backend"].is_null());
+    assert_eq!(visible[0]["capture_preference"], "ffmpeg");
     assert!(!visible.to_string().contains("fixture-secret"));
     let relay = body_json(req(&app, "PUT", &endpoint, Some(json!({"mode":"relay"}))).await).await;
     assert_eq!(relay["analysis_mode"], "relay");
-    assert_eq!(relay["capture_preference"], "retina");
+    assert_eq!(relay["capture_preference"], "ffmpeg");
     let camera = store.camera(cid).unwrap().unwrap();
     assert!(camera.analysis_shared);
     assert!(camera.analysis_source.is_empty());
-    let invalid = req(
-        &app,
-        "PUT",
-        &endpoint,
-        Some(json!({"mode":"main","capture_backend":"unknown"})),
-    )
-    .await;
+    let invalid = req(&app, "PUT", &endpoint, Some(json!({"mode":"invalid_mode"}))).await;
     assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(store.camera(cid).unwrap().unwrap().analysis_shared);
     let restored = body_json(
@@ -714,7 +779,6 @@ async fn analysis_source_settings_persist_without_exposing_stream_credentials() 
     )
     .await;
     assert_eq!(restored["capture_preference"], "ffmpeg");
-    assert!(!store.camera_uses_retina(cid).unwrap());
 }
 
 #[tokio::test]
@@ -831,74 +895,18 @@ async fn dataset_export_contains_only_verified_samples_with_normalized_labels() 
 }
 
 #[tokio::test]
-async fn share_links_enforce_read_only_expiry_and_revocation() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("share.db");
-    let store = ls_store::Store::open(db.to_str().unwrap()).unwrap();
-    store.ensure_schema().unwrap();
-    let token = "unit-test-share-token";
-    let hash = crate::util::sha256_hex(token.as_bytes());
-    let id = store
-        .add_share_link(
-            "test",
-            &hash,
-            24,
-            "2026-01-01T00:00:00",
-            "9999-01-01T00:00:00",
-        )
-        .unwrap();
-    store.add_device("test", "share", &hash).unwrap();
-    let app = build_router(test_state_cfg(db.to_str().unwrap(), "test-admin", true));
-    let request = |method: &str, uri: &str| {
-        axum::http::Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("host", "127.0.0.1")
-            .header("x-admin-token", token)
-            .body(axum::body::Body::empty())
-            .unwrap()
-    };
-    assert_eq!(
-        app.clone()
-            .oneshot(request("GET", "/api/cameras"))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(request("POST", "/api/events/1/status"))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(request("GET", "/api/diagnostics/bundle.zip"))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    store.revoke_share_link(id).unwrap();
-    assert_eq!(
-        app.oneshot(request("GET", "/api/cameras"))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-}
-
-#[tokio::test]
-async fn detections_socket_enforces_host_and_read_token_and_delivers_frames() {
+async fn detections_socket_enforces_host_and_remote_guard_and_delivers_frames() {
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("detections.db");
-    let st = test_state_cfg(db.to_str().unwrap(), "test-admin", true);
+    seed_schema(&db);
+    let st = test_state_cfg_dir(
+        db.to_str().unwrap(),
+        "",
+        false,
+        dir.path().to_str().unwrap(),
+    );
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -909,10 +917,11 @@ async fn detections_socket_enforces_host_and_read_token_and_delivers_frames() {
     invalid
         .headers_mut()
         .insert("host", "invalid.example".parse().unwrap());
-    for (request, status) in [
-        (invalid, 400),
-        (url.clone().into_client_request().unwrap(), 401),
-    ] {
+    let mut unauth_remote = url.clone().into_client_request().unwrap();
+    unauth_remote
+        .headers_mut()
+        .insert("x-forwarded-for", "203.0.113.5".parse().unwrap());
+    for (request, status) in [(invalid, 400), (unauth_remote, 403)] {
         match tokio_tungstenite::connect_async(request).await {
             Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
                 assert_eq!(response.status().as_u16(), status)
@@ -920,11 +929,7 @@ async fn detections_socket_enforces_host_and_read_token_and_delivers_frames() {
             other => panic!("expected HTTP rejection, got {other:?}"),
         }
     }
-    let mut authorized = url.into_client_request().unwrap();
-    authorized.headers_mut().insert(
-        "sec-websocket-protocol",
-        "labsentinel, bearer.test-admin".parse().unwrap(),
-    );
+    let authorized = url.into_client_request().unwrap();
     let (mut socket, _) = tokio_tungstenite::connect_async(authorized).await.unwrap();
     assert!(st.detections.subscribed(99).is_none());
     let other = st.detections.subscribe(99);
@@ -1004,8 +1009,11 @@ async fn detection_runtime_migrates_old_preferences_and_rejects_partial_writes()
         .await
         .unwrap();
     let prefs: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(prefs["runtime"]["backend"], "cpu");
-    assert_eq!(prefs["runtime"]["ep"], "cpu");
+    assert!(matches!(
+        prefs["runtime"]["backend"].as_str(),
+        Some("dml" | "auto_vulkan" | "vulkan")
+    ));
+    assert_eq!(prefs["runtime"]["ep"], "dml");
     assert_eq!(prefs["runtime"]["camera_devices"], json!([]));
 
     for invalid in [
@@ -1025,7 +1033,10 @@ async fn detection_runtime_migrates_old_preferences_and_rejects_partial_writes()
         )
         .await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(crate::detect::runtime_backend(&store), "cpu");
+        assert!(matches!(
+            crate::detect::runtime_backend(&store).as_str(),
+            "dml" | "auto_vulkan" | "vulkan"
+        ));
     }
     if prefs["runtime"]["vulkan_available"] == false {
         let response = req(
@@ -1038,11 +1049,18 @@ async fn detection_runtime_migrates_old_preferences_and_rejects_partial_writes()
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    // LS-109: requesting bare `"cpu"` as default backend must be rejected (422)
+    let cpu_rejected = req(
+        &app,
+        "PUT",
+        "/api/detect/config",
+        Some(json!({"runtime": {"ep": "cpu"}})),
+    )
+    .await;
+    assert_eq!(cpu_rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
     store.setting_set("runtime.backend", "auto_vulkan").unwrap();
-    for runtime in [
-        json!({"backend": "dml", "gpu_id": "vulkan:1"}),
-        json!({"ep": "cpu"}),
-    ] {
+    for runtime in [json!({"backend": "dml", "gpu_id": "vulkan:1"})] {
         let response = req(
             &app,
             "PUT",
@@ -1052,10 +1070,10 @@ async fn detection_runtime_migrates_old_preferences_and_rejects_partial_writes()
         .await;
         assert_eq!(response.status(), StatusCode::OK);
     }
-    assert_eq!(crate::detect::runtime_backend(&store), "cpu");
+    assert_eq!(crate::detect::runtime_backend(&store), "dml");
     assert_eq!(
         store.setting_get("runtime.ep").unwrap().as_deref(),
-        Some("cpu")
+        Some("dml")
     );
     assert_eq!(
         crate::detect::runtime_vulkan_adapter(&store),
@@ -1123,6 +1141,18 @@ async fn events_socket_replays_committed_ids_in_order_after_reconnect() {
     );
     let app = build_router(st.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let full = HeldReadPool::fill(&st);
+    let first_attempt = tokio_tungstenite::connect_async(url.as_str()).await;
+    println!(
+        "WS replay with four leased readers upgraded: {}",
+        first_attempt.is_ok()
+    );
+    drop(full);
+    let Err(tokio_tungstenite::tungstenite::Error::Http(busy)) = first_attempt else {
+        panic!("saturated replay must return a retryable HTTP failure before upgrading");
+    };
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()["retry-after"], "1");
     let (mut socket, _) = tokio_tungstenite::connect_async(url.as_str())
         .await
         .unwrap();
@@ -1141,11 +1171,29 @@ async fn events_socket_replays_committed_ids_in_order_after_reconnect() {
     assert_eq!(initial["stream_history_reset"], false);
     assert_eq!(next(&mut socket).await["id"], second);
     assert_eq!(next(&mut socket).await["id"], third);
+    let full = HeldReadPool::fill(&st);
     let fourth = add(1);
     let fifth = add(2);
     st.events_tx.send(json!({"id": fifth}).to_string()).unwrap();
-    assert_eq!(next(&mut socket).await["id"], fourth);
-    assert_eq!(next(&mut socket).await["id"], fifth);
+    let message = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(full);
+    let tokio_tungstenite::tungstenite::Message::Close(Some(frame)) = message else {
+        panic!("saturated replay page must not deliver events from an out-of-pool connection");
+    };
+    println!(
+        "WS close while replaying with four leases: {}",
+        u16::from(frame.code)
+    );
+    assert_eq!(u16::from(frame.code), 1013);
+    let resumed_url = format!("{}?since={third}", url.split_once('?').unwrap().0);
+    let (mut resumed, _) = tokio_tungstenite::connect_async(resumed_url).await.unwrap();
+    assert_eq!(next(&mut resumed).await["stream_cursor"], third);
+    assert_eq!(next(&mut resumed).await["id"], fourth);
+    assert_eq!(next(&mut resumed).await["id"], fifth);
     store
         .conn()
         .execute("DELETE FROM events WHERE id=?", [since])
@@ -1156,65 +1204,6 @@ async fn events_socket_replays_committed_ids_in_order_after_reconnect() {
     assert_eq!(expired["stream_history_reset"], true);
     assert_eq!(next(&mut reconnect).await["id"], second);
     assert_eq!(next(&mut reconnect).await["id"], third);
-    server.abort();
-}
-
-#[tokio::test]
-async fn revoking_a_share_ends_an_open_events_socket() {
-    use futures_util::StreamExt;
-    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
-
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("share-ws.db");
-    let st = test_state_cfg(db.to_str().unwrap(), "test-admin", true);
-    let store = ls_store::Store::open(&st.db_path).unwrap();
-    store.ensure_schema().unwrap();
-    let token = "revocable-share";
-    let hash = crate::util::sha256_hex(token.as_bytes());
-    let id = store
-        .add_share_link(
-            "wall",
-            &hash,
-            24,
-            "2026-01-01T00:00:00",
-            "2099-01-01T00:00:00",
-        )
-        .unwrap();
-    store.add_device("wall", "share", &hash).unwrap();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let mut request = format!("ws://{}/ws/events", listener.local_addr().unwrap())
-        .into_client_request()
-        .unwrap();
-    request.headers_mut().insert(
-        "sec-websocket-protocol",
-        "labsentinel, bearer.revocable-share".parse().unwrap(),
-    );
-    let app = build_router(st.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while st.events_tx.receiver_count() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    st.events_tx.send("before revocation".into()).unwrap();
-    let normal = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
-        .await
-        .unwrap();
-    assert!(matches!(normal, Some(Ok(Message::Text(_)))));
-
-    store.revoke_share_link(id).unwrap();
-    let closed = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
-        .await
-        .unwrap();
-    assert!(matches!(
-        closed,
-        None | Some(Ok(Message::Close(_))) | Some(Err(_))
-    ));
     server.abort();
 }
 
@@ -1249,7 +1238,7 @@ async fn live_and_system_contract() {
         .await
         .unwrap();
     let j = body_json(r2).await;
-    assert_eq!(j["version"], "0.2.0");
+    assert_eq!(j["version"], "1.0.0");
     assert_eq!(j["schema_version"], ls_store::SCHEMA_VERSION_LATEST);
 }
 
@@ -1260,9 +1249,11 @@ async fn maintenance_and_backup_routes() {
     let db = dir.path().join("t.db");
     seed_schema(&db);
     let app = build_router(test_state(db.to_str().unwrap()));
+    for retired in ["/api/maintenance/status", "/api/maintenance/preview"] {
+        let r = req(&app, "GET", retired, None).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{retired}");
+    }
     for (uri, method) in [
-        ("/api/maintenance/status", "GET"),
-        ("/api/maintenance/preview", "GET"),
         ("/api/backups/status", "GET"),
         ("/api/escalation/status", "GET"),
     ] {
@@ -1377,49 +1368,29 @@ async fn batch3_import_evidence_and_status() {
     // ZIP 魔数（本地文件头）
     assert_eq!(&b[0..4], &0x0403_4b50u32.to_le_bytes());
     assert!(b.len() > 100);
-    // export/evidence.zip（范围内有存证）
-    let r = req(&app, "GET", "/api/export/evidence.zip?days=30", None).await;
-    assert_eq!(r.status(), StatusCode::OK, "export zip");
-    // plugins：未知 pid → 404（rust 无插件管理器，真实结果）
+    // 审计包导出替代旧 export/evidence.zip
+    let r = req(&app, "GET", "/api/export/audit-pack.zip?days=30", None).await;
+    assert_eq!(r.status(), StatusCode::OK, "export audit-pack.zip");
+    assert_eq!(
+        req(&app, "GET", "/api/export/evidence.zip?days=30", None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    // plugins：已退役 → 404
     let r = req(&app, "GET", "/api/plugins/p1/logs", None).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    // 人员名单要求管理权限，默认关闭时管理员仍收到配置提示。
-    let r = req(&app, "GET", "/api/face/persons", None).await;
-    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-    let r = req_hdr(
-        &app,
-        "GET",
-        "/api/face/persons",
-        None,
-        &[("x-admin-token", "adm")],
-    )
-    .await;
-    assert_eq!(r.status(), StatusCode::FORBIDDEN);
-    let r = req(&app, "GET", "/api/face/status", None).await;
-    assert_eq!(body_json(r).await["enabled"], false);
-    // media/sign：HMAC 签名返回 exp+sig
-    let r = req(
-        &app,
-        "GET",
-        "/api/media/sign?path=/api/events/1/snapshot",
-        None,
-    )
-    .await;
+    // 人员库使用统一 /api/face/config 与 /api/face/library，旧 /api/face/persons 404
+    assert_eq!(
+        req(&app, "GET", "/api/face/persons", None).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let r = req(&app, "GET", "/api/face/config", None).await;
     assert_eq!(r.status(), StatusCode::OK);
-    let j = body_json(r).await;
-    assert!(j["sig"].as_str().unwrap().starts_with("sha256="));
-    // 非法 path → 400
-    let r = req(&app, "GET", "/api/media/sign?path=https://evil", None).await;
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    // alert-test：无渠道配置 → sent=0 且 200（写守卫与 Python admin_guard 一致）
-    let r = req_hdr(
-        &app,
-        "POST",
-        "/api/alert-test",
-        None,
-        &[("x-admin-token", "adm")],
-    )
-    .await;
+    let r = req(&app, "GET", "/api/face/library", None).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    // alert-test：无渠道配置 → sent=0 且 200
+    let r = req(&app, "POST", "/api/alert-test", None).await;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(body_json(r).await["sent"], 0);
 }
@@ -1427,7 +1398,15 @@ async fn batch3_import_evidence_and_status() {
 #[tokio::test]
 
 async fn csrf_and_host_guard() {
-    let app = build_router(test_state("D:/tmp/no-such.db"));
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("csrf.db");
+    seed_schema(&db);
+    let app = build_router(test_state_cfg_dir(
+        db.to_str().unwrap(),
+        "",
+        false,
+        dir.path().to_str().unwrap(),
+    ));
     let r = app
         .clone()
         .oneshot(
@@ -1683,11 +1662,12 @@ async fn episode_explanation_and_suppression_samples_follow_evidence() {
         },
     ).unwrap();
     store
-        .set_ai_review(
+        .finish_event_vlm(
             eid,
-            r#"{"verdict":"likely_false","confidence":0.88,"reason":"fixture"}"#,
+            r#"{"verdict":"likely_false","confidence":0.88,"reason":"fixture","model":"local-vision"}"#,
             at,
-            "local-vision",
+            false,
+            false,
         )
         .unwrap();
     let state =
@@ -1738,10 +1718,6 @@ async fn episode_explanation_and_suppression_samples_follow_evidence() {
     assert!(audit.has_snapshot);
     assert_eq!(audit.hits, 2);
     let snapshot = format!("/api/review/suppressions/{}/snapshot", audit.id);
-    assert_eq!(
-        req(&app, "GET", &snapshot, None).await.status(),
-        StatusCode::UNAUTHORIZED
-    );
     let response = req_hdr(&app, "GET", &snapshot, None, &admin).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
@@ -1757,93 +1733,6 @@ async fn episode_explanation_and_suppression_samples_follow_evidence() {
     assert_eq!(first["sample"]["source_type"], "suppression");
     assert!(first["sample"]["id"].is_i64());
     assert_eq!(first["sample"]["id"], second["sample"]["id"]);
-}
-
-#[tokio::test]
-
-async fn pairing_and_device_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("t.db");
-    seed_schema(&db);
-    let st = test_state_cfg(db.to_str().unwrap(), "adm", true);
-    let app = build_router(Arc::clone(&st));
-    // 读保护：匿名 GET 401
-    let r = req(&app, "GET", "/api/events", None).await;
-    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-    // 生成配对码（需管理令牌）→ claim → 设备令牌可读
-    let r = req_hdr(
-        &app,
-        "POST",
-        "/api/pairing",
-        None,
-        &[("x-admin-token", "adm")],
-    )
-    .await;
-    assert_eq!(r.status(), StatusCode::OK);
-    let code = body_json(r).await["code"].as_str().unwrap().to_string();
-    let r = req(
-        &app,
-        "POST",
-        "/api/pairing/claim",
-        Some(json!({"code": code, "device_name": "手机", "platform": "android"})),
-    )
-    .await;
-    assert_eq!(r.status(), StatusCode::OK, "claim");
-    let tok = body_json(r).await["token"].as_str().unwrap().to_string();
-    // 设备列表：与 Python require_admin 同口径 → 管理令牌
-    let r = req_hdr(
-        &app,
-        "GET",
-        "/api/devices",
-        None,
-        &[("x-admin-token", "adm")],
-    )
-    .await;
-    assert_eq!(r.status(), StatusCode::OK, "devices list needs admin");
-    let devs = body_json(r).await;
-    assert_eq!(devs.as_array().unwrap().len(), 1);
-    assert!(devs[0]["token_hash"].is_null() || devs[0].get("token_hash").is_none());
-    // 设备令牌读（Bearer）：读保护下 200
-    let r = app
-        .oneshot(
-            axum::http::Request::builder()
-                .uri("/api/events")
-                .header("host", "127.0.0.1")
-                .header("authorization", format!("Bearer {tok}"))
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK, "device token read");
-    // 吊销后 401
-    let app2 = build_router(Arc::clone(&st));
-    let r = app2
-        .oneshot(
-            axum::http::Request::builder()
-                .method("DELETE")
-                .uri("/api/devices/1")
-                .header("host", "127.0.0.1")
-                .header("x-admin-token", "adm")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let app3 = build_router(st);
-    let r = app3
-        .oneshot(
-            axum::http::Request::builder()
-                .uri("/api/events")
-                .header("host", "127.0.0.1")
-                .header("authorization", format!("Bearer {tok}"))
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "revoked");
 }
 
 #[tokio::test]
@@ -1924,8 +1813,14 @@ async fn audit_and_bulk_and_stats() {
     assert!(r.status() == StatusCode::OK);
     let r = req(&app, "GET", "/api/export/stats.csv", None).await;
     assert!(r.status() == StatusCode::OK);
-    // 指标 & 诊断 & meta
-    for uri in ["/api/metrics", "/api/diagnostics/summary", "/api/v1/meta"] {
+    // 指标 & meta & 诊断包（已退役 /api/diagnostics/summary → 404）
+    assert_eq!(
+        req(&app, "GET", "/api/diagnostics/summary", None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for uri in ["/api/metrics", "/api/v1/meta"] {
         let r = req(&app, "GET", uri, None).await;
         assert_eq!(r.status(), StatusCode::OK, "{uri}");
     }
@@ -1992,10 +1887,7 @@ async fn silences_calendar_templates() {
     assert_eq!(r.status(), StatusCode::OK);
 }
 
-// ==== R2-309 收尾：月报 PDF（export/monthly.pdf，105/106）====
-
 #[tokio::test]
-
 async fn testserver_host_gated_by_testing() {
     // R2-108 对齐（深审发现 Rust 侧 testserver 曾无条件豁免，Python 已按测试态门控）
     let dir = tempfile::tempdir().unwrap();

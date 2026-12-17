@@ -198,14 +198,14 @@ class SystemMetrics:
 
     @staticmethod
     def _times():
-        class FT(ctypes.Structure):
-            _fields_ = [("idle", ctypes.c_ulonglong), ("kernel", ctypes.c_ulonglong),
-                        ("user", ctypes.c_ulonglong)]
-        st = FT()
-        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(st), ctypes.byref(st),
-                                                     ctypes.byref(st)):
+        idle = ctypes.c_ulonglong()
+        kernel = ctypes.c_ulonglong()
+        user = ctypes.c_ulonglong()
+        if not ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+        ):
             return None
-        return (st.idle, st.kernel + st.user)
+        return (idle.value, kernel.value + user.value)
 
     def cpu_percent(self) -> str:
         cur = self._times()

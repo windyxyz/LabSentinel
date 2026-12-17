@@ -171,10 +171,68 @@ impl Store {
         } else {
             None
         };
+        let limit_i64 = limit.clamp(1, 100);
+        let limit_usize = limit_i64 as usize;
+        let single_camera = camera_scope.and_then(|ids| (ids.len() == 1).then_some(ids[0]));
+        let use_fast_path =
+            allowed_types.is_none() && (camera_scope.is_none() || single_camera.is_some());
         let result = (|| {
+            if use_fast_path {
+                let fetch_k = (limit_i64 + i64::from(skip_event.is_some())).clamp(1, 101);
+                let mut vec_stmt = if single_camera.is_some() {
+                    conn.prepare(
+                        "SELECT rowid,distance FROM vec_event_embeddings
+                         WHERE embedding MATCH ?1 AND k=?2 AND camera_id=?3",
+                    )?
+                } else {
+                    conn.prepare(
+                        "SELECT rowid,distance FROM vec_event_embeddings
+                         WHERE embedding MATCH ?1 AND k=?2",
+                    )?
+                };
+                let raw_rows = if let Some(cid) = single_camera {
+                    vec_stmt
+                        .query_map(params![&bytes, fetch_k, cid], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, f32>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                } else {
+                    vec_stmt
+                        .query_map(params![&bytes, fetch_k], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, f32>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                let mut check = conn.prepare(
+                    "SELECT 1 FROM event_embeddings_meta m JOIN events e ON e.id=m.event_id
+                     WHERE m.event_id=?1 AND m.encoder=?2
+                       AND e.snapshot=m.snapshot_path
+                       AND e.snapshot_sha256 IS m.event_snapshot_sha256
+                       AND (?3 IS NULL OR e.camera_id=?3)",
+                )?;
+                let mut valid = Vec::with_capacity(limit_usize.min(raw_rows.len()));
+                for &(rowid, dist) in &raw_rows {
+                    if skip_event == Some(rowid) {
+                        continue;
+                    }
+                    if check
+                        .query_row(params![rowid, encoder, single_camera], |_| Ok(()))
+                        .optional()?
+                        .is_some()
+                    {
+                        valid.push((rowid, dist));
+                        if valid.len() >= limit_usize {
+                            break;
+                        }
+                    }
+                }
+                if valid.len() >= limit_usize || raw_rows.len() < fetch_k as usize {
+                    return Ok(valid);
+                }
+            }
             let mut stmt = conn.prepare(
             "SELECT rowid,distance FROM vec_event_embeddings
-             WHERE embedding MATCH ?1 AND k=?2 AND rowid IN (
+             WHERE embedding MATCH ?1 AND k=?2 AND (?7 IS NULL OR camera_id=?7) AND rowid IN (
                SELECT m.event_id FROM event_embeddings_meta m JOIN events e ON e.id=m.event_id
                WHERE m.encoder=?3 AND e.snapshot=m.snapshot_path AND e.snapshot_sha256 IS m.event_snapshot_sha256
                  AND (?4 IS NULL OR e.camera_id IN (SELECT value FROM json_each(?4)))
@@ -185,11 +243,12 @@ impl Store {
             let rows = stmt.query_map(
                 params![
                     bytes,
-                    limit.clamp(1, 100),
+                    limit_i64,
                     encoder,
                     scope,
                     skip_event,
-                    types
+                    types,
+                    single_camera
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
@@ -290,5 +349,74 @@ mod tests {
         }
         store.conn().execute_batch("VACUUM").unwrap();
         assert_eq!(store.integrity_check().unwrap(), "ok");
+    }
+
+    #[test]
+    #[ignore]
+    fn semantic_search_10k_exact_and_p95() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bench10k.db");
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        store.ensure_schema().unwrap();
+        store.migrate().unwrap();
+        let c1 = store.conn_add_camera("C1", "f1", "rtsp").unwrap();
+        let c2 = store.conn_add_camera("C2", "f2", "rtsp").unwrap();
+        store
+            .conn()
+            .execute_batch("PRAGMA journal_mode=WAL;")
+            .unwrap();
+
+        let tx = store.conn().unchecked_transaction().unwrap();
+        let mut ins_ev = tx
+            .prepare("INSERT INTO events(camera_id,type,level,track_id,detail,snapshot,ts) VALUES(?1,'no_mask',2,1,'d',?2,'2026-12-07T10:00:00')")
+            .unwrap();
+        let mut ins_vec = tx
+            .prepare("INSERT INTO vec_event_embeddings(rowid,embedding,camera_id) VALUES(?1,?2,?3)")
+            .unwrap();
+        let mut ins_meta = tx
+            .prepare("INSERT INTO event_embeddings_meta(event_id,encoder,snapshot_sha256,indexed_at,snapshot_path,event_snapshot_sha256) VALUES(?1,'siglip2','h',datetime('now'),?2,NULL)")
+            .unwrap();
+        let mut v = vec![0.0f32; EMBEDDING_DIMS];
+        for i in 0..10_000usize {
+            let cid = if i % 2 == 0 { c1 } else { c2 };
+            let snap = format!("s_{i}.jpg");
+            ins_ev.execute(params![cid, &snap]).unwrap();
+            let eid = tx.last_insert_rowid();
+            let a = (i as f32) * 0.0017;
+            v.fill(0.0);
+            v[0] = a.cos();
+            v[1] = a.sin();
+            v[i % EMBEDDING_DIMS] += 0.1;
+            let bytes = embedding_bytes(&v).unwrap();
+            ins_vec.execute(params![eid, &bytes, cid]).unwrap();
+            ins_meta.execute(params![eid, &snap]).unwrap();
+        }
+        drop(ins_ev);
+        drop(ins_vec);
+        drop(ins_meta);
+        tx.commit().unwrap();
+        drop(store);
+
+        let reopened = Store::open(path.to_str().unwrap()).unwrap();
+        let mut query = vec![0.0f32; EMBEDDING_DIMS];
+        query[0] = 1.0;
+        let mut times_ms = Vec::with_capacity(30);
+        for run in 0..30usize {
+            let scope = match run % 3 {
+                0 => None,
+                1 => Some(vec![c1]),
+                _ => Some(vec![c2]),
+            };
+            let t0 = std::time::Instant::now();
+            let res = reopened
+                .rank_event_embeddings("siglip2", &query, scope.as_deref(), None, 30)
+                .unwrap();
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(res.len(), 30);
+        }
+        times_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50 = times_ms[times_ms.len() / 2];
+        let p95 = times_ms[(times_ms.len() * 95) / 100];
+        println!("10k x 768 semantic top-30 p50={p50:.2}ms p95={p95:.2}ms");
     }
 }

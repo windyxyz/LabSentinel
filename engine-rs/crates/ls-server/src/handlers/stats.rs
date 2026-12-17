@@ -10,7 +10,6 @@ use serde_json::{json, Value};
 
 pub(crate) async fn stats_hotspots(
     State(st): State<Shared>,
-    axum::Extension(browser): axum::Extension<crate::access::BrowserAccess>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let date = query
@@ -24,7 +23,7 @@ pub(crate) async fn stats_hotspots(
         return detail_err(StatusCode::BAD_REQUEST, "统计日期无效");
     }
     let camera = query.get("camera_id").and_then(|id| id.parse::<i64>().ok());
-    with_store(&st, |store| {
+    with_read_store(&st, |store| {
         let sql = format!("SELECT c.id,c.name,COALESCE(({}),0) AS zid,
             MAX(CASE WHEN json_valid(detections_json) THEN json_extract(detections_json,'$.zone_policy.name') END),
             CAST(substr(ts,12,2) AS INTEGER) AS hour,COUNT(*)
@@ -45,12 +44,7 @@ pub(crate) async fn stats_hotspots(
         let mut cells = Vec::new();
         for row in rows {
             let (id, name, zone_id, zone, hour, count) = row?;
-            if (0..24).contains(&hour)
-                && browser
-                    .device
-                    .as_ref()
-                    .is_none_or(|device| device.allows_camera(id))
-            {
+            if (0..24).contains(&hour) {
                 cells.push(json!({"camera_id": id, "camera": name, "zone_id": zone_id, "zone": zone, "hour": hour, "count": count}));
             }
         }
@@ -60,7 +54,6 @@ pub(crate) async fn stats_hotspots(
 
 pub(crate) async fn stats_compliance(
     State(st): State<Shared>,
-    axum::Extension(browser): axum::Extension<crate::access::BrowserAccess>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let days = query
@@ -82,18 +75,9 @@ pub(crate) async fn stats_compliance(
     if !valid_date_range(start, end) {
         return detail_err(StatusCode::BAD_REQUEST, "统计日期范围无效").into_response();
     }
-    let allowed_cameras = browser
-        .device
-        .as_ref()
-        .and_then(|device| device.cameras.as_deref());
-    with_store(&st, |store| {
+    with_read_store(&st, |store| {
         Ok(Json(compliance_stats(
-            store,
-            start,
-            end,
-            camera_id,
-            group,
-            allowed_cameras,
+            store, start, end, camera_id, group, None,
         )?))
     })
 }
@@ -142,46 +126,46 @@ pub(crate) async fn stats_summary(
         .unwrap_or(30)
         .clamp(1, 3650);
     let cid: Option<i64> = q.get("camera_id").and_then(|v| v.parse().ok());
-    let s = match ls_store::Store::open(&st.db_path) {
-        Ok(s) => s,
-        Err(_) => {
-            return Json(json!({
-                "total": 0,
-                "by_level": {"1": 0, "2": 0, "3": 0},
-                "days": days,
-                "top_days": [],
-            }))
-        }
-    };
     let cutoff = ls_core::time::local_days_ago_iso(days);
-    let rows: Vec<_> = s
-        .events(100000, 0, cid, None)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|e| e.ts >= cutoff)
-        .collect();
-    let total = rows.len();
-    let by_level = json!({"1": rows.iter().filter(|e| e.level == 1).count(),
-                          "2": rows.iter().filter(|e| e.level == 2).count(),
-                          "3": rows.iter().filter(|e| e.level == 3).count()});
-    let mut by_day: std::collections::BTreeMap<String, i64> = Default::default();
-    for e in &rows {
-        if let Some(d) = e.ts.split('T').next() {
-            *by_day.entry(d.to_string()).or_insert(0) += 1;
-        }
-    }
-    let mut top_days: Vec<Value> = by_day
-        .into_iter()
-        .map(|(date, n)| json!({"date": date, "total": n}))
-        .collect();
-    top_days.sort_by(|a, b| {
-        b["total"]
-            .as_i64()
-            .unwrap_or(0)
-            .cmp(&a["total"].as_i64().unwrap_or(0))
+    let result = st.pool.with_read(|s| {
+        let sum = s.stats_summary_sql(Some(&cutoff), cid)?;
+        let daily = s.stats_daily(days, cid, None)?;
+        let mut top_days: Vec<Value> = daily
+            .into_iter()
+            .filter_map(|(date, row)| {
+                let n = row.get("total").copied().unwrap_or(0);
+                (n > 0).then_some(json!({"date": date, "total": n}))
+            })
+            .collect();
+        top_days.sort_by(|a, b| {
+            b["total"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&a["total"].as_i64().unwrap_or(0))
+        });
+        top_days.truncate(5);
+        let lvl = |k: &str| sum.by_level.get(k).copied().unwrap_or(0);
+        Ok(json!({
+            "total": sum.total,
+            "unhandled": sum.unhandled,
+            "acked": sum.acked,
+            "resolved": sum.resolved,
+            "false_positive": sum.false_positive,
+            "by_level": {"1": lvl("1"), "2": lvl("2"), "3": lvl("3")},
+            "by_type": sum.by_type,
+            "days": days,
+            "top_days": top_days,
+        }))
     });
-    top_days.truncate(5);
-    Json(json!({"total": total, "by_level": by_level, "days": days, "top_days": top_days}))
+    match result {
+        Ok(v) => Json(v),
+        Err(_) => Json(json!({
+            "total": 0,
+            "by_level": {"1": 0, "2": 0, "3": 0},
+            "days": days,
+            "top_days": [],
+        })),
+    }
 }
 
 pub(crate) fn agg_json(row: &ls_store::AggRow) -> Value {
@@ -192,36 +176,76 @@ pub(crate) fn agg_json(row: &ls_store::AggRow) -> Value {
     Value::Object(m)
 }
 
-pub(crate) async fn stats_daily(
-    State(st): State<Shared>,
-    axum::Extension(browser): axum::Extension<crate::access::BrowserAccess>,
-    Query(q): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    let days: i64 = q.get("days").and_then(|v| v.parse().ok()).unwrap_or(7);
-    let cid: Option<i64> = q.get("camera_id").and_then(|v| v.parse().ok());
-    let status = q.get("status").map(|s| s.as_str());
-    let group = q.get("group").filter(|name| !name.is_empty());
-    with_store(&st, |s| {
-        let allowed = browser
-            .device
-            .as_ref()
-            .and_then(|device| device.cameras.as_deref());
-        let group_cameras = group
-            .map(|name| {
-                s.cameras().map(|rows| {
+#[derive(serde::Deserialize)]
+pub(crate) struct DailyStatsQuery {
+    days: Option<i64>,
+    camera_id: Option<i64>,
+    status: Option<String>,
+    group: Option<String>,
+    start_ts: Option<String>,
+    end_ts: Option<String>,
+}
+
+impl DailyStatsQuery {
+    pub(super) fn window(&self, default_days: i64) -> Result<ls_store::DailyWindow, &'static str> {
+        match (self.start_ts.as_deref(), self.end_ts.as_deref()) {
+            (None, None) => Ok(ls_store::DailyWindow::recent(
+                self.days.unwrap_or(default_days),
+            )),
+            (Some(start), Some(end)) => {
+                ls_store::DailyWindow::between(start, end).ok_or("日期无效、顺序错误或超过 90 天")
+            }
+            _ => Err("请选择完整的开始和结束日期"),
+        }
+    }
+
+    pub(super) fn rows(
+        &self,
+        store: &ls_store::Store,
+        window: ls_store::DailyWindow,
+    ) -> rusqlite::Result<Vec<(String, ls_store::AggRow)>> {
+        let cameras = self
+            .group
+            .as_deref()
+            .filter(|group| !group.is_empty())
+            .map(|group| {
+                store.cameras().map(|rows| {
                     rows.into_iter()
-                        .filter(|c| {
-                            c.group_name == *name && allowed.is_none_or(|ids| ids.contains(&c.id))
-                        })
-                        .map(|c| c.id)
+                        .filter(|camera| camera.group_name == group)
+                        .map(|camera| camera.id)
                         .collect::<Vec<_>>()
                 })
             })
             .transpose()?;
-        let rows = s.stats_daily_scoped(days, cid, status, group_cameras.as_deref().or(allowed))?;
-        Ok(Json(json!({"days": rows.into_iter()
-            .map(|(d, row)| { let mut v = json!({"date": d}); if let Value::Object(m) = agg_json(&row) { for (k, val) in m { v[k] = val; } } v })
-            .collect::<Vec<_>>()})))
+        store.stats_daily_window(
+            window,
+            self.camera_id,
+            self.status.as_deref(),
+            cameras.as_deref(),
+        )
+    }
+}
+
+pub(crate) async fn stats_daily(
+    State(st): State<Shared>,
+    Query(query): Query<DailyStatsQuery>,
+) -> Response {
+    let window = match query.window(7) {
+        Ok(window) => window,
+        Err(message) => return detail_err(StatusCode::BAD_REQUEST, message),
+    };
+    with_read_store(&st, |store| {
+        let rows = query.rows(store, window)?;
+        let days: Vec<_> = rows
+            .into_iter()
+            .map(|(date, row)| {
+                let mut day = serde_json::Map::new();
+                day.insert("date".into(), json!(date));
+                day.extend(row.into_iter().map(|(name, count)| (name, json!(count))));
+                day
+            })
+            .collect();
+        Ok(Json(json!({"days": days})))
     })
 }
 
@@ -232,7 +256,7 @@ pub(crate) async fn stats_weekly(
     let weeks: i64 = q.get("weeks").and_then(|v| v.parse().ok()).unwrap_or(4);
     let cid: Option<i64> = q.get("camera_id").and_then(|v| v.parse().ok());
     let status = q.get("status").map(|s| s.as_str());
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let rows = s.stats_weekly(weeks, cid, status)?;
         Ok(Json(json!({"weeks": rows.into_iter()
             .map(|(wk, row)| { let mut v = json!({"week_start": wk}); if let Value::Object(m) = agg_json(&row) { for (k, val) in m { v[k] = val; } } v })
@@ -253,7 +277,7 @@ pub(crate) async fn stats_hourly(
         .into_response();
     }
     let cid: Option<i64> = q.get("camera_id").and_then(|v| v.parse().ok());
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let rows = s.stats_hourly(&date, cid)?;
         // LS-042 契约修复：返回 24 项有序数组 [{hour: 0..23, total, l1, l2, l3}]
         // （此前返回 JSON Object 导致前端 ReportsView.vue `hourly.value.map(...)` 渲染崩溃闪黑）
@@ -289,7 +313,7 @@ pub(crate) async fn stats_quality(
         .unwrap_or(7)
         .clamp(1, 90);
     let cid: Option<i64> = q.get("camera_id").and_then(|v| v.parse().ok());
-    with_store(&st, |s| {
+    with_read_store(&st, |s| {
         let start = iso_days_ago(days - 1) + "T00:00:00";
         let end = iso_now();
         let mut where_sql = format!(" AND {} AND ts>=? AND ts<=?", ls_store::ALERT_EVENTS_SQL);

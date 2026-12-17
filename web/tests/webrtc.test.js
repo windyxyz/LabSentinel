@@ -3,7 +3,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import WebrtcPlayer from '../src/components/WebrtcPlayer.vue'
-import { adminToken } from '../src/api'
 
 /** 可控的 WebSocket stub：记录构造参数与 send 内容，手动驱动 onopen/onmessage/onclose。 */
 class FakeWebSocket {
@@ -63,28 +62,27 @@ beforeEach(() => {
   vi.stubGlobal('RTCPeerConnection', FakePC)
   // jsdom 的 HTMLMediaElement.play 未实现（返回 undefined），ontrack 里 .catch 会炸——桩成 Promise
   window.HTMLMediaElement.prototype.play = () => Promise.resolve()
-  adminToken.set('adm')
 })
 
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
-  adminToken.set('')
 })
 
 describe('WebrtcPlayer.vue（R2-502 收口）', () => {
-  it('T-102/R2-104：相对路径按同源组装 ws://；有令牌时以 labsentinel + bearer.<t> 双子协议连接', async () => {
+  it('T-102/R2-104：相对路径按同源组装 ws:// 且使用 labsentinel 子协议连接', async () => {
     await mountPlayer()
     expect(FakeWebSocket.created).toHaveLength(1)
     const { url, protocols } = FakeWebSocket.created[0]
     expect(url).toBe('ws://localhost:3000/ws/webrtc/1')
-    expect(protocols).toEqual(['labsentinel', 'bearer.adm'])
+    expect(protocols).toEqual(['labsentinel'])
   })
 
-  it('无令牌时不携带子协议（RFC 6455：请求了不回显的子协议会被浏览器断开，故不请求）', async () => {
-    adminToken.set('')
-    await mountPlayer()
-    expect(FakeWebSocket.created[0].protocols).toBeUndefined()
+  it('远端同源 wss 协议跟随页面 https', async () => {
+    vi.stubGlobal('location', { href: 'https://localhost:8443/#/wall', host: 'localhost:8443', protocol: 'https:' })
+    await mountPlayer('/ws/webrtc/2')
+    expect(FakeWebSocket.created[0].url).toBe('wss://localhost:8443/ws/webrtc/2')
+    expect(FakeWebSocket.created[0].protocols).toEqual(['labsentinel'])
   })
 
   it('用 go2rtc 原始 SDP 格式发送 offer 和 ICE 候选', async () => {

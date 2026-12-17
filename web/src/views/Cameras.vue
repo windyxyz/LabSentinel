@@ -11,7 +11,8 @@ const cameraFilter = ref('')
 const focusedCamera = ref(null)
 watch(() => props.routeQuery, query => {
   const params = new URLSearchParams(query)
-  cameraFilter.value = params.get('status') === 'offline' ? 'offline' : ''
+  const st = params.get('status')
+  cameraFilter.value = st === 'offline' || st === 'gpu_paused' ? st : ''
   const id = Number(params.get('camera'))
   focusedCamera.value = Number.isInteger(id) && id > 0 ? id : null
 }, { immediate: true })
@@ -71,8 +72,8 @@ async function loadUsb(refresh = false) {
   usbLoading.value = true
   try {
     const r = await api.usbDevices(refresh)
-    usbDevices.value = r.devices || []
-    usbError.value = r.error || ''
+    usbDevices.value = Array.isArray(r?.devices) ? r.devices : []
+    usbError.value = r?.error || ''
   } catch {
     usbDevices.value = []
     usbError.value = '设备枚举接口不可用，可手动输入索引'
@@ -92,7 +93,6 @@ function editAnalysis(camera) {
   analysis.value = {
     id: camera.id, name: camera.name,
     mode: camera.analysis_mode || 'main', source: '',
-    backend: camera.capture_preference === 'retina' ? 'retina' : 'ffmpeg',
     activeBackend: camera.capture_backend,
     hasSubstream: camera.analysis_mode === 'substream',
   }
@@ -105,7 +105,7 @@ async function saveAnalysis() {
   analysisError.value = ''
   try {
     await api.setAnalysisSource(current.id, {
-      mode: current.mode, source: current.source.trim(), capture_backend: current.backend,
+      mode: current.mode, source: current.source.trim(), capture_backend: 'ffmpeg',
     })
     analysis.value = null
     await refresh()
@@ -195,10 +195,17 @@ async function refresh() {
   try {
     sys.value = await api.system()
   } catch { /* 就绪前静默 */ }
-  try {
-    const result = await api.cameraGroups()
-    if (Array.isArray(result?.groups)) groups.value = result.groups
-  } catch { /* 保留已加载分组 */ }
+  {
+    const map = new Map()
+    for (const c of cams.value) {
+      const name = c.group_name || ''
+      const cur = map.get(name) || { name, count: 0, running: 0 }
+      cur.count++
+      if (c.status === 'running') cur.running++
+      map.set(name, cur)
+    }
+    groups.value = [...map.values()].sort((a, b) => a.name.localeCompare(b.name))
+  }
   await refreshFolders()
 }
 
@@ -209,7 +216,7 @@ function isOffline(camera) {
 }
 const shownCams = computed(() => cams.value.filter(c =>
   (!groupFilter.value || c.group_name === groupFilter.value) &&
-  (!cameraFilter.value || isOffline(viewFor(c))) &&
+  (!cameraFilter.value || (cameraFilter.value === 'offline' ? isOffline(viewFor(c)) : viewFor(c).status === 'gpu_paused')) &&
   (focusedCamera.value === null || c.id === focusedCamera.value)))
 function groupLabel(c) { return c.group_name || '未分组' }
 async function bulk(action) {
@@ -221,7 +228,7 @@ async function bulk(action) {
   try {
     const r = await api.bulkCameras(ids, action)
     if (Array.isArray(r?.missing) && r.missing.length) alert(`不存在的摄像头: ${r.missing.join(',')}`)
-    if (r.failed.length) alert(`失败: ${r.failed.map(f => `#${f.id} ${f.error}`).join('；')}`)
+    if (Array.isArray(r?.failed) && r.failed.length) alert(`失败: ${r.failed.map(f => `#${f.id} ${f.error}`).join('；')}`)
     checked.value = []
     await refresh()
   } catch (e) { alert(String(e.message || e)) }
@@ -248,8 +255,8 @@ function viewFor(c) {
 onMounted(() => { refresh() })
 
 
-// 任务113：局域网发现助手（只读探测；发现结果仅作填表参考，不自动添加）
-const discover = ref({ busy: false, devices: [], error: '', lan: [], shown: false })
+// 局域网精准发现：优先询问并确认目标网段（最大 /24），不做无目标广域扫描
+const discover = ref({ busy: false, devices: [], error: '', lan: [], subnets: [], targetSubnet: '', promptOpen: false, shown: false })
 const BRANDS = [
   { key: 'hik', label: '海康威视', tpl: 'rtsp://用户名:密码@{ip}:554/Streaming/Channels/102' },
   { key: 'dahua', label: '大华', tpl: 'rtsp://用户名:密码@{ip}:554/cam/realmonitor?channel=1&subtype=1' },
@@ -260,14 +267,36 @@ const brandKey = ref('hik')
 const probeRow = ref(null)   // { ip, result }
 const probeBusyIp = ref('')
 
-async function discoverCams(refresh) {
+async function openSubnetPrompt() {
+  discover.value.promptOpen = true
+  discover.value.error = ''
+  if (!discover.value.subnets.length) {
+    try {
+      const r = await api.discoverySubnets()
+      discover.value.subnets = Array.isArray(r?.subnets) ? r.subnets : []
+      discover.value.lan = Array.isArray(r?.lan) ? r.lan : []
+      if (!discover.value.targetSubnet && discover.value.subnets.length) {
+        discover.value.targetSubnet = discover.value.subnets[0]
+      }
+    } catch (e) { discover.value.error = String(e.message || e) }
+  }
+}
+
+async function discoverCams() {
+  const subnet = discover.value.targetSubnet.trim()
+  if (!subnet) {
+    discover.value.error = '请先确认或输入目标网段（例如 192.168.1.0/24）'
+    discover.value.shown = true
+    return
+  }
   discover.value.busy = true
   discover.value.shown = true
+  discover.value.error = ''
   try {
-    const r = await api.discoverCameras(refresh ? { refresh: 1 } : {})
-    discover.value.devices = r.devices
-    discover.value.error = r.error
-    discover.value.lan = r.lan || []
+    const r = await api.discoveryScan(subnet, 2)
+    discover.value.devices = Array.isArray(r?.devices) ? r.devices : []
+    discover.value.error = r?.error || ''
+    discover.value.lan = Array.isArray(r?.lan) ? r.lan : discover.value.lan
   } catch (e) { discover.value.error = String(e.message || e) }
   discover.value.busy = false
 }
@@ -334,6 +363,15 @@ async function start(id) {
   } catch (e) { alert(String(e.message || e)) }
   busyCam.value = null
 }
+async function stop(id) {
+  if (busyCam.value !== null) return
+  busyCam.value = id
+  try {
+    await api.stopCamera(id)
+    refresh()
+  } catch (e) { alert(String(e.message || e)) }
+  busyCam.value = null
+}
 async function scanFolder(id) {
   if (busyCam.value !== null) return
   busyCam.value = id
@@ -380,9 +418,14 @@ function watchLive(cam) {
       <select v-model="cameraFilter" aria-label="监控状态筛选">
         <option value="">全部状态</option>
         <option value="offline">离线摄像头</option>
+        <option value="gpu_paused">GPU 暂停</option>
       </select>
       <button v-if="focusedCamera !== null" type="button" class="ghost" @click="focusedCamera = null">显示全部摄像头</button>
       <a v-if="cameraFilter === 'offline'" href="#/settings/service">查看运行诊断</a>
+      <template v-else-if="cameraFilter === 'gpu_paused'">
+        <a href="#/settings/detect">查看 GPU 暂停提示</a>
+        <a href="#/settings/service">环境诊断与排障导出</a>
+      </template>
       <label class="muted"><input type="checkbox" v-model="form.autostart" style="margin:0 4px 0 0" />立即启动</label>
       <input v-model="form.group_name" placeholder="分组（可选，≤32字）" aria-label="摄像头分组" style="width:140px" />
       <button :disabled="adding" @click="add">{{ adding ? '添加中…' : '添加' }}</button>
@@ -398,7 +441,7 @@ function watchLive(cam) {
     <p v-if="form.type === 'dahua'" class="muted">预览使用主码流。填写大华云联或乐橙对应设备的局域网地址和设备账号。录像机按实际通道填写，单台摄像头通常为 1。</p>
     <p v-if="addStatus" role="status" class="muted">{{ addStatus }}</p>
     <p v-if="!shownCams.length && (cameraFilter || focusedCamera !== null)" class="muted" role="status">
-      {{ cameraFilter === 'offline' ? '当前范围没有离线摄像头。' : '当前范围没有这路摄像头。' }}
+      {{ cameraFilter === 'offline' ? '当前范围没有离线摄像头。' : cameraFilter === 'gpu_paused' ? '当前范围没有 GPU 暂停的摄像头。' : '当前范围没有这路摄像头。' }}
     </p>
     <p v-if="form.type === 'usb' && usbError" class="muted" style="margin-top:6px">{{ usbError }}</p>
     <p v-if="form.type === 'folder'" class="muted" style="margin-top:6px">
@@ -407,15 +450,23 @@ function watchLive(cam) {
       建议先到「安全区配置」画好区域与规则再启动。</p>
     <p class="muted" style="margin-top:6px">提示：不勾"立即启动"可先到"安全区配置"画好区域、加好规则，再回来启动。</p>
 
-    <!-- 任务113：局域网发现助手（只读，不自动添加/启动） -->
-    <h3 style="margin:14px 0 10px">发现摄像头（局域网）</h3>
-    <div class="row">
+    <!-- 局域网精准发现：先询问确认目标网段，不做盲扫 -->
+    <h3 style="margin:14px 0 10px">发现摄像头（指定目标网段）</h3>
+    <div class="row" style="flex-wrap:wrap; align-items:center; gap:8px">
       <select v-model="brandKey" aria-label="品牌模板">
         <option v-for="b in BRANDS" :key="b.key" :value="b.key">{{ b.label }}</option>
       </select>
-      <button class="ghost" :disabled="discover.busy" @click="discoverCams(false)">
-        {{ discover.busy ? '搜索中…' : '搜索局域网摄像头' }}</button>
-      <button class="ghost" :disabled="discover.busy" @click="discoverCams(true)">强制刷新</button>
+      <button v-if="!discover.promptOpen" class="ghost" @click="openSubnetPrompt">按网段发现摄像头…</button>
+      <template v-else>
+        <input v-model="discover.targetSubnet" placeholder="目标网段，如 192.168.1.0/24"
+               list="ls-local-subnets" style="width:200px" aria-label="目标扫描网段" />
+        <datalist id="ls-local-subnets">
+          <option v-for="s in discover.subnets" :key="s" :value="s" />
+        </datalist>
+        <button :disabled="discover.busy || !discover.targetSubnet.trim()" @click="discoverCams">
+          {{ discover.busy ? '精准扫描中…' : '扫描该网段' }}</button>
+        <button class="ghost" :disabled="discover.busy" @click="discover.promptOpen = false">收起</button>
+      </template>
     </div>
     <p v-if="discover.shown && discover.lan.length" class="muted" style="margin:6px 0 0">
       本机局域网地址：{{ discover.lan.join('、') }}（摄像头需与之同网段）</p>
@@ -477,10 +528,18 @@ function watchLive(cam) {
         <td>{{ groupLabel(c) }}</td>
         <td>
           <template v-for="v in [viewFor(c)]">
-            <span :class="isOffline(v) ? 'st-err' : v.status === 'running' ? 'st-ok' : 'st-idle'">
-              {{ v.status === 'model_error' ? '人员模型加载失败' : isOffline(v) ? (v.status === 'reconnecting' ? '离线 · 重连中' : '离线') : ({ running: '运行中', stopped: '已停止', completed: '检查完成', starting: '启动中', reconnecting: '重连中', error: '异常' }[v.status] || v.status) }}
+            <span :class="isOffline(v) || v.status === 'gpu_paused' ? 'st-err' : v.status === 'running' ? 'st-ok' : 'st-idle'">
+              {{ v.status === 'model_error' ? '人员模型加载失败' : v.status === 'gpu_paused' ? 'GPU 不可用 · 已暂停' : isOffline(v) ? (v.status === 'reconnecting' ? '离线 · 重连中' : '离线') : ({ running: '运行中', stopped: '已停止', completed: '检查完成', starting: '启动中', reconnecting: '重连中', error: '异常' }[v.status] || v.status) }}
             </span>
-            <div v-if="v.status === 'model_error'"><a href="#/settings/detect">检查模型设置</a></div>
+            <div v-if="v.status === 'model_error'">
+              <a href="#/settings/detect">检查模型设置</a> · <a href="#/settings/service">环境诊断</a>
+            </div>
+            <div v-else-if="v.status === 'gpu_paused'">
+              <a href="#/settings/detect">查看 GPU 暂停提示</a> · <a href="#/settings/service">环境诊断</a>
+            </div>
+            <div v-else-if="v.status === 'error' || v.supervisor_state === 'given_up'">
+              <a href="#/settings/service">环境诊断与排障导出</a>
+            </div>
             <span v-if="v.fps" class="muted"> {{ v.fps }}fps</span>
             <div v-if="c.type === 'file' && v.status === 'running' && c.processed_frames != null" class="muted">
               已检查 {{ c.processed_frames }} 帧
@@ -529,7 +588,10 @@ function watchLive(cam) {
           <button v-if="c.type === 'rtsp'" class="ghost" :disabled="analysisSaving" @click="editAnalysis(c)">分析码流</button>
           <button v-if="c.type === 'folder'" class="ghost" style="margin-right:6px" :disabled="busyCam !== null" @click="scanFolder(c.id)">
             {{ busyCam === c.id ? '扫描中…' : '立即扫描' }}</button>
-          <button class="ghost" style="margin-right:6px" :disabled="busyCam !== null" @click="start(c.id)">
+          <button v-if="['running', 'starting', 'reconnecting'].includes(viewFor(c).status)"
+                  class="ghost" style="margin-right:6px" :disabled="busyCam !== null" @click="stop(c.id)">
+            {{ busyCam === c.id ? '停止中…' : '停止' }}</button>
+          <button v-else class="ghost" style="margin-right:6px" :disabled="busyCam !== null" @click="start(c.id)">
             {{ busyCam === c.id ? '启动中…' : viewFor(c).status === 'completed' ? '重新分析' : '启动' }}</button>
           <button class="ghost" :disabled="busyCam !== null" @click="del(c.id)">
             {{ busyCam === c.id ? '删除中…' : '删除' }}</button>
@@ -547,12 +609,6 @@ function watchLive(cam) {
             <option value="substream">单独使用子码流</option>
           </select>
         </label>
-        <label>RTSP 取流方式
-          <select v-model="analysis.backend" :disabled="analysisSaving">
-            <option value="ffmpeg">FFmpeg（默认）</option>
-            <option value="retina">Retina（试用）</option>
-          </select>
-        </label>
         <label v-if="analysis.mode === 'substream'">子码流地址
           <input v-model="analysis.source" type="password" autocomplete="off" :disabled="analysisSaving"
             :placeholder="analysis.hasSubstream ? '留空保留已保存的地址' : 'rtsp://摄像头地址/子码流'"
@@ -561,8 +617,7 @@ function watchLive(cam) {
       </div>
       <p v-if="analysis.mode === 'substream'" class="muted">请选择与主码流视角、宽高比一致的子码流。实时预览继续使用主码流。</p>
       <p v-if="analysis.mode !== 'main'" class="muted">分析源失联时回退到直连主码流。</p>
-      <p v-if="analysis.backend === 'retina'" class="muted">支持 H.264/H.265 RTSP。连接或取帧失败时，使用 FFmpeg 重试同一码流。</p>
-      <p v-if="analysis.activeBackend" class="muted">当前取流方式 {{ analysis.activeBackend === 'retina' ? 'Retina' : 'FFmpeg' }}</p>
+      <p v-if="analysis.activeBackend" class="muted">当前取流方式 FFmpeg</p>
       <p v-if="analysisError" class="st-err" role="alert">{{ analysisError }}</p>
       <div class="row">
         <button type="submit" :disabled="analysisSaving">{{ analysisSaving ? '保存中…' : '保存' }}</button>
@@ -586,12 +641,12 @@ function watchLive(cam) {
 /* 任务17B：375px 小屏适配（scoped） */
 .panel { overflow-x: auto; }
 button { min-height: 40px; }
-/* 任务65：摄像头状态三态着色与可观测信息 */
-.st-ok { color: #16a34a; font-weight: 600; }
-.st-err { color: #dc2626; font-weight: 600; }
-.st-idle { color: #6b7280; }
-.st-error-line { color: #dc2626; font-size: 12px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.st-warn-line { color: #b45309; font-size: 12px; }
+/* 任务65：摄像头状态三态着色与可观测信息（全部使用 theme.css 设计令牌） */
+.st-ok { color: var(--sys-success); font-weight: 600; }
+.st-err { color: var(--sys-critical); font-weight: 600; }
+.st-idle { color: var(--text-secondary); }
+.st-error-line { color: var(--sys-critical); font-size: 12px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-warn-line { color: var(--sys-caution); font-size: 12px; }
 .analysis-editor { display: grid; gap: 10px; padding: 16px; margin-top: 12px; border: 1px solid var(--stroke-default); border-radius: 10px; }
 .analysis-editor .row { flex-wrap: wrap; }
 .analysis-editor label { display: grid; gap: 4px; }

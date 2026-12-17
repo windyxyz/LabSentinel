@@ -27,6 +27,10 @@ fn upstream(detail: impl Into<String>) -> HttpFailure {
     (StatusCode::BAD_GATEWAY, detail.into())
 }
 
+fn gpu_paused(detail: impl Into<String>) -> HttpFailure {
+    (StatusCode::CONFLICT, detail.into())
+}
+
 fn db_error(_: rusqlite::Error) -> HttpFailure {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -44,6 +48,9 @@ async fn run_blocking(
             .and_then(|store| action(&st, &store));
         match response {
             Ok(data) => Json(data).into_response(),
+            Err((StatusCode::CONFLICT, detail)) => {
+                crate::compute::gpu_paused_error("local_face", &detail)
+            }
             Err((status, detail)) => detail_err(status, &detail).into_response(),
         }
     })
@@ -99,10 +106,6 @@ fn config_json(
                   "installed":local_face::assets_present(&st.data_dir), "devices": devices},
         "cameras": cameras, "pending_remote_cleanup": store.face_remote_removals()?.len()}),
     )
-}
-
-pub(crate) async fn face_status(State(st): State<Shared>) -> Response {
-    with_store(&st, |store| Ok(Json(status(&st, &settings(&st, store)))))
 }
 
 pub(crate) async fn face_config(State(st): State<Shared>) -> Response {
@@ -444,8 +447,11 @@ pub(crate) async fn face_register(State(st): State<Shared>, form: Multipart) -> 
             for photo in &photos {
                 let embedding = st
                     .faces
-                    .feature(&st.data_dir, store, photo)
-                    .map_err(invalid)?;
+                    .feature(&st.data_dir, store, &st.compute, photo)
+                    .map_err(|err| match err {
+                        local_face::FaceError::GpuPaused(reason) => gpu_paused(reason),
+                        local_face::FaceError::Other(msg) => invalid(msg),
+                    })?;
                 let data = serde_json::to_string(&embedding)
                     .map_err(|_| unavailable("无法生成有效人脸模板"))?;
                 templates.push(
@@ -525,8 +531,15 @@ pub(crate) async fn face_recognize(State(st): State<Shared>, form: Multipart) ->
         enabled(&cfg)?;
         let photo = Photo::decode(&input.photos[0], None).map_err(invalid)?;
         let start = Instant::now();
-        let result = local_face::recognize(st, store, &cfg, &photo).map_err(|error| {
-            if cfg.active.mode == FaceMode::Api { upstream(error) } else { invalid(error) }
+        let result = local_face::recognize(st, store, &cfg, &photo).map_err(|error| match error {
+            local_face::FaceError::GpuPaused(reason) => gpu_paused(reason),
+            local_face::FaceError::Other(msg) => {
+                if cfg.active.mode == FaceMode::Api {
+                    upstream(msg)
+                } else {
+                    invalid(msg)
+                }
+            }
         })?;
         if !cfg.same_recognition(&settings(st, store)) {
             return Err(invalid("试识别期间切换了模型，请重试"));
@@ -541,26 +554,6 @@ pub(crate) async fn face_library(State(st): State<Shared>) -> Response {
         Ok(json!(store.face_people().map_err(db_error)?))
     })
     .await
-}
-
-pub(crate) async fn face_persons_list(State(st): State<Shared>) -> Response {
-    run_blocking(st, |st, store| {
-        let cfg = settings(st, store);
-        let profile = enabled(&cfg)?;
-        let people = store.face_people().map_err(db_error)?;
-        let mut rows: Vec<_> = people.iter().filter(|person| person.profile == profile)
-            .map(|person| json!(person)).collect();
-        if profile.starts_with("legacy-") {
-            let client = cfg.api(profile).ok_or_else(|| unavailable("未配置 API 模型"))?
-                .client(Path::new(&st.data_dir)).map_err(unavailable)?;
-            for subject in client.list_persons().map_err(upstream)? {
-                if !people.iter().any(|person| person.remote_subject.as_deref() == Some(&subject)) {
-                    rows.push(json!({"subject":subject,"consent_ts":store.face_consent_ts(&subject).map_err(db_error)?}));
-                }
-            }
-        }
-        Ok(json!(rows))
-    }).await
 }
 
 pub(crate) fn remove_person(
@@ -596,36 +589,6 @@ pub(crate) async fn face_remove_from_library(
             .map_err(db_error)?
             .ok_or_else(|| (StatusCode::NOT_FOUND, "人员记录不存在".into()))?;
         remove_person(st, store, &settings(st, store), &person)?;
-        Ok(json!({"ok":true}))
-    })
-    .await
-}
-
-pub(crate) async fn face_delete(
-    State(st): State<Shared>,
-    AxPath(subject): AxPath<String>,
-) -> Response {
-    run_blocking(st, move |st, store| {
-        let _guard = st
-            .faces
-            .library_lock
-            .lock()
-            .map_err(|_| unavailable("人脸库暂不可用"))?;
-        let cfg = settings(st, store);
-        let profile = enabled(&cfg)?;
-        if let Some(person) = store.face_person(profile, &subject).map_err(db_error)? {
-            remove_person(st, store, &cfg, &person)?;
-        } else if profile.starts_with("legacy-") {
-            let client = cfg
-                .api(profile)
-                .ok_or_else(|| unavailable("未配置 API 模型"))?
-                .client(Path::new(&st.data_dir))
-                .map_err(unavailable)?;
-            client.delete_person(&subject).map_err(upstream)?;
-            store.delete_face_consent(&subject).map_err(db_error)?;
-        } else {
-            return Err((StatusCode::NOT_FOUND, "人员记录不存在".into()));
-        }
         Ok(json!({"ok":true}))
     })
     .await

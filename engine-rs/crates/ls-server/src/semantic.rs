@@ -9,14 +9,14 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    Extension, Json,
+    Json,
 };
 use ls_infer::embed::{ImageEncoder, TextEncoder, ENCODER, TEXT_FILE, TOKENIZER_FILE, VISION_FILE};
 use ls_store::Store;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{access::BrowserAccess, handlers::events::event_json, state::Shared, util::*};
+use crate::{handlers::events::event_json, state::Shared, util::*};
 
 const SETTING: &str = "semantic.enabled";
 const MODEL_DIRECTORY: &str = "models/semantic";
@@ -108,6 +108,7 @@ pub(crate) struct ExploreQuery {
 pub(crate) enum SearchError {
     InvalidQuery,
     Disabled,
+    GpuPaused(String),
     MissingEvent,
     Unindexed,
     Busy,
@@ -130,6 +131,9 @@ impl SearchError {
                 "请输入 1 至 256 个字符或选择一个事件",
             ),
             Self::Disabled => (StatusCode::CONFLICT, "离线搜图尚未启用"),
+            Self::GpuPaused(reason) => {
+                return crate::compute::gpu_paused_error("semantic", &reason)
+            }
             Self::MissingEvent => (StatusCode::NOT_FOUND, "未找到该事件"),
             Self::Unindexed => (StatusCode::CONFLICT, "该事件截图暂未编入索引"),
             Self::Busy => (StatusCode::TOO_MANY_REQUESTS, "离线搜图繁忙，请稍后重试"),
@@ -177,6 +181,15 @@ pub(crate) fn search_events(
             .event_embedding(&event, ENCODER)?
             .ok_or(SearchError::Unindexed)?
     } else {
+        let _inflight_cpu = st.compute.enter_inflight_cpu();
+        if !st.compute.allow_cpu_for("semantic") {
+            let reason =
+                "语义搜图编码当前仅支持受限 CPU 执行；未取得本次确认与全局 CPU 上限前已暂停"
+                    .to_string();
+            st.compute
+                .mark_paused("semantic", "语义搜图编码", "semantic", &reason, None);
+            return Err(SearchError::GpuPaused(reason));
+        }
         let mut slot = st.semantic.text.try_lock().map_err(|_| SearchError::Busy)?;
         if slot.is_none() {
             match verify_asset(&root, TOKENIZER_FILE)
@@ -215,13 +228,11 @@ pub(crate) fn search_events(
 
 pub(crate) async fn explore(
     State(st): State<Shared>,
-    Extension(browser): Extension<BrowserAccess>,
     Query(query): Query<ExploreQuery>,
 ) -> Response {
     tokio::task::spawn_blocking(move || {
-        let cameras = browser.device.as_ref().and_then(|d| d.cameras.as_deref());
-        with_store(&st, |store| {
-            Ok(match search_events(&st, store, &query, cameras, None) {
+        with_read_store(&st, |store| {
+            Ok(match search_events(&st, store, &query, None, None) {
                 Ok(rows) => {
                     let results: Vec<_> = rows.iter().map(|(event, similarity)| {
                         json!({"event": event_json(event), "similarity": similarity})
@@ -271,6 +282,24 @@ fn index_one(
         }
         return Ok((0, 5));
     };
+    let _inflight_cpu = st.compute.enter_inflight_cpu();
+    if !st.compute.allow_cpu_for("semantic") {
+        *st.semantic
+            .image
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        if let Ok(mut text) = st.semantic.text.try_lock() {
+            *text = None;
+        }
+        st.compute.mark_paused(
+            "semantic",
+            "语义搜图编码",
+            "semantic",
+            "语义搜图后台编码当前仅支持受限 CPU 执行；未取得本次确认与全局 CPU 上限前已暂停",
+            None,
+        );
+        return Ok((cursor, 15));
+    }
     let Some(event) = store.next_unindexed_event(ENCODER, cursor)? else {
         store.prune_event_vectors()?;
         return Ok((0, 15));
@@ -296,11 +325,10 @@ fn index_one(
     let image = image
         .resize_exact(224, 224, image::imageops::FilterType::Triangle)
         .to_rgb8();
-    let mut bgr = image.into_raw();
-    for pixel in bgr.as_chunks_mut::<3>().0 {
-        pixel.swap(0, 2);
-    }
-    let vector = slot.as_mut().unwrap().encode(&bgr, 224, 224)?;
+    let vector = slot
+        .as_mut()
+        .unwrap()
+        .encode_rgb(image.as_raw(), 224, 224)?;
     if enabled(&store) {
         store.index_event_embedding(&event, ENCODER, &sha256_hex(&bytes), &vector)?;
     }
@@ -314,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires the verified optional models and packaged ONNX Runtime"]
-    async fn semantic_search_indexes_project_snapshots_and_rechecks_device_scope() {
+    async fn semantic_search_indexes_project_snapshots_and_respects_camera_scope() {
         let assets = PathBuf::from(std::env::var_os("LS_SIGLIP_SMOKE_DIR").unwrap());
         let temp = tempfile::tempdir_in(&assets).unwrap();
         let data = temp.path();
@@ -352,28 +380,8 @@ mod tests {
             ids.push(id);
         }
         let st = test_state_cfg_dir(db, "semantic-admin", true, data.to_str().unwrap());
-        let app = crate::build_router(st.clone()).layer(Extension(axum::extract::ConnectInfo(
-            "127.0.0.1:30000".parse::<std::net::SocketAddr>().unwrap(),
-        )));
+        let app = crate::build_router(st.clone());
         let admin = [("x-admin-token", "semantic-admin")];
-        let device_token = "1".repeat(64);
-        let cookie = format!("ls_device={device_token}");
-        let device = [("cookie", cookie.as_str())];
-        let policy = |camera| {
-            json!({
-                "role": "read_only", "all_cameras": false, "camera_ids": [camera],
-                "groups": [], "expires_at": crate::access::unix_now() + 60,
-            })
-            .to_string()
-        };
-        let device_id = store
-            .add_browser_device(
-                "scoped",
-                &sha256_hex(device_token.as_bytes()),
-                &policy(1),
-                None,
-            )
-            .unwrap();
         let enable = req_hdr(
             &app,
             "PUT",
@@ -398,19 +406,18 @@ mod tests {
         .await;
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(body_json(r).await["results"].as_array().unwrap().len(), 3);
-        let path = format!("/api/events/explore?similar_to={}", ids[0]);
-        let r = req_hdr(&app, "GET", &path, None, &device).await;
-        assert_eq!(r.status(), StatusCode::OK);
-        let result = body_json(r).await;
-        let hits = result["results"].as_array().unwrap();
+        let query = ExploreQuery {
+            q: None,
+            similar_to: Some(ids[0]),
+            limit: None,
+        };
+        let hits = search_events(&st, &store, &query, Some(&[1]), None)
+            .unwrap_or_else(|_| panic!("camera 1 scoped query failed"));
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0]["event"]["id"], ids[2]);
-        store
-            .update_browser_device(device_id, "scoped", &policy(2))
-            .unwrap();
-        assert_eq!(
-            req_hdr(&app, "GET", &path, None, &device).await.status(),
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(hits[0].0.id, ids[2]);
+        assert!(matches!(
+            search_events(&st, &store, &query, Some(&[2]), None),
+            Err(SearchError::MissingEvent)
+        ));
     }
 }
