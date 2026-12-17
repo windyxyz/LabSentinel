@@ -63,32 +63,42 @@ def http_get(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
                 return r.status, r.read()
         except urllib.error.HTTPError:
             raise
-        except transient:
+        except transient as err:
             if attempt + 1 >= attempts:
-                raise
+                raise OSError(f"GET {url}: {err}") from err
             time.sleep(0.3)
     raise RuntimeError("unreachable")
 
 
-def http_post(url: str, obj: dict, timeout: float = 15.0, *, method: str = "POST") -> tuple[int, bytes]:
+def http_post(url: str, obj: dict | None = None, timeout: float = 15.0, *, method: str = "POST") -> tuple[int, bytes]:
     import http.client
     import urllib.error
     import urllib.request as _uq
 
     transient = (ConnectionAbortedError, ConnectionResetError, http.client.RemoteDisconnected, TimeoutError, urllib.error.URLError)
-    payload = json.dumps(obj).encode()
-    attempts = 2 if method.upper() == "PUT" else 1
+    upper_method = method.upper()
+    if obj is None:
+        if upper_method == "DELETE":
+            payload = None
+            headers = {}
+        else:
+            payload = b""
+            headers = {"Content-Length": "0"}
+    else:
+        payload = json.dumps(obj).encode()
+        headers = {"Content-Type": "application/json"}
+    attempts = 2 if upper_method == "PUT" else 1
     op = _uq.build_opener(_uq.ProxyHandler({}))
     for attempt in range(attempts):
-        req = _uq.Request(url, data=payload, headers={"Content-Type": "application/json"}, method=method)
+        req = _uq.Request(url, data=payload, headers=headers, method=upper_method)
         try:
             with op.open(req, timeout=timeout) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError:
             raise
-        except transient:
+        except transient as err:
             if attempt + 1 >= attempts:
-                raise
+                raise OSError(f"{upper_method} {url}: {err}") from err
             time.sleep(0.3)
     raise RuntimeError("unreachable")
 
@@ -160,7 +170,7 @@ def check_vulkan_runtime(base: str, sandbox: Path, timeout: int, mode: str) -> s
         return f"裸 CPU 拦截 422 通过；人员={first['person']}，PPE={first['ppe']}"
     finally:
         try:
-            http_post(f"{base}/api/cameras/{camera}/stop", {})
+            http_post(f"{base}/api/cameras/{camera}/stop")
         except OSError:
             pass
         try:
@@ -168,14 +178,14 @@ def check_vulkan_runtime(base: str, sandbox: Path, timeout: int, mode: str) -> s
         except OSError:
             pass
         try:
-            http_post(f"{base}/api/detect/runtime/retry-gpu", {})
+            http_post(f"{base}/api/detect/runtime/retry-gpu")
         except OSError:
             pass
 
 
 def start_smoke_camera(base: str, cid: int, has_gpu: bool) -> None:
     if has_gpu:
-        http_post(f"{base}/api/cameras/{cid}/start", {})
+        http_post(f"{base}/api/cameras/{cid}/start")
     else:
         http_post(f"{base}/api/detect/runtime/cpu-consent", {"task_ids": [f"camera:{cid}"], "cap_percent": 50})
 
@@ -222,7 +232,7 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int, has_
     _, image = http_get(f"{event_url}/snapshot")
     if not image.startswith(b"\xff\xd8"):
         return False, "图片检查记录没有可预览的原图"
-    _, sample_response = http_post(f"{base}/api/dataset/samples/from-event/{checks[0]['id']}", {}, timeout=20)
+    _, sample_response = http_post(f"{base}/api/dataset/samples/from-event/{checks[0]['id']}", timeout=20)
     if not json.loads(sample_response).get("sample", {}).get("id"):
         return False, "图片检查记录无法加入标注池"
 
@@ -255,7 +265,7 @@ def check_file_detection(base: str, pkg: Path, sandbox: Path, timeout: int, has_
                 time.sleep(0.25)
             else:
                 raise ValueError(f"自定义 PPE 缺失后相机未进入 model_error，实际状态：{broken_state}")
-            http_post(f"{base}/api/cameras/{broken_cid}/stop", {})
+            http_post(f"{base}/api/cameras/{broken_cid}/stop")
         finally:
             with db:
                 db.execute("DELETE FROM app_settings WHERE key='ppe_model'")
@@ -401,15 +411,15 @@ def check_photo_rules(base: str, sandbox: Path, sample: Path, timeout: int, has_
         raise ValueError(f"照片 {name} 未产生预期检查结果")
 
     wait_photo("person.jpg", True)
-    _, body = http_post(f"{base}/api/rules/{rule_id}", {}, method="DELETE")
+    _, body = http_post(f"{base}/api/rules/{rule_id}", method="DELETE")
     deleted = json.loads(body)["policy_revision"]
     shutil.copyfile(sample, folder / "after-delete.jpg")
-    http_post(f"{base}/api/folders/{cid}/scan", {})
+    http_post(f"{base}/api/folders/{cid}/scan")
     wait_photo("after-delete.jpg", False)
     _, body = http_post(f"{base}/api/rules", {**common, "level": 2})
     added = json.loads(body)["policy_revision"]
     shutil.copyfile(sample, folder / "after-add.jpg")
-    http_post(f"{base}/api/folders/{cid}/scan", {})
+    http_post(f"{base}/api/folders/{cid}/scan")
     wait_photo("after-add.jpg", True)
     _, body = http_get(f"{base}/api/cameras/{cid}/status")
     state = json.loads(body)
@@ -762,7 +772,7 @@ def main() -> int:
                             ]
                             if paused:
                                 http_post(f"{base}/api/detect/runtime/cpu-consent", {"task_ids": paused, "cap_percent": 50})
-                        except OSError:
+                        except (OSError, ValueError):
                             pass
                         consent_stop.wait(0.5)
                 consent_thread = __import__("threading").Thread(target=_consent_paused_tasks, daemon=True)
@@ -803,7 +813,7 @@ def main() -> int:
                 consent_thread.join(timeout=3)
             if ok3 and not has_gpu:
                 try:
-                    http_post(f"{base}/api/detect/runtime/retry-gpu", {})
+                    http_post(f"{base}/api/detect/runtime/retry-gpu")
                 except OSError:
                     pass
 
@@ -815,7 +825,7 @@ def main() -> int:
             st, _ = http_get(f"{base}/api/health/live", timeout=2)
             alive = proc.poll() is None
             if st == 200 and alive:
-                st2, body2 = http_post(f"{base}/api/system/shutdown", {}, timeout=3)
+                st2, body2 = http_post(f"{base}/api/system/shutdown", timeout=3)
                 exited = False
                 for _ in range(10):
                     if proc.poll() is not None:

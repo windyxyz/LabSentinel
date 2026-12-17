@@ -168,6 +168,36 @@ pub(crate) async fn guard_middleware(
     req.extensions_mut().insert(client);
     req.extensions_mut().insert(RequestActor(actor.clone()));
 
+    // Windows loopback 上，若客户端分片写入小请求头与请求体（如 Python http.client 对无体接口
+    // 发送 "{}"），而无体 handler 提前回包并关闭连接，内核可能向未排空的 socket 发 TCP RST
+    // （WinError 10053）；在此预先排空小请求体并重包装，避免提前 closesocket 触发连接中止。
+    const SMALL_BODY_DRAIN_LIMIT: usize = 64 * 1024;
+    let is_upgrade = headers.contains_key(header::UPGRADE);
+    let small_content_len = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|n| (1..=SMALL_BODY_DRAIN_LIMIT).contains(&n));
+    if is_api && !is_socket && !is_upgrade && small_content_len {
+        let (parts, body) = req.into_parts();
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            axum::body::to_bytes(body, SMALL_BODY_DRAIN_LIMIT),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => {
+                req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+            }
+            Ok(Err(_)) => {
+                return detail_err(StatusCode::BAD_REQUEST, "请求体读取失败").into_response();
+            }
+            Err(_) => {
+                return detail_err(StatusCode::REQUEST_TIMEOUT, "读取请求体超时").into_response();
+            }
+        }
+    }
+
     let mut resp = next.run(req).await;
     let status_code = resp.status().as_u16() as i64;
     if let Ok(v) = HeaderValue::from_str(&req_id) {
@@ -211,4 +241,101 @@ pub(crate) fn extract_target(path: &str) -> Option<String> {
     path.split('/')
         .find(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
         .map(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::build_router;
+    use crate::tests::helpers::{seed_schema, test_state_cfg_dir};
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_test_server(dir: &std::path::Path) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let db = dir.join("test.db");
+        seed_schema(&db);
+        let st = test_state_cfg_dir(db.to_str().unwrap(), "", false, dir.to_str().unwrap());
+        let app = build_router(st);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn split_write_small_body_on_bodyless_delete_does_not_reset_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (addr, server_task) = spawn_test_server(tmp.path()).await;
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "DELETE /api/rules/999999 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        // 复现 CPython http.client 在 headers 与 body 之间的短暂发送间隔。
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        stream.write_all(b"{}").await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .await
+            .expect("排空小请求体后不应触发 TCP RST / ConnectionAborted");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 404 "),
+            "预期返回 404 响应，实际: {text}"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn drained_small_json_body_still_reaches_downstream_handler() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source_dir = tmp.path().join("cam_src");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let (addr, server_task) = spawn_test_server(tmp.path()).await;
+
+        let body = serde_json::json!({
+            "name": "drain-forward-check",
+            "type": "folder",
+            "source": source_dir.to_str().unwrap(),
+            "autostart": false,
+        })
+        .to_string();
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /api/cameras HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr.port(),
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 200 ") || text.starts_with("HTTP/1.1 201 "),
+            "预期创建成功响应，实际: {text}"
+        );
+        assert!(
+            text.contains("drain-forward-check"),
+            "预期响应包含透传的相机名，实际: {text}"
+        );
+
+        server_task.abort();
+    }
 }
